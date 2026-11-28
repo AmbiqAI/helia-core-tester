@@ -17,7 +17,7 @@ from helia_core_tester.reporting.descriptor_tracker import DescriptorTracker
 from helia_core_tester.reporting.generator import ReportGenerator
 from helia_core_tester.generation.artifact_identity import generated_case_artifact_sha256
 
-from .cmake import active_test_list, active_test_paths, cmake_build, cmake_configure, cmake_truthy, find_elves, read_cmake_cache_value
+from .cmake import active_test_list, check_library_identity, active_test_paths, cmake_build, cmake_configure, cmake_truthy, find_elves, read_cmake_cache_value
 from .coverage import generate_coverage_reports, new_coverage_context
 from .env import REPO_ROOT, get_git_sha
 from .runner import ProcessSupervisor, run_elf_jobs_with_reporting
@@ -144,6 +144,7 @@ def run_tests_with_reporting(
         if args.no_run:
             continue
 
+        check_library_identity(build_dir)
         active_names = active_test_list(cpu_generated_tests_dir)
         elves = find_elves(build_dir, active_names, active_test_paths(cpu_generated_tests_dir))
         if not elves:
