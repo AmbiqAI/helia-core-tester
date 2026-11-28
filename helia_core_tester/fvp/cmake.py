@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import List, Optional, Set
 
 from .env import REPO_ROOT
@@ -87,8 +87,34 @@ def active_test_list(generated_tests_dir: Optional[Path]) -> Optional[Set[str]]:
     return names
 
 
+def active_test_paths(generated_tests_dir: Optional[Path]) -> Optional[Set[str]]:
+    """``<family>/<name>`` of every case the manifest admits, matching ``tests/<family>/<name>.elf``, or
+    None when the manifest is absent or an entry predates ``relative_test_dir``. Two libraries can share a
+    case name in different families, so a name alone can pick a stale ELF another library's build left."""
+    names = active_test_list(generated_tests_dir)
+    if names is None:
+        return None
+    manifest = json.loads((Path(generated_tests_dir) / "manifest.json").read_text())
+    paths: Set[str] = set()
+    for entry in manifest["tests"]:
+        relative = entry.get("relative_test_dir")
+        if not isinstance(relative, str) or not relative:
+            return None
+        rel = PurePosixPath(relative)
+        if rel.is_absolute() or ".." in rel.parts or len(rel.parts) < 2:
+            raise FvpScriptError(f"Manifest entry {entry.get('name')!r} has relative_test_dir {relative!r}, which "
+                                 "is not <family>/<name>")
+        paths.add(f"{rel.parent.as_posix()}/{entry['name']}")
+    return paths
+
+
+def _elf_key(tests_dir: Path, elf: Path) -> str:
+    return elf.relative_to(tests_dir).with_suffix("").as_posix()
+
+
 def _prune_stale_test_elves(
-    build_dir: Path, active_names: Optional[Set[str]], verbosity: int = 0
+    build_dir: Path, active_names: Optional[Set[str]], verbosity: int = 0,
+    active_paths: Optional[Set[str]] = None,
 ) -> List[Path]:
     """Delete ``build_dir/tests/**/*.elf`` files that fell out of the active
     test list before a (re)configure, so a filtered build in a tree a wider
@@ -101,7 +127,8 @@ def _prune_stale_test_elves(
         return []
     removed: List[Path] = []
     for elf in tests_dir.rglob("*.elf"):
-        if elf.is_file() and elf.stem not in active_names:
+        stale = elf.stem not in active_names or (active_paths is not None and _elf_key(tests_dir, elf) not in active_paths)
+        if elf.is_file() and stale:
             elf.unlink()
             removed.append(elf)
     if removed and verbosity >= 1:
@@ -230,7 +257,8 @@ def cmake_configure(
     if enable_coverage:
         _clear_stale_gcda(build_dir)
 
-    _prune_stale_test_elves(build_dir, active_test_list(generated_tests_dir), verbosity)
+    _prune_stale_test_elves(build_dir, active_test_list(generated_tests_dir), verbosity,
+                            active_paths=active_test_paths(generated_tests_dir))
 
     cmd = [
         "cmake",
@@ -346,7 +374,8 @@ def cmake_build(build_dir: Path, verbosity: int, env: dict, jobs: Optional[int])
         raise FvpScriptError(f"CMake build failed (rc={rc})")
 
 
-def find_elves(build_dir: Path, active_names: Optional[Set[str]] = None) -> List[Path]:
+def find_elves(build_dir: Path, active_names: Optional[Set[str]] = None,
+               active_paths: Optional[Set[str]] = None) -> List[Path]:
     """Discover built test ELFs under ``build_dir``.
 
     ``active_names``, when given, restricts discovery to the current run's
@@ -360,4 +389,6 @@ def find_elves(build_dir: Path, active_names: Optional[Set[str]] = None) -> List
     elves = [path for path in root.rglob("*.elf") if path.is_file()]
     if active_names is not None:
         elves = [path for path in elves if path.stem in active_names]
+    if active_paths is not None and tests_dir.exists():
+        elves = [path for path in elves if _elf_key(tests_dir, path) in active_paths]
     return elves

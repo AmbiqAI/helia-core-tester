@@ -344,3 +344,38 @@ def test_cmake_still_requires_ns_cmsis_nn_by_default(cmake_project) -> None:
     _, configure, _ = cmake_project
     done = configure(check=False)
     assert done.returncode != 0 and "cmsis-nn CMakeLists.txt not found" in done.stdout + done.stderr
+
+
+_HCT_LIBRARY_CMAKE = Path(__file__).resolve().parents[2] / "cmake" / "hct_library.cmake"
+
+
+def _configure_library(tmp_path: Path, targets: str):
+    import shutil
+    import subprocess
+
+    if shutil.which("cmake") is None:
+        pytest.skip("cmake is not on PATH")
+    (tmp_path / "k.c").write_text("int k(void) { return 0; }\n")
+    (tmp_path / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.21)\nproject(t C)\n" + targets
+        + f'\ninclude("{_HCT_LIBRARY_CMAKE.as_posix()}")\n'
+        + 'hct_library_compile_options(${LIB} "-O1 -DHCT_MARK=1")\n'
+        + 'get_target_property(_o ${REAL} COMPILE_OPTIONS)\nmessage(STATUS "options=${_o}")\n')
+    return subprocess.run(["cmake", "-S", str(tmp_path), "-B", str(tmp_path / "b")], capture_output=True, text=True)
+
+
+def test_library_options_reach_the_target_an_alias_names(tmp_path: Path) -> None:
+    done = _configure_library(tmp_path, "add_library(real STATIC k.c)\nadd_library(ns::real ALIAS real)\n"
+                                        "set(LIB ns::real)\nset(REAL real)\n")
+    assert done.returncode == 0, done.stderr
+    assert "options=-O1;-DHCT_MARK=1" in done.stdout
+
+
+@pytest.mark.parametrize("targets, said", [
+    ("add_library(real INTERFACE)\n", "is a INTERFACE_LIBRARY"),
+    ("add_library(objs OBJECT k.c)\nadd_library(real STATIC $<TARGET_OBJECTS:objs>)\n", "compiles no sources of its own"),
+])
+def test_a_library_target_the_options_cannot_reach_is_refused(tmp_path: Path, targets: str, said: str) -> None:
+    done = _configure_library(tmp_path, targets + "set(LIB real)\nset(REAL real)\n")
+    assert done.returncode != 0
+    assert said in done.stderr

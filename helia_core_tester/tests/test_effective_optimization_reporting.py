@@ -117,7 +117,7 @@ def _run(tmp_path: Path, monkeypatch, argv: list[str], **cache: str) -> Path:
     monkeypatch.setattr(reporting, "cmake_configure", lambda **k: None)
     monkeypatch.setattr(reporting, "cmake_build", lambda **k: None)
     monkeypatch.setattr(reporting, "active_test_list", lambda d: None)
-    monkeypatch.setattr(reporting, "find_elves", lambda b, names: [elf])
+    monkeypatch.setattr(reporting, "find_elves", lambda b, names, paths=None: [elf])
     monkeypatch.setattr(reporting, "find_descriptors_dir", lambda: tmp_path / "descriptors")
     monkeypatch.setattr(reporting, "new_coverage_context", lambda *a: object())
     monkeypatch.setattr(reporting, "generate_coverage_reports", lambda *a, **k: None)
