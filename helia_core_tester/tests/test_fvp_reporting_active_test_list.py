@@ -118,6 +118,9 @@ def test_stale_build_artifact_outside_active_list_is_excluded_from_report(
     # never reconfigured (hence never pruned) this run -- e.g. --skip-build.
     _touch(build_dir / "tests" / "BasicMathFunctions" / "add_s8_broadcast.elf")
     _touch(build_dir / "tests" / "ConvolutionFunctions" / "conv_s8_1x1.elf")
+    from helia_core_tester.fvp.cmake import record_library_identity
+
+    record_library_identity(build_dir)
 
     class _Args:
         no_build = True

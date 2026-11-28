@@ -144,9 +144,16 @@ def test_cpu_definition_problems(tmp_path, cpus, message) -> None:
         _load(tmp_path, f"build:\n  target: dsplib\n  definitions: {{B: y}}\n  cpu_definitions: {cpus}\n")
 
 
+def test_a_namespaced_alias_target_loads(tmp_path) -> None:
+    assert _load(tmp_path, "build:\n  target: ns::real\n").build.target == "ns::real"
+
+
 @pytest.mark.parametrize("block, message", [
     ("build:\n  project: .\n", "'target' is a required property"),
     ("build:\n  target: \"a b\"\n", "does not match"),
+    ("build:\n  target: \"ns:real\"\n", "does not match"),
+    ("build:\n  target: \"ns::\"\n", "does not match"),
+    ("build:\n  target: \"::real\"\n", "does not match"),
     ("build:\n  target: dsplib\n  extra: 1\n", "Additional properties"),
 ])
 def test_block_shape(tmp_path, block, message) -> None:

@@ -176,3 +176,44 @@ def test_compiler_without_a_version_is_still_tracked_by_its_file(tmp_path: Path,
     assert _stamp(build_dir)["version"] is None
     _configure(tmp_path)
     assert cmake["cleans"] == 1
+
+
+# --- library stamp -------------------------------------------------------------------------------
+
+def test_a_build_directory_is_checked_against_the_library_it_was_built_for(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from helia_core_tester.core import harness
+    from helia_core_tester.fvp import cmake as fvp_cmake
+    from helia_core_tester.fvp.errors import FvpScriptError
+
+    current = {"profile": SimpleNamespace(library="cmsis-dsp", source_root=tmp_path / "dsp")}
+    monkeypatch.setattr(harness, "current_library", lambda: current["profile"])
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    with pytest.raises(FvpScriptError, match="records no library it was built for"):
+        fvp_cmake.check_library_identity(build_dir)
+    fvp_cmake.record_library_identity(build_dir)
+    fvp_cmake.check_library_identity(build_dir)
+    current["profile"] = None
+    with pytest.raises(FvpScriptError, match=r"was built for cmsis-dsp at .*dsp, but this run is cmsis-nn at None"):
+        fvp_cmake.check_library_identity(build_dir)
+    current["profile"] = SimpleNamespace(library="cmsis-dsp", source_root=tmp_path / "other")
+    with pytest.raises(FvpScriptError, match="build it again"):
+        fvp_cmake.check_library_identity(build_dir)
+    (build_dir / fvp_cmake.LIBRARY_STAMP).write_text("{not json")
+    with pytest.raises(FvpScriptError, match="cannot read"):
+        fvp_cmake.check_library_identity(build_dir)
+
+
+def test_an_unresolvable_library_stops_the_run(monkeypatch, tmp_path) -> None:
+    from helia_core_tester.core import harness
+    from helia_core_tester.fvp import cmake as fvp_cmake
+    from helia_core_tester.fvp.errors import FvpScriptError
+
+    def broken():
+        raise harness.HarnessProfileError("CMSIS_NN_ROOT=/nope is not a directory")
+
+    monkeypatch.setattr(harness, "current_library", broken)
+    with pytest.raises(FvpScriptError, match="cannot resolve the run's library"):
+        fvp_cmake.record_library_identity(tmp_path)
