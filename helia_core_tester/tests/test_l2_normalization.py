@@ -34,3 +34,11 @@ def test_l2_reference(desc, tmp_path, monkeypatch):
     assert desc["required_kernel_symbols"] == ["arm_nn_l2_normalization_f32"]
     source, = tmp_path.rglob("*_l2_normalization.c")
     assert f'arm_nn_l2_normalization_f32({desc["name"]}_input, {values.size // values.shape[-1]}, {values.shape[-1]},' in source.read_text()
+
+
+@pytest.mark.parametrize("shape", [[], [0], [2, -1], [1, 1, 1, 1, 1], [2**16, 2**13]])
+def test_invalid_l2_geometry_fails_before_allocation(shape, tmp_path):
+    desc = {**CASES[0], "input_shape": shape}
+    with pytest.raises(ValueError, match="dimensions|INT32_MAX"):
+        generate_test(desc, str(tmp_path))
+    assert not list(tmp_path.rglob("*.tflite"))
