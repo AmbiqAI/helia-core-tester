@@ -57,6 +57,8 @@ _FUNCTIONS = [
     ("arm_sin_f32", [("in", "x", "float32_t")]),
     ("arm_ptr_f32", [("in", "x", "float32_t")]),
     ("arm_entropy_f64", [("in", "pSrcA", "const float64_t *"), ("in", "blockSize", "uint32_t")]),
+    ("arm_circ_q15", [("in", "pSrc", "const q15_t *"), ("in,out", "pBuf", "q15_t *"), ("in,out", "pOffset", "uint16_t *"),
+                      ("in", "blockSize", "uint32_t")]),
     ("arm_max_f32", [("in", "pSrc", "const float32_t *"), ("in", "blockSize", "uint32_t"),
                      ("out", "pResult", "float32_t *"), ("out", "pIndex", "uint32_t *")]),
     ("arm_minmax_q15", [("in", "pSrc", "const q15_t *"), ("in", "blockSize", "uint32_t"),
@@ -325,7 +327,7 @@ def test_an_empty_pack_has_no_cases(monkeypatch, tmp_path) -> None:
     ({"BasicMath/a.yaml": _doc("a", generator="other")}, "no generator 'other'"),
     ({"BasicMath/a.yaml": _doc("a"), "Other/b.yaml": _doc("a")}, "case a is also defined in"),
     ({"a.yaml": _doc("a")}, "must be <Family>/<stem>.yaml"),
-    ({"BasicMath/a.yaml": _doc("a", entry="arm_none_q15")}, "has no output pointer"),
+    ({"BasicMath/a.yaml": _doc("a", entry="arm_none_q15")}, "has no output or in,out pointer"),
     ({"BasicMath/a.yaml": _doc("a", entry="arm_minmax_q15", expected_status="DSP_ARG")},
      "a case with several outputs checks success only"),
     ({"BasicMath/a.yaml": _doc("a", comparison={"tolerance": 2})}, "needs a comparison reason"),
@@ -428,9 +430,9 @@ _A = "    a = np.zeros(4, dtype=np.int16)\n"
 
 @pytest.mark.parametrize("body, said", [
     (_A + "    return CaseSpec(arrays={'pSrcA': a}, output='pDst', output_count=4, scalars={'blockSize': 4})",
-     "must be exactly the input pointers"),
+     "must be exactly the input and in,out pointers"),
     (_A + "    return CaseSpec(arrays={'pSrcA': a, 'pSrcB': a, 'x': a}, output='pDst', output_count=4, "
-     "scalars={'blockSize': 4})", "must be exactly the input pointers"),
+     "scalars={'blockSize': 4})", "must be exactly the input and in,out pointers"),
     (_A + "    return CaseSpec(arrays={'pSrcA': a.astype(np.int32), 'pSrcB': a}, output='pDst', output_count=4, "
      "scalars={'blockSize': 4})", "gave int32"),
     (_A + "    return CaseSpec(arrays={'pSrcA': a, 'pSrcB': a}, output='pDst', output_count=4, scalars={})",
@@ -587,7 +589,6 @@ _CLAIM_ALL = _BINARY.replace('"arm_max_q15"]', '"arm_max_q15", "arm_state_q15", 
 
 
 @pytest.mark.parametrize("entry, said", [
-    ("arm_state_q15", "pState is an in,out pointer, which pack cases do not support yet"),
     ("arm_mix_f32", r"pSrc is const uint64_t \*, which pack cases do not support yet"),
     ("arm_sized_q15", "blockSize is size_t, which pack scalars do not support yet"),
 ])
@@ -1231,3 +1232,58 @@ def test_a_returned_value_has_one_plain_call(fields, said) -> None:
     base.update(fields)
     with pytest.raises(HarnessError, match=said):
         ArgumentPool(name="c", values={}, **base).validate()
+
+
+# --- in,out pointers -----------------------------------------------------------------------------
+
+_STATE = _module(
+    "    form = case.values.get('form', 'state')\n"
+    "    a = np.arange(4, dtype=np.int16)\n"
+    "    state = np.array([5, 6, 7], dtype=np.int16)\n"
+    "    if case.entry == 'arm_circ_q15':\n"
+    "        return CaseSpec(arrays={'pSrc': a, 'pBuf': np.zeros(8, dtype=np.int16), 'pOffset': np.array([3], dtype=np.uint16)},\n"
+    "                        outputs={'pBuf': 8, 'pOffset': 1}, scalars={'blockSize': 4})\n"
+    "    arrays = {'pSrc': a} if form == 'missing' else {'pSrc': a, 'pState': state}\n"
+    "    outputs = {'pDst': 4}\n"
+    "    if form in ('compared', 'short'):\n"
+    "        outputs['pState'] = 3 if form == 'compared' else 2\n"
+    "    if form == 'input':\n"
+    "        outputs['pSrc'] = 4\n"
+    "    return CaseSpec(arrays=arrays, outputs=outputs, scalars={'blockSize': 4})")
+
+
+def test_an_in_out_pointer_starts_from_its_contents_and_is_guarded(monkeypatch, tmp_path) -> None:
+    _, source, header = _render(monkeypatch, tmp_path, module=_STATE, entry="arm_state_q15")
+    assert "static const q15_t case_a_pState[] = {\n    5, 6, 7\n}" in header
+    assert "q15_t body[3];" in source and "case_a_pState_buffer" in source
+    assert "memcpy(case_a_pState_buffer, case_a_pState, sizeof(case_a_pState));" in source
+    assert "HELIA_GUARD_ARM(case_a_pState_buffer, false);" in source
+    assert 'HELIA_GUARD_CHECK(case_a_pState_buffer, "arm_state_q15 pState", failures);' in source
+    assert "case_a_pState_buffer, /* pState */" in source and "#include <string.h>" in source
+    assert "case_a_pState_expected_output" not in header
+
+
+def test_an_in_out_pointer_the_case_compares_is_a_slot(monkeypatch, tmp_path) -> None:
+    _, source, header = _render(monkeypatch, tmp_path, module=_STATE, entry="arm_state_q15", params={"form": "compared"})
+    assert "memcpy(case_a_pState_output, case_a_pState, sizeof(case_a_pState));" in source
+    assert "case_a_pState_output, /* pState */" in source
+    assert "static const q15_t case_a_pState_expected_output[]" in header
+    assert "HELIA_VALIDATE_OUTPUTS(\n        EXACT_INT,\n        case_a_pState_output" in source
+
+
+def test_an_entry_whose_results_are_all_in_out_pointers(monkeypatch, tmp_path) -> None:
+    (case,), _ = _cases(monkeypatch, tmp_path, {"BasicMath/a.yaml": _doc("a", "arm_circ_q15")}, modules={"basic": _STATE})
+    assert case["suite"] == "int" and case["resolved_tensor_dtypes"]["output"] == "S16"
+    _, source, header = _render(monkeypatch, tmp_path / "r", module=_STATE, entry="arm_circ_q15")
+    assert "static const uint16_t case_a_pOffset_expected_output[]" in header
+    assert "memcpy(case_a_pOffset_output, case_a_pOffset, sizeof(case_a_pOffset));" in source
+
+
+@pytest.mark.parametrize("form, said", [
+    ("missing", r"must be exactly the input and in,out pointers \['pSrc', 'pState'\]"),
+    ("short", "in,out pState holds 3 element\\(s\\), but output_count is 2"),
+    ("input", r"may add its in,out pointers \(pState\)"),
+])
+def test_a_bad_in_out_spec_is_refused(monkeypatch, tmp_path, form, said) -> None:
+    with pytest.raises(PackError, match=said):
+        _render(monkeypatch, tmp_path, module=_STATE, entry="arm_state_q15", params={"form": form})

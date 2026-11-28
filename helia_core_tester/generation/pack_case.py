@@ -116,13 +116,9 @@ class PackCaseGenerator(OperationBase):
 
     def _checked_arrays(self, spec: CaseSpec, params: tuple[Param, ...]) -> Dict[str, np.ndarray]:
         where = self.desc["name"]
-        inputs = {p.name: p for p in params if p.pointer and p.direction == "in"}
-        unsupported = [p.name for p in params if p.pointer and p.direction not in ("in", "out")]
-        if unsupported:
-            raise PackError(f"{where}: {', '.join(unsupported)} are {self.desc['entry']} in/out pointers, which "
-                            "pack cases do not support yet")
+        inputs = {p.name: p for p in params if p.pointer and p.direction in ("in", "in,out")}
         if set(spec.arrays) != set(inputs):
-            raise PackError(f"{where}: arrays {sorted(spec.arrays)} must be exactly the input pointers "
+            raise PackError(f"{where}: arrays {sorted(spec.arrays)} must be exactly the input and in,out pointers "
                             f"{sorted(inputs)}")
         arrays: Dict[str, np.ndarray] = {}
         for name, values in spec.arrays.items():
@@ -160,10 +156,14 @@ class PackCaseGenerator(OperationBase):
         returned = value_return(function)
         if returned is not None:
             outputs.append(Param(RETURN_OUTPUT, returned, "out", False, returned))
+        inouts = [p for p in params if p.pointer and p.direction == "in,out"]
         counts = spec.output_counts(name)
-        if set(counts) != {p.name for p in outputs}:
+        required = {p.name for p in outputs}
+        if not required <= set(counts) <= required | {p.name for p in inouts}:
             raise PackError(f"{name}: outputs {sorted(counts)} must be exactly {entry}'s output pointers "
-                            f"({', '.join(p.name for p in outputs) or 'none'})")
+                            f"({', '.join(p.name for p in outputs) or 'none'}), and may add its in,out pointers "
+                            f"({', '.join(p.name for p in inouts) or 'none'})")
+        outputs += [p for p in inouts if p.name in counts]
         for output in outputs:
             if ELEMENT_NUMPY.get(output.element) is None:
                 raise PackError(f"{name}: {output.name} is {output.c_type}, which pack outputs do not support yet")
@@ -199,7 +199,7 @@ class PackCaseGenerator(OperationBase):
             goldens[output.name] = golden
         if self.golden_pending:
             (output_dir / f"{name}{PLACEHOLDER_SUFFIX}").write_text("", encoding="utf-8")
-        if len(outputs) > 1 or returned is not None:
+        if len(outputs) > 1 or returned is not None or inouts:
             self._render_slots(output_dir, function, params, arrays, outputs, counts, goldens, values)
             return
         output = outputs[0]
@@ -244,7 +244,8 @@ class PackCaseGenerator(OperationBase):
                       outputs: list, counts: Mapping[str, Any], goldens: Mapping[str, np.ndarray],
                       values: Dict[str, str]) -> None:
         """Several outputs: one harness slot per output pointer, each with its own type and comparison."""
-        from helia_core_tester.generation.harness import ArgumentPool, ArrayLiteral, Declaration, HarnessInput, OutputSlot
+        from helia_core_tester.generation.harness import (ArgumentPool, ArrayLiteral, Declaration, GuardedBuffer,
+                                                          HarnessInput, OutputSlot)
         from helia_core_tester.generation.io.dtypes import default_comparison_for_dtype
         from helia_core_tester.pack.descriptors import ELEMENT_DTYPES, primary_output
 
@@ -256,6 +257,23 @@ class PackCaseGenerator(OperationBase):
 
         header = [Declaration(f"{name}_{p.name}", p.element, ArrayLiteral(literal(arrays[p.name], ELEMENT_NUMPY[p.element])),
                               array=True) for p in params if p.name in arrays]
+        compared = {p.name for p in outputs}
+        guarded, pre_call, arm, check = [], [], [], []
+        for p in params:
+            if not (p.pointer and p.direction == "in,out"):
+                continue
+            size = int(arrays[p.name].size)
+            buffer = f"{name}_{p.name}_output" if p.name in compared else f"{name}_{p.name}_buffer"
+            if p.name in compared and int(counts[p.name]) != size:
+                raise PackError(f"{name}: in,out {p.name} holds {size} element(s), but output_count is "
+                                f"{counts[p.name]}")
+            if p.name not in compared:
+                guarded.append(GuardedBuffer(buffer, p.element, str(max(size, 1)), label=p.name))
+                arm.append(f"    HELIA_GUARD_ARM({buffer}, false);")
+                check.append(f'    HELIA_GUARD_CHECK({buffer}, "{entry} {p.name}", failures);')
+                values[p.name] = buffer
+            if size:
+                pre_call.append(f"    memcpy({buffer}, {name}_{p.name}, sizeof({name}_{p.name}));")
         primary_name, primary_element = primary_output(function)
         primary_comparison = dict(self.desc["resolved_comparison"])
         return_into = ""
@@ -281,10 +299,12 @@ class PackCaseGenerator(OperationBase):
         pool = ArgumentPool(
             name=name, values=values, header=header,
             inputs=tuple(HarnessInput(p.name, f"arg_{p.name}", f"{name}_{p.name}", ctype=p.element)
-                         for p in params if p.name in arrays),
+                         for p in params if p.name in arrays and p.direction == "in"),
             benchmark=False, scratch_buffer=False, outputs=tuple(slots), return_into=return_into,
+            guarded=tuple(guarded), pre_call="\n".join(pre_call), test_prologue="\n".join(arm),
+            extra_checks="\n".join(check), includes=("<string.h>",) if pre_call else (),
         )
-        input_elements = [p.element for p in params if p.name in arrays]
+        input_elements = [p.element for p in params if p.name in arrays and p.direction == "in"]
         context: Dict[str, Any] = {
             "name": name,
             "kernel_fn": entry,
