@@ -10,7 +10,7 @@ from helia_core_tester.generation.test_ops import generate_test
 
 
 CASES = load_descriptor(str(Path(__file__).resolve().parents[2] / "assets" / "descriptors" /
-                            "BasicMathFunctions" / "l2_normalization_f32.yaml"))
+                            "BasicMathFunctions" / "l2_norm_float.yaml"))
 
 
 @pytest.mark.parametrize("desc", CASES, ids=lambda d: d["name"])
