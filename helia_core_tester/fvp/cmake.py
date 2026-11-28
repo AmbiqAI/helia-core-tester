@@ -283,6 +283,46 @@ def cmake_configure(
     if rc != 0:
         raise FvpScriptError(f"CMake configure failed for {cpu} (rc={rc})")
     _clean_if_compiler_changed(build_dir, verbosity, env)
+    record_library_identity(build_dir)
+
+
+LIBRARY_STAMP = ".hct-library.json"
+
+
+def library_identity() -> dict:
+    """The library the run builds and runs: its name and resolved source root (ns-cmsis-nn's without a profile)."""
+    from helia_core_tester.core.harness import HarnessProfileError, current_library
+
+    try:
+        profile = current_library()
+    except HarnessProfileError as exc:
+        raise FvpScriptError(f"cannot resolve the run's library: {exc}") from exc
+    if profile is None:
+        return {"library": "cmsis-nn", "source_root": None}
+    return {"library": profile.library, "source_root": str(Path(profile.source_root).resolve())}
+
+
+def record_library_identity(build_dir: Path) -> None:
+    try:
+        (build_dir / LIBRARY_STAMP).write_text(json.dumps(library_identity(), sort_keys=True) + "\n")
+    except OSError as exc:
+        raise FvpScriptError(f"cannot record the library {build_dir} is built for: {exc}") from exc
+
+
+def check_library_identity(build_dir: Path) -> None:
+    """Refuse to run ELFs built for another library: a run that skips the build reuses the build directory,
+    whose path and test names carry no library."""
+    stamp = build_dir / LIBRARY_STAMP
+    try:
+        built = json.loads(stamp.read_text())
+    except FileNotFoundError:
+        raise FvpScriptError(f"{build_dir} records no library it was built for; build it again") from None
+    except (OSError, ValueError) as exc:
+        raise FvpScriptError(f"cannot read {stamp}: {exc}; build it again") from exc
+    expected = library_identity()
+    if built != expected:
+        raise FvpScriptError(f"{build_dir} was built for {built.get('library')} at {built.get('source_root')}, but "
+                             f"this run is {expected['library']} at {expected['source_root']}; build it again")
 
 
 COMPILER_STAMP = ".hct-compiler.json"

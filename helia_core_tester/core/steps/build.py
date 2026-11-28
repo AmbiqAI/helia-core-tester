@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from helia_core_tester.core.harness import library_env
 from helia_core_tester.core.runtime_env import RuntimeEnvContext, bootstrap_runtime_env, build_locked_fvp_flags
 from helia_core_tester.core.steps.base import StepBase, StepPlan, StepResult, StepStatus
 from helia_core_tester.core.errors import BuildError, ConfigurationError
@@ -163,6 +164,8 @@ class BuildStep(StepBase):
         
         try:
             runtime_env = self._ensure_runtime_env()
+            # The run step's environment: the build records the library it was built for, and the run checks it.
+            child_env = {**runtime_env.child_env, **library_env(self.config)}
             commands = self._build_commands()
             for cmd in commands:
                 if self.config.verbosity >= 2:
@@ -171,7 +174,7 @@ class BuildStep(StepBase):
                     cmd,
                     cwd=self.config.project_root,
                     verbosity=self.config.verbosity,
-                    env=runtime_env.child_env,
+                    env=child_env,
                 )
             
             if self.config.verbosity >= 1:
@@ -199,7 +202,7 @@ class BuildStep(StepBase):
                     capture_output=True,
                     text=True,
                     check=False,
-                    env=runtime_env.child_env,
+                    env=child_env,
                 )
                 if result.stdout:
                     self.logger.error(f"stdout: {result.stdout}")
