@@ -6,12 +6,16 @@ from typing import Any, Dict, Mapping
 
 
 TENSOR_DTYPE_KEYS = ("input", "output", "weights", "bias")
-ALLOWED_TENSOR_DTYPES = ("FP32", "FP16", "S8", "S16", "S32", "S4", "U16", "BOOL", "FP64", "U8", "U32", "S64")
+ALLOWED_TENSOR_DTYPES = ("FP32", "FP16", "S8", "S16", "S32", "S4", "U16", "BOOL")
+# Element types only a pack case resolves from its contract; operator descriptors cannot name them (schema.json).
+PACK_DTYPES = ("FP64", "U8", "U32", "S64")
 LEGACY_ACTIVATION_DTYPES = ("S8", "S16", "S32")
 LEGACY_WEIGHT_DTYPES = ("S4", "S8")
 
-FLOAT_DTYPES = frozenset({"FP32", "FP16", "FP64"})
-INTEGER_DTYPES = frozenset({"S8", "S16", "S32", "S4", "U16", "U8", "U32", "S64"})
+FLOAT_DTYPES = frozenset({"FP32", "FP16"})
+INTEGER_DTYPES = frozenset({"S8", "S16", "S32", "S4", "U16"})
+_RESOLVED_FLOAT_DTYPES = FLOAT_DTYPES | {"FP64"}
+_RESOLVED_INTEGER_DTYPES = INTEGER_DTYPES | {"U8", "U32", "S64"}
 
 _DTYPE_TO_C_TYPE = {
     "FP32": "float",
@@ -39,7 +43,7 @@ _DEFAULT_FLOAT_COMPARISON = {
 
 def normalize_dtype(dtype: str) -> str:
     normalized = str(dtype).upper()
-    if normalized not in ALLOWED_TENSOR_DTYPES:
+    if normalized not in ALLOWED_TENSOR_DTYPES and normalized not in PACK_DTYPES:
         raise ValueError(f"Unsupported tensor dtype: {dtype}")
     return normalized
 
@@ -64,11 +68,11 @@ def descriptor_dtype_to_c_type(dtype: str) -> str:
 
 
 def is_float_dtype(dtype: str) -> bool:
-    return normalize_dtype(dtype) in FLOAT_DTYPES
+    return normalize_dtype(dtype) in _RESOLVED_FLOAT_DTYPES
 
 
 def is_integer_dtype(dtype: str) -> bool:
-    return normalize_dtype(dtype) in INTEGER_DTYPES
+    return normalize_dtype(dtype) in _RESOLVED_INTEGER_DTYPES
 
 
 def _legacy_tensor_dtypes(desc: Mapping[str, Any]) -> Dict[str, str]:
@@ -235,7 +239,7 @@ def default_int_tolerance(operator: str, output_dtype: str) -> int:
 
 def default_comparison_for_dtype(dtype: str) -> Dict[str, Any]:
     normalized = normalize_dtype(dtype)
-    if normalized in FLOAT_DTYPES:
+    if normalized in _RESOLVED_FLOAT_DTYPES:
         defaults = _DEFAULT_FLOAT_COMPARISON[normalized]
         return {
             "mode": "float",
