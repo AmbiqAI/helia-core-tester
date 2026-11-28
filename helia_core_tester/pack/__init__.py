@@ -14,7 +14,9 @@ seeded generator) and returns a ``CaseSpec``: an array for every input pointer, 
 its element count, a value for every scalar, and the golden, or None when the golden is recorded from
 the library's host reference build (``generate --golden record``). An entry with several output pointers
 (API 1.1) gives ``outputs``, every output pointer's element count, and ``goldens`` in place of ``output``,
-``output_count`` and ``golden``.
+``output_count`` and ``golden``. A struct operand (API 1.2) is an ``Instance`` in ``instances``: initialised by a
+public init function from its other arguments, or field by field; an argument of it that holds a compared result
+is ``Output()``, and its element count is ``outputs["<param>.<argument>"]``.
 
 The version is MAJOR.MINOR. hct runs a pack whose major is its own and whose minor is not newer; a
 breaking change bumps the major.
@@ -31,7 +33,7 @@ import numpy as np
 
 from helia_core_tester.core.errors import ConfigurationError
 
-API_VERSION: Tuple[int, int] = (1, 1)
+API_VERSION: Tuple[int, int] = (1, 2)
 DESCRIPTOR_SCHEMA = "hct/descriptor/1"
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
@@ -98,6 +100,7 @@ class CaseSpec:
     golden: Optional[np.ndarray] = None
     outputs: Optional[Mapping[str, int]] = None
     goldens: Optional[Mapping[str, np.ndarray]] = None
+    instances: Mapping[str, Instance] = field(default_factory=dict)
 
     def output_counts(self, where: str) -> Dict[str, Any]:
         """{output pointer: element count}, from whichever of the two forms the spec uses."""
@@ -119,6 +122,29 @@ class CaseSpec:
 
     def golden_of(self, output: str) -> Optional[np.ndarray]:
         return self.golden if self.outputs is None else (None if self.goldens is None else self.goldens[output])
+
+
+@dataclass(frozen=True)
+class Buffer:
+    """A writable buffer of `count` zeroed elements: state or scratch the call writes and the case does not
+    compare."""
+
+    count: int
+
+
+@dataclass(frozen=True)
+class Output:
+    """The buffer an instance argument points to holds a compared result: `outputs["<param>.<argument>"]`."""
+
+
+@dataclass(frozen=True)
+class Instance:
+    """A struct operand. With `init`, that public function initialises it, given its other parameters by name in
+    `args`; without, `args` gives its fields by name. An argument is an array (data the call reads), a Buffer,
+    Output() or a scalar."""
+
+    init: Optional[str] = None
+    args: Mapping[str, Any] = field(default_factory=dict)
 
 
 Build = Callable[[Case], CaseSpec]
@@ -202,6 +228,7 @@ class Registry:
 
 
 __all__ = [
-    "API_VERSION", "DESCRIPTOR_SCHEMA", "Case", "CaseSpec", "Generator", "PackError", "Param", "Registry",
+    "API_VERSION", "DESCRIPTOR_SCHEMA", "Buffer", "Case", "CaseSpec", "Generator", "Instance", "Output", "PackError",
+    "Param", "Registry",
     "api_version_problem",
 ]
