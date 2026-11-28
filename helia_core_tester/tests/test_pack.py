@@ -1053,3 +1053,16 @@ def test_wide_literals_compile_and_round_trip(tmp_path) -> None:
     lines = subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout.split()
     assert [float.fromhex(line) for line in lines[:5]] == doubles
     assert [int(line) for line in lines[5:9]] == ints and int(lines[9]) == 2**64 - 1
+
+
+@pytest.mark.parametrize("values, dtype", [
+    ([-2**63, 2**63 - 1, 0], "int64"), ([0, 2**64 - 1], "uint64"), ([0, 2**32 - 1], "uint32"),
+    ([0.1, 1.0 / 3.0, 5e-324, -1.0e300], "float64"),
+])
+def test_a_recorded_wide_golden_round_trips_through_its_literal(values, dtype) -> None:
+    from helia_core_tester.record import freeze
+
+    array = np.array(values, dtype=dtype)
+    body = freeze.format_values(array, dtype)
+    parsed = np.array([freeze.parse_literal(t, dtype) for t in freeze._split_values(body)], dtype=dtype)
+    assert freeze._round_trips(parsed, array)
