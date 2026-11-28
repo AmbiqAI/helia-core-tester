@@ -12,7 +12,9 @@ module declares the API version it is written for and registers its generators:
 `build(case)` gets a ``Case`` (the descriptor's entry, its contract parameters, its ``params`` and a
 seeded generator) and returns a ``CaseSpec``: an array for every input pointer, the output pointer and
 its element count, a value for every scalar, and the golden, or None when the golden is recorded from
-the library's host reference build (``generate --golden record``).
+the library's host reference build (``generate --golden record``). An entry with several output pointers
+(API 1.1) gives ``outputs``, every output pointer's element count, and ``goldens`` in place of ``output``,
+``output_count`` and ``golden``.
 
 The version is MAJOR.MINOR. hct runs a pack whose major is its own and whose minor is not newer; a
 breaking change bumps the major.
@@ -29,7 +31,7 @@ import numpy as np
 
 from helia_core_tester.core.errors import ConfigurationError
 
-API_VERSION: Tuple[int, int] = (1, 0)
+API_VERSION: Tuple[int, int] = (1, 1)
 DESCRIPTOR_SCHEMA = "hct/descriptor/1"
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
@@ -86,13 +88,37 @@ class Case:
 @dataclass(frozen=True)
 class CaseSpec:
     """One case: every input pointer's array, the output pointer and its element count, every scalar,
-    and the golden (None: recorded from the host reference)."""
+    and the golden (None: recorded from the host reference). For several outputs, `outputs` maps every
+    output pointer to its element count and `goldens` every output to its golden (None: all recorded)."""
 
     arrays: Mapping[str, np.ndarray]
-    output: str
-    output_count: int
+    output: Optional[str] = None
+    output_count: Optional[int] = None
     scalars: Mapping[str, Any] = field(default_factory=dict)
     golden: Optional[np.ndarray] = None
+    outputs: Optional[Mapping[str, int]] = None
+    goldens: Optional[Mapping[str, np.ndarray]] = None
+
+    def output_counts(self, where: str) -> Dict[str, Any]:
+        """{output pointer: element count}, from whichever of the two forms the spec uses."""
+        single = self.output is not None or self.output_count is not None or self.golden is not None
+        if self.outputs is not None:
+            if single:
+                raise PackError(f"{where}: a CaseSpec gives outputs or output/output_count/golden, not both")
+            if not isinstance(self.outputs, Mapping) or not self.outputs:
+                raise PackError(f"{where}: outputs must map each output pointer to its element count")
+            if self.goldens is not None and (not isinstance(self.goldens, Mapping)
+                                             or set(self.goldens) != set(self.outputs)):
+                raise PackError(f"{where}: goldens must give every output in outputs, or be None")
+            return dict(self.outputs)
+        if self.goldens is not None:
+            raise PackError(f"{where}: goldens go with outputs; a single output gives golden")
+        if self.output is None or self.output_count is None:
+            raise PackError(f"{where}: a CaseSpec names its output and output_count, or gives outputs")
+        return {self.output: self.output_count}
+
+    def golden_of(self, output: str) -> Optional[np.ndarray]:
+        return self.golden if self.outputs is None else (None if self.goldens is None else self.goldens[output])
 
 
 Build = Callable[[Case], CaseSpec]

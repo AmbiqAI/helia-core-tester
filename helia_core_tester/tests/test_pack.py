@@ -53,9 +53,14 @@ _FUNCTIONS = [
                        ("in", "fill", "uint32_t"), ("out", "pDst", "uint8_t *"), ("in", "blockSize", "uint32_t")]),
     ("arm_shift_q63", [("in", "pSrc", "const q63_t *"), ("in", "bias", "q63_t"), ("in", "scale", "float64_t"),
                        ("out", "pDst", "q63_t *"), ("in", "blockSize", "uint32_t")]),
+    ("arm_none_q15", [("in", "pSrc", "const q15_t *"), ("in", "blockSize", "uint32_t")]),
+    ("arm_max_f32", [("in", "pSrc", "const float32_t *"), ("in", "blockSize", "uint32_t"),
+                     ("out", "pResult", "float32_t *"), ("out", "pIndex", "uint32_t *")]),
+    ("arm_minmax_q15", [("in", "pSrc", "const q15_t *"), ("in", "blockSize", "uint32_t"),
+                        ("out", "pMin", "q15_t *"), ("out", "pMax", "q15_t *")]),
 ]
 # Return types other than void.
-_RETURNS = {"arm_ret_f32": "float32_t", "arm_ret_q15": "dsp_status"}
+_RETURNS = {"arm_ret_f32": "float32_t", "arm_ret_q15": "dsp_status", "arm_minmax_q15": "dsp_status"}
 
 _BINARY = '''
 import numpy as np
@@ -76,7 +81,8 @@ def binary(case):
 
 def register(pack):
     pack.generator("basic.binary", binary, entries=["arm_add_q15", "arm_add_f32", "arm_add_f64", "arm_mix16_f32",
-                                                    "arm_ret_f32", "arm_ret_q15", "arm_max_q15"])
+                                                    "arm_ret_f32", "arm_ret_q15", "arm_none_q15",
+                                                    "arm_minmax_q15", "arm_max_q15"])
 '''
 
 
@@ -315,7 +321,9 @@ def test_an_empty_pack_has_no_cases(monkeypatch, tmp_path) -> None:
     ({"BasicMath/a.yaml": _doc("a", generator="other")}, "no generator 'other'"),
     ({"BasicMath/a.yaml": _doc("a"), "Other/b.yaml": _doc("a")}, "case a is also defined in"),
     ({"a.yaml": _doc("a")}, "must be <Family>/<stem>.yaml"),
-    ({"BasicMath/a.yaml": _doc("a", entry="arm_max_q15")}, "has 2 output pointers"),
+    ({"BasicMath/a.yaml": _doc("a", entry="arm_none_q15")}, "has no output pointer"),
+    ({"BasicMath/a.yaml": _doc("a", entry="arm_minmax_q15", expected_status="DSP_ARG")},
+     "a case with several outputs checks success only"),
     ({"BasicMath/a.yaml": _doc("a", comparison={"tolerance": 2})}, "needs a comparison reason"),
     ({"BasicMath/a.yaml": _doc("a", comparison={"atol": 0.1})}, "apply to float outputs"),
     ({"BasicMath/a.yaml": _doc("a", entry="arm_add_f32", comparison={"atol": 0.1})}, "wider than the FP32 default"),
@@ -430,7 +438,7 @@ _A = "    a = np.zeros(4, dtype=np.int16)\n"
     (_A + "    return CaseSpec(arrays={'pSrcA': a, 'pSrcB': a}, output='pDst', output_count=4, "
      "scalars={'blockSize': True})", "takes an integer"),
     (_A + "    return CaseSpec(arrays={'pSrcA': a, 'pSrcB': a}, output='pSrcA', output_count=4, "
-     "scalars={'blockSize': 4})", "one output pointer"),
+     "scalars={'blockSize': 4})", "must be exactly arm_add_q15's output pointers"),
     (_A + "    return CaseSpec(arrays={'pSrcA': a, 'pSrcB': a}, output='pDst', output_count=-1, "
      "scalars={'blockSize': 4})", "not a non-negative integer"),
     (_A + "    return CaseSpec(arrays={'pSrcA': a, 'pSrcB': a}, output='pDst', output_count=4, "
@@ -1066,3 +1074,85 @@ def test_a_recorded_wide_golden_round_trips_through_its_literal(values, dtype) -
     body = freeze.format_values(array, dtype)
     parsed = np.array([freeze.parse_literal(t, dtype) for t in freeze._split_values(body)], dtype=dtype)
     assert freeze._round_trips(parsed, array)
+
+
+# --- several outputs -----------------------------------------------------------------------------
+
+_MAX = _module(
+    "    is_float = case.param('pSrc').element == 'float32_t'\n"
+    "    dtype = np.float32 if is_float else np.int16\n"
+    "    a = np.array([3, -7, 11, 2], dtype=dtype)\n"
+    "    form = case.values.get('form', 'outputs')\n"
+    "    if form == 'both':\n"
+    "        return CaseSpec(arrays={'pSrc': a}, output='pResult', output_count=1, outputs={'pResult': 1},\n"
+    "                        scalars={'blockSize': 4})\n"
+    "    if form == 'neither':\n"
+    "        return CaseSpec(arrays={'pSrc': a}, scalars={'blockSize': 4})\n"
+    "    if form == 'one':\n"
+    "        return CaseSpec(arrays={'pSrc': a}, outputs={'pResult': 1}, scalars={'blockSize': 4})\n"
+    "    if form == 'goldens_alone':\n"
+    "        return CaseSpec(arrays={'pSrc': a}, output='pResult', output_count=1, scalars={'blockSize': 4},\n"
+    "                        goldens={'pResult': a[2:3]})\n"
+    "    goldens = None\n"
+    "    if form == 'golden':\n"
+    "        goldens = {'pResult': a[2:3], 'pIndex': np.array([2], dtype=np.uint32)}\n"
+    "    if form == 'partial':\n"
+    "        goldens = {'pResult': a[2:3]}\n"
+    "    return CaseSpec(arrays={'pSrc': a}, outputs={'pResult': 1, 'pIndex': 1}, scalars={'blockSize': 4},\n"
+    "                    goldens=goldens)")
+
+
+def test_several_outputs_render_one_slot_each_with_its_own_type(monkeypatch, tmp_path) -> None:
+    case_dir, source, header = _render(monkeypatch, tmp_path, module=_MAX, golden="hct_ref", entry="arm_max_q15",
+                                       params={"form": "golden"})
+    assert "static const q15_t case_a_pResult_expected_output[]" in header
+    assert "static const uint32_t case_a_pIndex_expected_output[]" in header
+    assert "case_a_pResult_output, /* pResult */" in source and "case_a_pIndex_output /* pIndex */" in source
+    assert source.count("HELIA_VALIDATE_OUTPUTS(\n        EXACT_INT,") == 2
+    assert "q15_t body[CASE_A_PRESULT_OUTPUT_SIZE];" in source and "uint32_t body[CASE_A_PINDEX_OUTPUT_SIZE];" in source
+    assert "__builtin_types_compatible_p(__typeof__(arm_max_q15)" in source
+    assert not (case_dir / "case_a.golden_placeholder").exists()
+
+
+def test_a_float_result_and_an_index_compare_each_by_its_type(monkeypatch, tmp_path) -> None:
+    (case,), _ = _cases(monkeypatch, tmp_path, {"BasicMath/a.yaml": _doc("a", "arm_max_f32")}, modules={"basic": _MAX})
+    assert case["suite"] == "float" and case["resolved_tensor_dtypes"]["output"] == "FP32"
+    _, source, header = _render(monkeypatch, tmp_path / "r", module=_MAX, golden="hct_ref", entry="arm_max_f32",
+                                params={"form": "golden"})
+    float_check = source.index("HELIA_VALIDATE_OUTPUTS(\n        FLOAT,\n        case_a_pResult_output")
+    int_check = source.index("HELIA_VALIDATE_OUTPUTS(\n        EXACT_INT,\n        case_a_pIndex_output")
+    assert "1e-05f" in source[float_check:int_check]
+    assert "static const float32_t case_a_pResult_expected_output[]" in header
+
+
+def test_several_recorded_outputs_start_as_placeholders(monkeypatch, tmp_path) -> None:
+    case_dir, _, header = _render(monkeypatch, tmp_path, module=_MAX, entry="arm_max_q15")
+    assert (case_dir / "case_a.golden_placeholder").is_file()
+    assert "case_a_pIndex_expected_output[] = {\n    0\n}" in header
+
+
+@pytest.mark.parametrize("form, said", [
+    ("one", r"outputs \['pResult'\] must be exactly arm_max_q15's output pointers"),
+    ("both", "outputs or output/output_count/golden, not both"),
+    ("neither", "names its output and output_count, or gives outputs"),
+    ("partial", "goldens must give every output"),
+    ("goldens_alone", "goldens go with outputs"),
+])
+def test_a_bad_several_output_spec_is_refused(monkeypatch, tmp_path, form, said) -> None:
+    with pytest.raises(PackError, match=said):
+        _render(monkeypatch, tmp_path, module=_MAX, golden="hct_ref", entry="arm_max_q15", params={"form": form})
+    assert not (tmp_path / "out" / "BasicMath" / "case_a" / "case_a_pack.c").exists()
+
+
+@pytest.mark.parametrize("slot, said", [
+    (dict(mode="EXACT"), "validation mode 'EXACT'"),
+    (dict(mode="FLOAT", atol=1e-5), "needs its atol and rtol"),
+    (dict(mode="TOLERANT_INT"), "needs its tolerance"),
+])
+def test_an_output_slot_with_a_bad_comparison_is_refused(slot, said) -> None:
+    from helia_core_tester.generation.harness import ArgumentPool, HarnessError, OutputSlot
+
+    pool = ArgumentPool(name="c", values={}, outputs=(OutputSlot("c_x", 1, **slot),), benchmark=False,
+                        scratch_buffer=False, inputs=())
+    with pytest.raises(HarnessError, match=said):
+        pool.validate()
