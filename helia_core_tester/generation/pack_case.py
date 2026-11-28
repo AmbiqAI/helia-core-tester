@@ -15,7 +15,9 @@ import numpy as np
 
 from helia_core_tester.generation.ops._shared.base import OperationBase
 from helia_core_tester.pack import Case, CaseSpec, PackError, Param
-from helia_core_tester.pack.descriptors import FLOAT_SCALARS, INTEGER_SCALARS, element_type, is_pointer, signature_problem
+from helia_core_tester.generation.utils.template_context import TemplateContextBuilder
+from helia_core_tester.pack.descriptors import (DOUBLE_ELEMENTS, FLOAT_SCALARS, INTEGER_SCALARS, element_type, is_pointer,
+                                                signature_problem)
 
 STEM = "pack"
 # Beside a case whose golden is a placeholder for the recorded one: there is no hct reference to compare with.
@@ -25,7 +27,9 @@ ELEMENT_NUMPY: Dict[str, Any] = {
     "q7_t": np.int8, "int8_t": np.int8, "uint8_t": np.uint8,
     "q15_t": np.int16, "int16_t": np.int16, "uint16_t": np.uint16,
     "q31_t": np.int32, "int32_t": np.int32, "uint32_t": np.uint32,
+    "q63_t": np.int64, "int64_t": np.int64,
     "float32_t": np.float32, "float": np.float32, "float16_t": np.float16,
+    "float64_t": np.float64, "double": np.float64,
 }
 
 
@@ -43,7 +47,9 @@ def scalar_literal(param: Param, value: Any, where: str) -> str:
         if not info.min <= int(value) <= info.max:
             raise PackError(f"{where}: {param.name} = {int(value)} is outside {param.element} "
                             f"[{info.min}, {info.max}]")
-        return f"{int(value)}u" if param.element.startswith("uint") else str(int(value))
+        if param.element.startswith("uint"):
+            return f"{int(value)}u"
+        return TemplateContextBuilder.format_scalar_as_c_literal(int(value), ELEMENT_NUMPY[param.element])
     if param.element in FLOAT_SCALARS:
         if isinstance(value, bool) or not isinstance(value, (int, float, np.floating, np.integer)):
             raise PackError(f"{where}: {param.name} ({param.element}) takes a number, got {value!r}")
@@ -58,6 +64,8 @@ def scalar_literal(param: Param, value: Any, where: str) -> str:
             stored = dtype(value)
         if not math.isfinite(float(stored)):
             raise PackError(f"{where}: {param.name} = {value!r} overflows {param.element}")
+        if param.element in DOUBLE_ELEMENTS:
+            return TemplateContextBuilder.format_scalar_as_c_literal(stored, np.float64)
         literal = f"{float(stored)!r}f"
         return f"(float16_t){literal}" if param.element == "float16_t" else literal
     raise PackError(f"{where}: {param.name} is {param.c_type}, which pack scalars do not support yet")

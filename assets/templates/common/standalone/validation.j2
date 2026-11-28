@@ -26,8 +26,8 @@
         {{ name }}_expected_output,
         {{ name }}_expected_mask,
         {{ output_size }},
-        {{ validation_atol }}f,
-        {{ validation_rtol }}f,
+        {{ validation_atol }}{{ validation_float_suffix | default("f") }},
+        {{ validation_rtol }}{{ validation_float_suffix | default("f") }},
         {{ limit }},
         failures
     );
@@ -38,8 +38,8 @@
         {{ name }}_expected_output,
         {{ output_size }},
         {{ tolerance }},
-        {{ validation_atol }}f,
-        {{ validation_rtol }}f,
+        {{ validation_atol }}{{ validation_float_suffix | default("f") }},
+        {{ validation_rtol }}{{ validation_float_suffix | default("f") }},
         {{ limit }},
         failures
     );

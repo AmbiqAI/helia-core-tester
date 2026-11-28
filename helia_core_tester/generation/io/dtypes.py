@@ -6,12 +6,12 @@ from typing import Any, Dict, Mapping
 
 
 TENSOR_DTYPE_KEYS = ("input", "output", "weights", "bias")
-ALLOWED_TENSOR_DTYPES = ("FP32", "FP16", "S8", "S16", "S32", "S4", "U16", "BOOL")
+ALLOWED_TENSOR_DTYPES = ("FP32", "FP16", "S8", "S16", "S32", "S4", "U16", "BOOL", "FP64", "U8", "U32", "S64")
 LEGACY_ACTIVATION_DTYPES = ("S8", "S16", "S32")
 LEGACY_WEIGHT_DTYPES = ("S4", "S8")
 
-FLOAT_DTYPES = frozenset({"FP32", "FP16"})
-INTEGER_DTYPES = frozenset({"S8", "S16", "S32", "S4", "U16"})
+FLOAT_DTYPES = frozenset({"FP32", "FP16", "FP64"})
+INTEGER_DTYPES = frozenset({"S8", "S16", "S32", "S4", "U16", "U8", "U32", "S64"})
 
 _DTYPE_TO_C_TYPE = {
     "FP32": "float",
@@ -22,6 +22,10 @@ _DTYPE_TO_C_TYPE = {
     "S4": "int8_t",
     "U16": "uint16_t",
     "BOOL": "bool",
+    "FP64": "float64_t",
+    "U8": "uint8_t",
+    "U32": "uint32_t",
+    "S64": "int64_t",
 }
 
 # torch.testing.assert_close's defaults. A descriptor may only tighten them; a generator widens them only by a
@@ -29,6 +33,7 @@ _DTYPE_TO_C_TYPE = {
 _DEFAULT_FLOAT_COMPARISON = {
     "FP32": {"atol": 1.0e-5, "rtol": 1.3e-6},
     "FP16": {"atol": 1.0e-5, "rtol": 1.0e-3},
+    "FP64": {"atol": 1.0e-7, "rtol": 1.0e-7},
 }
 
 

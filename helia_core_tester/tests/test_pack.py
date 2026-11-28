@@ -38,7 +38,7 @@ _FUNCTIONS = [
                      ("out", "pDst", "float64_t *"), ("in", "blockSize", "uint32_t")]),
     ("arm_state_q15", [("in", "pSrc", "const q15_t *"), ("in,out", "pState", "q15_t *"),
                        ("out", "pDst", "q15_t *"), ("in", "blockSize", "uint32_t")]),
-    ("arm_mix_f32", [("in", "pSrc", "const float64_t *"), ("out", "pDst", "float32_t *"),
+    ("arm_mix_f32", [("in", "pSrc", "const uint64_t *"), ("out", "pDst", "float32_t *"),
                      ("in", "blockSize", "uint32_t")]),
     ("arm_sized_q15", [("in", "pSrc", "const q15_t *"), ("out", "pDst", "q15_t *"), ("in", "blockSize", "size_t")]),
     ("arm_gather_q15", [("in", "pSrc", "const q15_t *"), ("in", "pIndex", "const int32_t *"),
@@ -48,6 +48,11 @@ _FUNCTIONS = [
                        ("out", "pDst", "float32_t *"), ("in", "blockSize", "uint32_t")]),
     ("arm_ret_f32", [("in", "pSrcA", "const float32_t *"), ("out", "pDst", "float32_t *"), ("in", "blockSize", "uint32_t")]),
     ("arm_ret_q15", [("in", "pSrcA", "const q15_t *"), ("out", "pDst", "q15_t *"), ("in", "blockSize", "uint32_t")]),
+    ("arm_power_q31", [("in", "pSrc", "const q31_t *"), ("in", "blockSize", "uint32_t"), ("out", "pResult", "q63_t *")]),
+    ("arm_select_u8", [("in", "pSrc", "const uint8_t *"), ("in", "pMask", "const uint32_t *"),
+                       ("in", "fill", "uint32_t"), ("out", "pDst", "uint8_t *"), ("in", "blockSize", "uint32_t")]),
+    ("arm_shift_q63", [("in", "pSrc", "const q63_t *"), ("in", "bias", "q63_t"), ("in", "scale", "float64_t"),
+                       ("out", "pDst", "q63_t *"), ("in", "blockSize", "uint32_t")]),
 ]
 # Return types other than void.
 _RETURNS = {"arm_ret_f32": "float32_t", "arm_ret_q15": "dsp_status"}
@@ -311,7 +316,6 @@ def test_an_empty_pack_has_no_cases(monkeypatch, tmp_path) -> None:
     ({"BasicMath/a.yaml": _doc("a"), "Other/b.yaml": _doc("a")}, "case a is also defined in"),
     ({"a.yaml": _doc("a")}, "must be <Family>/<stem>.yaml"),
     ({"BasicMath/a.yaml": _doc("a", entry="arm_max_q15")}, "has 2 output pointers"),
-    ({"BasicMath/a.yaml": _doc("a", entry="arm_add_f64")}, r"pSrcA is const float64_t \*, which pack cases do not support"),
     ({"BasicMath/a.yaml": _doc("a", comparison={"tolerance": 2})}, "needs a comparison reason"),
     ({"BasicMath/a.yaml": _doc("a", comparison={"atol": 0.1})}, "apply to float outputs"),
     ({"BasicMath/a.yaml": _doc("a", entry="arm_add_f32", comparison={"atol": 0.1})}, "wider than the FP32 default"),
@@ -572,7 +576,7 @@ _CLAIM_ALL = _BINARY.replace('"arm_max_q15"]', '"arm_max_q15", "arm_state_q15", 
 
 @pytest.mark.parametrize("entry, said", [
     ("arm_state_q15", "pState is an in,out pointer, which pack cases do not support yet"),
-    ("arm_mix_f32", r"pSrc is const float64_t \*, which pack cases do not support yet"),
+    ("arm_mix_f32", r"pSrc is const uint64_t \*, which pack cases do not support yet"),
     ("arm_sized_q15", "blockSize is size_t, which pack scalars do not support yet"),
 ])
 def test_check_refuses_what_generation_cannot_call(monkeypatch, tmp_path, entry, said) -> None:
@@ -928,3 +932,124 @@ def test_contracts_for_another_library_are_refused(monkeypatch, tmp_path) -> Non
     _use(monkeypatch, _library(tmp_path, contract_library="heliadsp"))
     with pytest.raises(contract_ir.ContractError, match="is for library 'heliadsp', but .* is for 'cmsis-dsp'"):
         load_current_contracts()
+
+
+# --- element types: float64, q63, uint8 and uint32 ------------------------------------------------
+
+_WIDE = _module(
+    "    entry = case.entry\n"
+    "    if entry == 'arm_add_f64':\n"
+    "        a = np.array([0.1, 1.0 / 3.0, -2.5e-300, 1.0e300], dtype=np.float64)\n"
+    "        return CaseSpec(arrays={'pSrcA': a, 'pSrcB': a}, output='pDst', output_count=4, scalars={'blockSize': 4},\n"
+    "                        golden=a + a)\n"
+    "    if entry == 'arm_power_q31':\n"
+    "        a = np.array([-2**31, 2**31 - 1], dtype=np.int32)\n"
+    "        return CaseSpec(arrays={'pSrc': a}, output='pResult', output_count=2, scalars={'blockSize': 2},\n"
+    "                        golden=np.array([-2**63, 2**63 - 1], dtype=np.int64))\n"
+    "    if entry == 'arm_select_u8':\n"
+    "        a = np.array([0, 255], dtype=np.uint8)\n"
+    "        m = np.array([0, 2**32 - 1], dtype=np.uint32)\n"
+    "        return CaseSpec(arrays={'pSrc': a, 'pMask': m}, output='pDst', output_count=2,\n"
+    "                        scalars={'fill': 2**32 - 1, 'blockSize': 2}, golden=a)\n"
+    "    a = np.array([-2**63, 2**63 - 1], dtype=np.int64)\n"
+    "    return CaseSpec(arrays={'pSrc': a}, output='pDst', output_count=2,\n"
+    "                    scalars={'bias': -2**63, 'scale': 0.1, 'blockSize': 2}, golden=a)")
+
+
+def test_a_float64_case_keeps_every_digit_and_a_double_tolerance(monkeypatch, tmp_path) -> None:
+    (case,), _ = _cases(monkeypatch, tmp_path, {"BasicMath/a.yaml": _doc("a", "arm_add_f64")}, modules={"basic": _WIDE})
+    assert case["suite"] == "float" and case["resolved_tensor_dtypes"]["output"] == "FP64"
+    assert case["resolved_comparison"] == {"mode": "float", "atol": 1.0e-7, "rtol": 1.0e-7}
+    _, source, header = _render(monkeypatch, tmp_path / "r", module=_WIDE, golden="hct_ref", entry="arm_add_f64")
+    assert "static const float64_t case_a_pSrcA[]" in header
+    assert "0.1, 0.3333333333333333, -2.5e-300, 1e+300" in header
+    assert "HELIA_VALIDATE_OUTPUTS(\n        FLOAT," in source
+    assert "1e-07,\n" in source and "1e-07f" not in source
+
+
+def test_a_float64_case_runs_in_the_float32_leg(monkeypatch, tmp_path) -> None:
+    from helia_core_tester.generation import test_ops
+
+    (case,), _ = _cases(monkeypatch, tmp_path, {"BasicMath/a.yaml": _doc("a", "arm_add_f64")}, modules={"basic": _WIDE})
+    assert test_ops.should_run_test(case, {"suite": "float", "float_precision": "f32"})
+    assert not test_ops.should_run_test(case, {"suite": "float", "float_precision": "f16"})
+    assert not test_ops.should_run_test(case, {"suite": "int"})
+
+
+def test_a_float64_tolerance_may_only_be_tightened(monkeypatch, tmp_path) -> None:
+    with pytest.raises(PackError, match="wider than the FP64 default"):
+        _cases(monkeypatch, tmp_path, {"BasicMath/a.yaml": _doc("a", "arm_add_f64", comparison={"atol": 0.5})},
+               modules={"basic": _WIDE})
+
+
+def test_a_q63_output_writes_both_extremes_as_valid_c(monkeypatch, tmp_path) -> None:
+    _, source, header = _render(monkeypatch, tmp_path, module=_WIDE, golden="hct_ref", entry="arm_power_q31")
+    assert "static const q63_t case_a_expected_output[]" in header
+    assert "(-9223372036854775807LL - 1), 9223372036854775807" in header
+    assert "EXACT_INT" in source
+
+
+def test_uint8_and_uint32_operands_keep_their_types(monkeypatch, tmp_path) -> None:
+    _, source, header = _render(monkeypatch, tmp_path, module=_WIDE, golden="hct_ref", entry="arm_select_u8")
+    assert "static const uint8_t case_a_pSrc[]" in header and "static const uint32_t case_a_pMask[]" in header
+    assert "0, 4294967295" in header and "4294967295u, /* fill */" in source
+    assert "const uint32_t* __restrict arg_pMask" in source
+
+
+def test_q63_and_float64_scalars(monkeypatch, tmp_path) -> None:
+    _, source, _ = _render(monkeypatch, tmp_path, module=_WIDE, golden="hct_ref", entry="arm_shift_q63")
+    assert "(-9223372036854775807LL - 1), /* bias */" in source and "0.1, /* scale */" in source
+
+
+@pytest.mark.parametrize("element, value, said", [
+    ("q63_t", 2**63, "outside q63_t"), ("q63_t", -2**63 - 1, "outside q63_t"), ("uint32_t", -1, "outside uint32_t"),
+    ("uint8_t", 256, "outside uint8_t"), ("float64_t", float("inf"), "non-finite"), ("float64_t", 10**400, "overflows"),
+    ("float64_t", "0.1", "takes a number"), ("q63_t", 1.0, "takes an integer"),
+])
+def test_a_wide_scalar_out_of_range_is_refused(element, value, said) -> None:
+    from helia_core_tester.generation.pack_case import scalar_literal
+    from helia_core_tester.pack import Param
+
+    with pytest.raises(PackError, match=said):
+        scalar_literal(Param("x", element, "in", False, element), value, "case")
+
+
+@pytest.mark.parametrize("value, dtype, literal", [
+    (-2**63, np.int64, "(-9223372036854775807LL - 1)"), (2**63 - 1, np.int64, "9223372036854775807"),
+    (2**64 - 1, np.uint64, "18446744073709551615ULL"), (-2**31, np.int32, "-2147483648"), (7, np.int16, "7"),
+    (1.0, np.float64, "1.0"), (5e-324, np.float64, "5e-324"), (float("nan"), np.float64, "NAN"),
+    (float("-inf"), np.float64, "-INFINITY"), (0.1, np.float32, "0.1f"),
+])
+def test_wide_literals(value, dtype, literal) -> None:
+    from helia_core_tester.generation.utils.template_context import TemplateContextBuilder
+
+    assert TemplateContextBuilder.format_scalar_as_c_literal(value, dtype) == literal
+
+
+def test_wide_literals_compile_and_round_trip(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    from helia_core_tester.generation.utils.template_context import TemplateContextBuilder as B
+
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("no host C compiler")
+    doubles = [0.1, 1.0 / 3.0, 5e-324, -1.7976931348623157e308, 2.0**-1022]
+    ints = [-2**63, 2**63 - 1, 0, -1]
+    source = tmp_path / "w.c"
+    source.write_text(
+        "#include <stdio.h>\n#include <stdint.h>\n"
+        f"static const double d[] = {{{', '.join(B.format_scalar_as_c_literal(v, np.float64) for v in doubles)}}};\n"
+        f"static const int64_t q[] = {{{', '.join(B.format_scalar_as_c_literal(v, np.int64) for v in ints)}}};\n"
+        f"static const uint64_t u = {B.format_scalar_as_c_literal(2**64 - 1, np.uint64)};\n"
+        "int main(void) {\n"
+        "    for (int i = 0; i < 5; ++i) printf(\"%a\\n\", d[i]);\n"
+        "    for (int i = 0; i < 4; ++i) printf(\"%lld\\n\", (long long)q[i]);\n"
+        "    printf(\"%llu\\n\", (unsigned long long)u);\n    return 0;\n}\n")
+    binary = tmp_path / "w"
+    subprocess.run([cc, "-std=c99", "-Wall", "-Wextra", "-pedantic", "-Werror", str(source), "-o", str(binary)],
+                   check=True, capture_output=True, text=True)
+    lines = subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout.split()
+    assert [float.fromhex(line) for line in lines[:5]] == doubles
+    assert [int(line) for line in lines[5:9]] == ints and int(lines[9]) == 2**64 - 1
