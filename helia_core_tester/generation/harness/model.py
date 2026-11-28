@@ -199,6 +199,9 @@ class ArgumentPool:
     # fragment (`fragment(...)`) rendered against the case's context.
     file_scope: str = ""
     header_text: str = ""
+    # A C lvalue (over the pool's declarations) the kernel's returned value is stored into, for a kernel
+    # that returns a result rather than a status; the run then reports success.
+    return_into: str = ""
 
     @property
     def harness_inputs(self) -> Sequence[HarnessInput]:
@@ -274,6 +277,11 @@ class ArgumentPool:
         for local, ctype in self.run_params:
             if not ctype.strip():
                 raise HarnessError(f"{self.name}: run parameter {local!r} has no C type")
+        if self.return_into.strip() and (self.benchmark or self.fault is not None or self.calls is not None
+                                         or self.checks or self.post_call.strip() or self.cleanup.strip()
+                                         or self.test_body is not None):
+            raise HarnessError(f"{self.name}: a returned value is stored by the one kernel call, so it has no "
+                               "benchmark, fault, call list, rule check, post-pass, cleanup or test body")
         if self.outputs:
             if self.benchmark or self.fault is not None or self.calls is not None:
                 raise HarnessError(f"{self.name}: output slots have no benchmark, fault or call-list form")

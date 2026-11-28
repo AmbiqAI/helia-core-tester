@@ -54,13 +54,17 @@ _FUNCTIONS = [
     ("arm_shift_q63", [("in", "pSrc", "const q63_t *"), ("in", "bias", "q63_t"), ("in", "scale", "float64_t"),
                        ("out", "pDst", "q63_t *"), ("in", "blockSize", "uint32_t")]),
     ("arm_none_q15", [("in", "pSrc", "const q15_t *"), ("in", "blockSize", "uint32_t")]),
+    ("arm_sin_f32", [("in", "x", "float32_t")]),
+    ("arm_ptr_f32", [("in", "x", "float32_t")]),
+    ("arm_entropy_f64", [("in", "pSrcA", "const float64_t *"), ("in", "blockSize", "uint32_t")]),
     ("arm_max_f32", [("in", "pSrc", "const float32_t *"), ("in", "blockSize", "uint32_t"),
                      ("out", "pResult", "float32_t *"), ("out", "pIndex", "uint32_t *")]),
     ("arm_minmax_q15", [("in", "pSrc", "const q15_t *"), ("in", "blockSize", "uint32_t"),
                         ("out", "pMin", "q15_t *"), ("out", "pMax", "q15_t *")]),
 ]
 # Return types other than void.
-_RETURNS = {"arm_ret_f32": "float32_t", "arm_ret_q15": "dsp_status", "arm_minmax_q15": "dsp_status"}
+_RETURNS = {"arm_ret_f32": "float32_t", "arm_ret_q15": "dsp_status", "arm_minmax_q15": "dsp_status",
+            "arm_sin_f32": "float32_t", "arm_ptr_f32": "float32_t *", "arm_entropy_f64": "float64_t"}
 
 _BINARY = '''
 import numpy as np
@@ -912,10 +916,10 @@ def test_a_helper_runs_from_its_source_even_beside_stale_bytecode(monkeypatch, t
     assert "2, 2, 2, 2" in header
 
 
-def test_an_entry_returning_a_value_is_refused(monkeypatch, tmp_path) -> None:
-    with pytest.raises(PackError, match="arm_ret_f32 returns float32_t; a pack case calls only entries that return "
-                                        "void or the profile's status type dsp_status"):
-        _cases(monkeypatch, tmp_path, {"BasicMath/a.yaml": _doc("a", "arm_ret_f32")})
+def test_an_entry_returning_a_pointer_is_refused(monkeypatch, tmp_path) -> None:
+    with pytest.raises(PackError, match=r"arm_ptr_f32 returns float32_t \*; a pack case calls only entries that "
+                                        "return void, the profile's status type dsp_status, or a value"):
+        _cases(monkeypatch, tmp_path, {"BasicMath/a.yaml": _doc("a", "arm_ptr_f32")}, modules={"basic": _RET})
 
 
 def test_an_entry_returning_the_status_type_is_accepted(monkeypatch, tmp_path) -> None:
@@ -1156,3 +1160,74 @@ def test_an_output_slot_with_a_bad_comparison_is_refused(slot, said) -> None:
                         scratch_buffer=False, inputs=())
     with pytest.raises(HarnessError, match=said):
         pool.validate()
+
+
+# --- returned values -----------------------------------------------------------------------------
+
+_RET = _module(
+    "    entry, form = case.entry, case.values.get('form', 'ok')\n"
+    "    if entry == 'arm_sin_f32':\n"
+    "        return CaseSpec(arrays={}, output='return', output_count=2 if form == 'two' else 1,\n"
+    "                        scalars={'x': 0.5}, golden=None if form == 'record' else np.array([0.4794255], dtype=np.float32))\n"
+    "    if entry == 'arm_entropy_f64':\n"
+    "        a = np.array([0.25, 0.75], dtype=np.float64)\n"
+    "        return CaseSpec(arrays={'pSrcA': a}, output='return', output_count=1, scalars={'blockSize': 2},\n"
+    "                        golden=np.array([0.5623351446188083], dtype=np.float64))\n"
+    "    a = np.arange(3, dtype=np.float32)\n"
+    "    return CaseSpec(arrays={'pSrcA': a}, outputs={'pDst': 3, 'return': 1}, scalars={'blockSize': 3},\n"
+    "                    goldens={'pDst': a, 'return': np.array([3.0], dtype=np.float32)})")
+
+
+def test_a_returned_value_is_stored_and_compared_as_an_output(monkeypatch, tmp_path) -> None:
+    (case,), _ = _cases(monkeypatch, tmp_path, {"BasicMath/a.yaml": _doc("a", "arm_ret_f32")}, modules={"basic": _RET})
+    assert case["resolved_tensor_dtypes"]["param:return"] == "FP32"
+    _, source, header = _render(monkeypatch, tmp_path / "r", module=_RET, golden="hct_ref", entry="arm_ret_f32")
+    assert "case_a_return_output[0] = arm_ret_f32(" in source
+    assert "case_a_pDst_output, /* pDst */" in source
+    assert "static const float32_t case_a_return_expected_output[]" in header
+    assert "HELIA_VALIDATE_OUTPUTS(\n        FLOAT,\n        case_a_return_output" in source
+
+
+def test_an_entry_of_scalars_alone_runs_with_no_arrays(monkeypatch, tmp_path) -> None:
+    _, source, header = _render(monkeypatch, tmp_path, module=_RET, golden="hct_ref", entry="arm_sin_f32")
+    assert "int32_t case_a_run(\n    void\n)" in source
+    assert "case_a_return_output[0] = arm_sin_f32(\n        0.5f /* x */" in source
+    assert "0.47942549f" in header
+
+
+def test_a_float64_returned_value_compares_as_a_double(monkeypatch, tmp_path) -> None:
+    _, source, header = _render(monkeypatch, tmp_path, module=_RET, golden="hct_ref", entry="arm_entropy_f64")
+    assert "static const float64_t case_a_return_expected_output[]" in header and "0.5623351446188083" in header
+    check = source[source.index("HELIA_VALIDATE_OUTPUTS(\n        FLOAT,\n        case_a_return_output"):]
+    assert "1e-07,\n" in check[:400] and "1e-07f" not in check[:400]
+
+
+def test_a_recorded_returned_value_starts_as_a_placeholder(monkeypatch, tmp_path) -> None:
+    case_dir, _, _ = _render(monkeypatch, tmp_path, module=_RET, entry="arm_sin_f32", params={"form": "record"})
+    assert (case_dir / "case_a.golden_placeholder").is_file()
+
+
+def test_a_returned_value_is_one_element(monkeypatch, tmp_path) -> None:
+    with pytest.raises(PackError, match="returns one float32_t, so output_count of return is 1, not 2"):
+        _render(monkeypatch, tmp_path, module=_RET, golden="hct_ref", entry="arm_sin_f32", params={"form": "two"})
+
+
+def test_a_value_return_cannot_carry_an_expected_status(monkeypatch, tmp_path) -> None:
+    with pytest.raises(PackError, match="arm_sin_f32 returns float32_t, so expected_status DSP_ARG can never be observed"):
+        _cases(monkeypatch, tmp_path, {"BasicMath/a.yaml": _doc("a", "arm_sin_f32", expected_status="DSP_ARG")},
+               modules={"basic": _RET})
+
+
+@pytest.mark.parametrize("fields, said", [
+    (dict(benchmark=True), "returned value is stored by the one kernel call"),
+    (dict(calls=({},)), "returned value is stored by the one kernel call"),
+    (dict(post_call="x = 1;"), "returned value is stored by the one kernel call"),
+])
+def test_a_returned_value_has_one_plain_call(fields, said) -> None:
+    from helia_core_tester.generation.harness import ArgumentPool, HarnessError, OutputSlot
+
+    base = dict(benchmark=False, scratch_buffer=False, inputs=(), outputs=(OutputSlot("c_return", 1),),
+                return_into="c_return_output[0]")
+    base.update(fields)
+    with pytest.raises(HarnessError, match=said):
+        ArgumentPool(name="c", values={}, **base).validate()

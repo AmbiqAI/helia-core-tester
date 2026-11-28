@@ -163,23 +163,23 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
         raise PackError(f"{where}: entry {entry} is not in the library's contract "
                         f"({getattr(contracts, 'path', None) or 'none'})")
     generator = registry.generator_for(entry, doc.get("generator"), where)
-    outputs = [p for p in function.params if p.direction == "out" and is_pointer(p.c_type)]
-    inputs = [p for p in function.params if p.direction == "in" and is_pointer(p.c_type)]
-    if not outputs:
-        raise PackError(f"{where}: {entry} has no output pointer; a pack case compares at least one")
     problem = signature_problem(function)
     if problem:
         raise PackError(f"{where}: {problem}")
-    output_element = element_type(primary_output(function).c_type)
-    output_dtype = ELEMENT_DTYPES[output_element]
-    input_element = element_type(inputs[0].c_type) if inputs else output_element
-    input_dtype = ELEMENT_DTYPES[input_element]
     expected = doc.get("expected_status")
     codes = set(status_codes)
     if expected is not None and expected not in codes:
         raise PackError(f"{where}: expected_status {expected} is not one of the profile's codes "
                         f"({', '.join(sorted(codes))})")
     _generation_problems(doc, where, function, contracts)
+    inputs = [p for p in function.params if p.direction == "in" and is_pointer(p.c_type)]
+    if not case_outputs(function):
+        raise PackError(f"{where}: {entry} has no output pointer and returns no value; a pack case compares at "
+                        "least one output")
+    output_element = primary_output(function)[1]
+    output_dtype = ELEMENT_DTYPES[output_element]
+    input_element = element_type(inputs[0].c_type) if inputs else output_element
+    input_dtype = ELEMENT_DTYPES[input_element]
     family = path.parent.name
     suite = "float" if output_element in FLOAT_ELEMENTS else "int"
     case: Dict[str, Any] = {
@@ -206,20 +206,41 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
     return case
 
 
-def primary_output(function: Any) -> Any:
+# The output a value-returning entry's result is compared as; `return` cannot name a C parameter.
+RETURN_OUTPUT = "return"
+
+
+def value_return(function: Any) -> Optional[str]:
+    """The element type `function` returns as its result, or None when it returns void or the status type."""
+    from helia_core_tester.core.harness import current_harness
+
+    returns = " ".join(str(function.returns).split())
+    return None if returns in ("void", current_harness().status.type) else returns
+
+
+def case_outputs(function: Any) -> List[Tuple[str, str]]:
+    """(name, element type) of every output a case compares: each output pointer, then a returned value."""
+    outputs = [(p.name, element_type(p.c_type)) for p in function.params
+               if p.direction == "out" and is_pointer(p.c_type)]
+    returned = value_return(function)
+    return outputs + ([(RETURN_OUTPUT, returned)] if returned is not None else [])
+
+
+def primary_output(function: Any) -> Tuple[str, str]:
     """The output a case's suite and descriptor comparison follow: its first float output, else its first."""
-    outputs = [p for p in function.params if p.direction == "out" and is_pointer(p.c_type)]
-    return next((p for p in outputs if element_type(p.c_type) in FLOAT_ELEMENTS), outputs[0])
+    outputs = case_outputs(function)
+    return next((o for o in outputs if o[1] in FLOAT_ELEMENTS), outputs[0])
 
 
 def _signature_dtypes(function: Any, input_dtype: str, output_dtype: str) -> Dict[str, str]:
     """The case's input and output dtypes plus every other float operand's, by parameter name, so precision
     filtering and the derived fp16/fp32 requirements see a float16 input or scalar beyond the first."""
     dtypes = {"input": input_dtype, "output": output_dtype}
-    for param in function.params:
-        dtype = ELEMENT_DTYPES.get(element_type(param.c_type))
+    for name, element in [(p.name, element_type(p.c_type)) for p in function.params] + [
+            (RETURN_OUTPUT, value_return(function) or "")]:
+        dtype = ELEMENT_DTYPES.get(element)
         if dtype in ("FP16", "FP32", "FP64"):
-            dtypes.setdefault(f"param:{param.name}", dtype)
+            dtypes.setdefault(f"param:{name}", dtype)
     return dtypes
 
 
@@ -231,14 +252,15 @@ def _generation_problems(doc: Mapping[str, Any], where: str, function: Any, cont
 
     status = current_harness().status
     success = status.success
-    returns = " ".join(str(function.returns).split())
-    if returns not in ("void", status.type):
-        raise PackError(f"{where}: {function.name} returns {returns}; a pack case calls only entries that return void "
-                        f"or the profile's status type {status.type}")
+    returned = value_return(function)
+    if returned is not None and returned not in INTEGER_SCALARS | FLOAT_SCALARS:
+        raise PackError(f"{where}: {function.name} returns {returned}; a pack case calls only entries that return void, "
+                        f"the profile's status type {status.type}, or a value of an element type it compares")
     expected = str(doc.get("expected_status", success))
-    if expected != success and str(function.returns).strip() == "void":
-        raise PackError(f"{where}: {function.name} returns void, so expected_status {expected} can never be observed")
-    outputs = [p for p in function.params if p.direction == "out" and is_pointer(p.c_type)]
+    if expected != success and status.type != " ".join(str(function.returns).split()):
+        raise PackError(f"{where}: {function.name} returns {' '.join(str(function.returns).split())}, so "
+                        f"expected_status {expected} can never be observed")
+    outputs = case_outputs(function)
     if expected != success and len(outputs) > 1:
         raise PackError(f"{where}: {function.name} has {len(outputs)} outputs, and a case with several outputs "
                         f"checks success only, not expected_status {expected}")

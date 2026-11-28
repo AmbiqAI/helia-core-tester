@@ -53,6 +53,7 @@ class HarnessPlan:
     void_return: bool = False
     run_calls: Sequence[str] = ()
     outputs: Sequence = ()
+    return_into: str = ""
 
 
 def plan_harness(pool: ArgumentPool, *, kernel_fn: str, sizer_fn: Optional[str], scratch_bytes: Optional[int],
@@ -95,6 +96,9 @@ def plan_harness(pool: ArgumentPool, *, kernel_fn: str, sizer_fn: Optional[str],
     if kernel.returns.strip() == "void" and (fault is not None or pool.checks):
         raise HarnessError(f"{pool.name}: {kernel.name} returns void, so a fault edit or rule check has no status "
                            "to assert")
+    if pool.return_into.strip() and kernel.returns.strip() == "void":
+        raise HarnessError(f"{pool.name}: {kernel.name} returns void, so there is no value to store into "
+                           f"{pool.return_into}")
     for label, text in (("post-pass", pool.post_call), ("cleanup", pool.cleanup)):
         if text.strip() and kernel.returns.strip() == "void":
             raise HarnessError(f"{pool.name}: a {label} needs a status to stop on, but {kernel.name} returns void")
@@ -165,6 +169,7 @@ def plan_harness(pool: ArgumentPool, *, kernel_fn: str, sizer_fn: Optional[str],
         run_calls=[call(False, overrides)
                    for overrides in pool.calls or (({},) if pool.post_call.strip() or pool.cleanup.strip() else ())],
         outputs=tuple(pool.outputs),
+        return_into=pool.return_into.strip(),
     )
 
 
