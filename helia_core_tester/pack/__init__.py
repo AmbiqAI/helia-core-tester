@@ -16,7 +16,10 @@ the library's host reference build (``generate --golden record``). An entry with
 (API 1.1) gives ``outputs``, every output pointer's element count, and ``goldens`` in place of ``output``,
 ``output_count`` and ``golden``. A struct operand (API 1.2) is an ``Instance`` in ``instances``: initialised by a
 public init function from its other arguments, or field by field; an argument of it that holds a compared result
-is ``Output()``, and its element count is ``outputs["<param>.<argument>"]``.
+is ``Output()``, and its element count is ``outputs["<param>.<field>"]``, keyed by the struct field it initialises.
+When the init argument's name differs from that field's, ``Output(field="<field>")`` names the field: an
+``arm_mat_init_f32`` argument ``data`` that sets ``pData`` is ``Output(field="pData")``, counted as
+``outputs["pDst.pData"]``.
 
 The version is MAJOR.MINOR. hct runs a pack whose major is its own and whose minor is not newer; a
 breaking change bumps the major.
