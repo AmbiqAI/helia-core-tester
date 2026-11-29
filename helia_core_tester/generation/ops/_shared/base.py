@@ -957,6 +957,7 @@ class OperationBase(ABC):
                 raise HarnessError(f"{context['name']}: output slots validate every slice, so expected_status "
                                    f"{expected} is not supported")
         render_context = TemplateContextBuilder.build_validation_context(validation_key, dict(context), self.desc)
+        TemplateContextBuilder.check_output_slot_modes(validation_key, pool, render_context)
         # The build condition under which an `autovectorize_declines` entry declines (by precision).
         render_context.setdefault("autovectorize_declines_if",
                                   autovectorize_declines_if(str(context.get("input_dtype", ""))))

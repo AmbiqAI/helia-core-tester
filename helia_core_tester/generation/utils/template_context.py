@@ -271,6 +271,21 @@ class TemplateContextBuilder:
             "rtol": float(comparison["rtol"]),
         }
 
+    @staticmethod
+    def check_output_slot_modes(template_path: str, pool: Any, resolved: Dict[str, Any]) -> None:
+        """The float-mode invariant (issue #54) for each output slot, whose element type is its own or,
+        omitted, the case's output type."""
+        case_ctype = getattr(pool, "output_ctype", None) or resolved.get("output_dtype") or ""
+        case_mode = str(resolved.get("validation_mode", ""))
+        for slot in getattr(pool, "outputs", None) or ():
+            ctype = str(slot.ctype or case_ctype).strip().lower()
+            mode = str(slot.mode or case_mode).lower()
+            if ("float" in ctype or ctype == "double") and mode != "float":
+                raise ValueError(
+                    f"Validation-mode coercion: output slot '{slot.name}' of template '{template_path}' holds "
+                    f"'{ctype}' but is compared with '{mode}'. Float outputs require a float comparison."
+                )
+
     @classmethod
     def build_validation_context(
         cls,

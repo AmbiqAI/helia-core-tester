@@ -351,7 +351,7 @@ int32_t {{ name }}_test_case_run(void)
         failures
     );
     {% else %}
-    {% set slot_suffix = "" if slot.ctype in ("float64_t", "double") else "f" %}
+    {% set slot_suffix = "" if (slot.ctype or output_dtype) in ("float64_t", "double") else "f" %}
     HELIA_VALIDATE_OUTPUTS(
         {{ slot.mode }},
         {{ slot.name }}_output,
