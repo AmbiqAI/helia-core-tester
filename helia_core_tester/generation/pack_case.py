@@ -16,7 +16,8 @@ import numpy as np
 from helia_core_tester.generation.ops._shared.base import OperationBase
 from helia_core_tester.pack import Buffer, Case, CaseSpec, Instance, Output, PackError, Param
 from helia_core_tester.generation.utils.template_context import TemplateContextBuilder
-from helia_core_tester.pack.descriptors import (DOUBLE_ELEMENTS, FLOAT_SCALARS, INTEGER_SCALARS, RETURN_OUTPUT,
+from helia_core_tester.pack.descriptors import (DOUBLE_ELEMENTS, FLOAT_SCALARS, INT_SCALARS, INTEGER_SCALARS,
+                                                RETURN_OUTPUT,
                                                 case_outputs, element_type, is_pointer, signature_problem,
                                                 struct_type, value_return)
 
@@ -32,6 +33,8 @@ ELEMENT_NUMPY: Dict[str, Any] = {
     "float32_t": np.float32, "float": np.float32, "float16_t": np.float16,
     "float64_t": np.float64, "double": np.float64,
 }
+# By-value types: the element types and `int`, which is never an array element.
+SCALAR_NUMPY: Dict[str, Any] = {**ELEMENT_NUMPY, "int": np.int32}
 
 
 def contract_params(function: Any) -> tuple[Param, ...]:
@@ -39,18 +42,41 @@ def contract_params(function: Any) -> tuple[Param, ...]:
                  for p in function.params)
 
 
-def scalar_literal(param: Param, value: Any, where: str) -> str:
+def enum_literal(param: Param, value: Any, where: str, enums: Mapping[str, Any]) -> str:
+    """The enumerator a by-value enum parameter is given, by name or by value; it must be one of its type's."""
+    enum = enums[param.element]
+    if isinstance(value, str):
+        if enum.value_of(value) is not None:
+            return value
+        other = next((e.name for e in enums.values() if e.value_of(value) is not None), None)
+        if other is not None:
+            raise PackError(f"{where}: {param.name} is {enum.name}, but {value} is an enumerator of {other}")
+        raise PackError(f"{where}: {param.name} = {value!r} is not an enumerator of {enum.name} "
+                        f"({', '.join(name for name, _ in enum.enumerators)})")
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise PackError(f"{where}: {param.name} ({enum.name}) takes an enumerator name or its integer value, "
+                        f"got {value!r}")
+    name = enum.name_of(int(value))
+    if name is None:
+        raise PackError(f"{where}: {param.name} = {int(value)} is not the value of an enumerator of {enum.name} "
+                        f"({', '.join(f'{n} = {v}' for n, v in enum.enumerators)})")
+    return name
+
+
+def scalar_literal(param: Param, value: Any, where: str, enums: Mapping[str, Any] = {}) -> str:
     """A C literal for a by-value parameter, checked against its type."""
-    if param.element in INTEGER_SCALARS:
+    if param.element in enums and not param.pointer:
+        return enum_literal(param, value, where, enums)
+    if param.element in INTEGER_SCALARS | INT_SCALARS:
         if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
             raise PackError(f"{where}: {param.name} ({param.element}) takes an integer, got {value!r}")
-        info = np.iinfo(ELEMENT_NUMPY[param.element])
+        info = np.iinfo(SCALAR_NUMPY[param.element])
         if not info.min <= int(value) <= info.max:
             raise PackError(f"{where}: {param.name} = {int(value)} is outside {param.element} "
                             f"[{info.min}, {info.max}]")
         if param.element.startswith("uint"):
             return f"{int(value)}u"
-        return TemplateContextBuilder.format_scalar_as_c_literal(int(value), ELEMENT_NUMPY[param.element])
+        return TemplateContextBuilder.format_scalar_as_c_literal(int(value), SCALAR_NUMPY[param.element])
     if param.element in FLOAT_SCALARS:
         if isinstance(value, bool) or not isinstance(value, (int, float, np.floating, np.integer)):
             raise PackError(f"{where}: {param.name} ({param.element}) takes a number, got {value!r}")
@@ -146,7 +172,7 @@ class PackCaseGenerator(OperationBase):
             raise PackError(f"{name}: entry {entry} is not in the library's contract")
         contracts = load_current_contracts()
         types = contracts.types
-        problem = signature_problem(function, types)
+        problem = signature_problem(function, types, contracts.enums)
         if problem:
             raise PackError(f"{name}: {problem}")
         decided = [key for key in ("entry_sizer", "autovectorize_declines") if self.desc.get(key)]
@@ -183,7 +209,7 @@ class PackCaseGenerator(OperationBase):
         if set(spec.scalars) != set(scalars):
             raise PackError(f"{name}: scalars {sorted(spec.scalars)} must be exactly {entry}'s value parameters "
                             f"{sorted(scalars)}")
-        values = {key: scalar_literal(scalars[key], value, name) for key, value in spec.scalars.items()}
+        values = {key: scalar_literal(scalars[key], value, name, contracts.enums) for key, value in spec.scalars.items()}
 
         goldens: Dict[str, np.ndarray] = {}
         for output in outputs:
@@ -403,13 +429,13 @@ class PackCaseGenerator(OperationBase):
                 return f"{name}_{param.name}_{arg}"
             if is_pointer(c_type):
                 raise PackError(f"{where}: {arg} is {c_type}, so it takes an array, a Buffer or Output(), not {value!r}")
-            return scalar_literal(Param(arg, c_type, "in", False, element), value, where)
+            return scalar_literal(Param(arg, c_type, "in", False, element), value, where, contracts.enums)
 
         if instance.init is not None:
             init = contracts.find(instance.init)
             if init is None:
                 raise PackError(f"{where}: init {instance.init!r} is not in the library's contract")
-            problem = signature_problem(init, contracts.types)
+            problem = signature_problem(init, contracts.types, contracts.enums)
             if problem:
                 raise PackError(f"{where}: {problem}")
             targets = [p for p in init.params if struct_type(p.c_type, contracts.types) is struct]
@@ -440,7 +466,8 @@ class PackCaseGenerator(OperationBase):
             init_values = {}
             for field_name, field_decl in fields.items():
                 if field_decl.extent or field_decl.c_type.count("*") > 1 or (
-                        not is_pointer(field_decl.c_type) and element_type(field_decl.c_type) not in INTEGER_SCALARS | FLOAT_SCALARS):
+                        not is_pointer(field_decl.c_type) and element_type(field_decl.c_type) not in INTEGER_SCALARS | FLOAT_SCALARS | INT_SCALARS
+                        and element_type(field_decl.c_type) not in contracts.enums):
                     raise PackError(f"{where}: field {field_name} is {field_decl.c_type}{field_decl.extent}, which "
                                     "a field-by-field instance cannot set; give the instance an init")
                 init_values[f".{field_name}"] = argument(field_name, field_decl.c_type, instance.args[field_name])

@@ -20,6 +20,9 @@ is ``Output()``, and its element count is ``outputs["<param>.<field>"]``, keyed 
 When the init argument's name differs from that field's, ``Output(field="<field>")`` names the field: an
 ``arm_mat_init_f32`` argument ``data`` that sets ``pData`` is ``Output(field="pData")``, counted as
 ``outputs["pDst.pData"]``.
+A by-value ``int`` (API 1.3) takes an integer in the 32-bit int range. A by-value enum the contract exports (its
+``enums``) takes one of that type's enumerators, by name (``"ARM_SORT_ASCENDING"``) or by integer value; the call is
+written with the enumerator's name. A name or value that is not an enumerator of the parameter's own enum is refused.
 
 The version is MAJOR.MINOR. hct runs a pack whose major is its own and whose minor is not newer; a
 breaking change bumps the major.
@@ -36,7 +39,7 @@ import numpy as np
 
 from helia_core_tester.core.errors import ConfigurationError
 
-API_VERSION: Tuple[int, int] = (1, 2)
+API_VERSION: Tuple[int, int] = (1, 3)
 DESCRIPTOR_SCHEMA = "hct/descriptor/1"
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")

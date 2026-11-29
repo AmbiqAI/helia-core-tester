@@ -41,6 +41,8 @@ INTEGER_SCALARS = frozenset({
     "int64_t", "q63_t",
 })
 FLOAT_SCALARS = frozenset({"float32_t", "float", "float16_t", "float64_t", "double"})
+# By-value C `int`, a 32-bit int on every target hct builds for. Not an element type: never an array or a result.
+INT_SCALARS = frozenset({"int"})
 DOUBLE_ELEMENTS = frozenset({"float64_t", "double"})
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,95}")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -74,7 +76,7 @@ def operand_element(param: Any, types: Mapping[str, Any]) -> Optional[str]:
                  and element_type(f.c_type) in ELEMENT_DTYPES), None)
 
 
-def signature_problem(function: Any, types: Mapping[str, Any] = {}) -> Optional[str]:
+def signature_problem(function: Any, types: Mapping[str, Any] = {}, enums: Mapping[str, Any] = {}) -> Optional[str]:
     """Why a pack case cannot call `function` with what it supports, or None."""
     for param in function.params:
         element = element_type(param.c_type)
@@ -89,7 +91,7 @@ def signature_problem(function: Any, types: Mapping[str, Any] = {}) -> Optional[
             if element not in ELEMENT_DTYPES:
                 return (f"{function.name}: {param.name} is {param.c_type}, which pack cases do not support yet "
                         f"(they take {', '.join(sorted(ELEMENT_DTYPES))})")
-        elif element not in INTEGER_SCALARS | FLOAT_SCALARS:
+        elif element not in INTEGER_SCALARS | FLOAT_SCALARS | INT_SCALARS and element not in enums:
             return f"{function.name}: {param.name} is {param.c_type}, which pack scalars do not support yet"
     return None
 
@@ -177,7 +179,7 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
                         f"({getattr(contracts, 'path', None) or 'none'})")
     generator = registry.generator_for(entry, doc.get("generator"), where)
     types = getattr(contracts, "types", {}) or {}
-    problem = signature_problem(function, types)
+    problem = signature_problem(function, types, getattr(contracts, "enums", {}) or {})
     if problem:
         raise PackError(f"{where}: {problem}")
     expected = doc.get("expected_status")
