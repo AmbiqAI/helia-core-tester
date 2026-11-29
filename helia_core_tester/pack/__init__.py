@@ -134,7 +134,10 @@ class Buffer:
 
 @dataclass(frozen=True)
 class Output:
-    """The buffer an instance argument points to holds a compared result: `outputs["<param>.<argument>"]`."""
+    """The buffer an instance argument points to holds a compared result: `outputs["<param>.<field>"]`, where
+    `field` is the struct field the argument becomes; it defaults to the argument's own name."""
+
+    field: Optional[str] = None
 
 
 @dataclass(frozen=True)

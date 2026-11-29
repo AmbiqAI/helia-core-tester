@@ -202,7 +202,7 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
         "entry": entry,
         "params": dict(doc.get("params") or {}),
         "suite": suite,
-        "resolved_tensor_dtypes": _signature_dtypes(function, input_dtype, output_dtype),
+        "resolved_tensor_dtypes": _signature_dtypes(function, input_dtype, output_dtype, types),
         "resolved_comparison": _comparison(doc, output_dtype, where),
     }
     for key in ("description", "expected_status", "required_capabilities", "degenerate_golden_reason"):
@@ -266,12 +266,20 @@ def primary_output(function: Any, types: Mapping[str, Any] = {}) -> Tuple[str, s
     return next((o for o in outputs if o[1] in FLOAT_ELEMENTS), outputs[0])
 
 
-def _signature_dtypes(function: Any, input_dtype: str, output_dtype: str) -> Dict[str, str]:
-    """The case's input and output dtypes plus every other float operand's, by parameter name, so precision
-    filtering and the derived fp16/fp32 requirements see a float16 input or scalar beyond the first."""
+def _signature_dtypes(function: Any, input_dtype: str, output_dtype: str,
+                      types: Mapping[str, Any] = {}) -> Dict[str, str]:
+    """The case's input and output dtypes plus every other float operand's, by parameter name (a struct
+    operand's float fields as `<param>.<field>`), so precision filtering and the derived fp16/fp32
+    requirements see a float16 input, scalar or struct field beyond the first."""
     dtypes = {"input": input_dtype, "output": output_dtype}
-    for name, element in [(p.name, element_type(p.c_type)) for p in function.params] + [
-            (RETURN_OUTPUT, value_return(function) or "")]:
+    operands = []
+    for p in function.params:
+        struct = struct_type(p.c_type, types)
+        if struct is None:
+            operands.append((p.name, element_type(p.c_type)))
+        else:
+            operands += [(f"{p.name}.{f.name}", element_type(f.c_type)) for f in struct.fields]
+    for name, element in operands + [(RETURN_OUTPUT, value_return(function) or "")]:
         dtype = ELEMENT_DTYPES.get(element)
         if dtype in ("FP16", "FP32", "FP64"):
             dtypes.setdefault(f"param:{name}", dtype)
@@ -294,7 +302,12 @@ def _generation_problems(doc: Mapping[str, Any], where: str, function: Any, cont
     if expected != success and status.type != " ".join(str(function.returns).split()):
         raise PackError(f"{where}: {function.name} returns {' '.join(str(function.returns).split())}, so "
                         f"expected_status {expected} can never be observed")
-    outputs = case_outputs(function, getattr(contracts, "types", {}) or {})
+    types = getattr(contracts, "types", {}) or {}
+    outputs = case_outputs(function, types)
+    structs = [p.name for p in function.params if struct_type(p.c_type, types) is not None]
+    if expected != success and structs:
+        raise PackError(f"{where}: {function.name} takes struct operands ({', '.join(structs)}), and a case with "
+                        f"struct operands checks success only, not expected_status {expected}")
     if expected != success and len(outputs) > 1:
         raise PackError(f"{where}: {function.name} has {len(outputs)} outputs, and a case with several outputs "
                         f"checks success only, not expected_status {expected}")

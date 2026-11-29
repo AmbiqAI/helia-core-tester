@@ -273,7 +273,7 @@ class PackCaseGenerator(OperationBase):
                 self._render_instance(p, instances[p.name], counts, header, source, guarded, pre_call, arm,
                                       check, values)
         for p in params:
-            if not (p.pointer and p.direction == "in,out"):
+            if not (p.pointer and p.direction == "in,out") or p.name in instances:
                 continue
             size = int(arrays[p.name].size)
             buffer = f"{name}_{p.name}_output" if p.name in compared else f"{name}_{p.name}_buffer"
@@ -354,10 +354,22 @@ class PackCaseGenerator(OperationBase):
             element = element_type(c_type)
             label = f"{param.name}.{arg}"
             if isinstance(value, Output):
+                field = value.field if value.field is not None else arg
+                field_decl = next((f for f in struct.fields if f.name == field), None)
+                if field_decl is None:
+                    raise PackError(f"{where}: Output() of {arg} names field {field!r}, which {struct.name} lacks")
+                if instance.init is None and field != arg:
+                    raise PackError(f"{where}: with no init, Output() of field {arg} cannot name field {field!r}")
+                pointee = c_type.split("*")[0].split()
+                if c_type.count("*") != 1 or "const" in pointee or element != element_type(field_decl.c_type) \
+                        or field_decl.c_type.count("*") != 1:
+                    raise PackError(f"{where}: Output() of {arg} ({c_type}) must be a writable pointer to the "
+                                    f"element of field {field} ({field_decl.c_type})")
+                label = f"{param.name}.{field}"
                 if label not in counts:
                     raise PackError(f"{where}: {arg} is Output(), so outputs must give {label!r} its element count")
                 used_outputs.add(label)
-                return f"{name}_{param.name}_{arg}_output"
+                return f"{name}_{param.name}_{field}_output"
             if isinstance(value, Buffer):
                 if element not in ELEMENT_NUMPY or not is_pointer(c_type):
                     raise PackError(f"{where}: {arg} is {c_type}, which a Buffer cannot stand for")
@@ -390,6 +402,9 @@ class PackCaseGenerator(OperationBase):
             init = contracts.find(instance.init)
             if init is None:
                 raise PackError(f"{where}: init {instance.init!r} is not in the library's contract")
+            problem = signature_problem(init, contracts.types)
+            if problem:
+                raise PackError(f"{where}: {problem}")
             targets = [p for p in init.params if struct_type(p.c_type, contracts.types) is struct]
             if len(targets) != 1 or "const" in targets[0].c_type.split("*")[0].split():
                 raise PackError(f"{where}: {init.name} does not take one writable {struct.name} pointer to initialise")

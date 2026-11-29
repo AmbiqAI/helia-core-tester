@@ -68,6 +68,7 @@ _TYPES = [
     ("arm_matrix_instance_f32", [("numRows", "uint16_t"), ("numCols", "uint16_t"), ("pData", "float32_t *")]),
     ("arm_fir_instance_q15", [("numTaps", "uint16_t"), ("pState", "q15_t *"), ("pCoeffs", "const q15_t *")]),
     ("arm_window_instance_f32", [("pTable", "const float32_t *"), ("lut", "float32_t", "[4]")]),
+    ("arm_mixed_instance_f32", [("pA", "const float32_t *"), ("pB", "const float16_t *")]),
 ]
 _FUNCTIONS += [
     ("arm_mat_init_f32", [("in,out", "S", "arm_matrix_instance_f32 *"), ("in", "nRows", "uint16_t"),
@@ -79,6 +80,16 @@ _FUNCTIONS += [
     ("arm_fir_q15", [("in", "S", "const arm_fir_instance_q15 *"), ("in", "pSrc", "const q15_t *"),
                      ("out", "pDst", "q15_t *"), ("in", "blockSize", "uint32_t")]),
     ("arm_win_f32", [("in", "S", "const arm_window_instance_f32 *"), ("out", "pDst", "float32_t *")]),
+    ("arm_mat_init_data_f32", [("in,out", "S", "arm_matrix_instance_f32 *"), ("in", "nRows", "uint16_t"),
+                               ("in", "nColumns", "uint16_t"), ("in", "data", "float32_t *")]),
+    ("arm_mat_init_q15data_f32", [("in,out", "S", "arm_matrix_instance_f32 *"), ("in", "nRows", "uint16_t"),
+                                  ("in", "nColumns", "uint16_t"), ("in", "pData", "q15_t *")]),
+    ("arm_mat_init_rows_f32", [("in,out", "S", "arm_matrix_instance_f32 *"), ("in", "nRows", "uint16_t"),
+                               ("in", "nColumns", "uint16_t"), ("in", "pData", "float32_t * *")]),
+    ("arm_mat_acc_f32", [("in,out", "pAcc", "arm_matrix_instance_f32 *"), ("in", "pSrc", "const float32_t *"),
+                         ("out", "pDst", "float32_t *"), ("in", "blockSize", "uint32_t")]),
+    ("arm_mixed_f32", [("in", "S", "const arm_mixed_instance_f32 *"), ("out", "pDst", "float32_t *"),
+                       ("in", "blockSize", "uint32_t")]),
 ]
 # Return types other than void.
 _RETURNS = {"arm_ret_f32": "float32_t", "arm_ret_q15": "dsp_status", "arm_minmax_q15": "dsp_status",
@@ -1327,6 +1338,12 @@ _MAT = _module(
     "                                                   'pState': Buffer(6), 'blockSize': 4})\n"
     "        return CaseSpec(arrays={'pSrc': np.arange(4, dtype=np.int16)}, outputs={'pDst': 4},\n"
     "                        instances={'S': s}, scalars={'blockSize': 4})\n"
+    "    if case.entry == 'arm_mat_acc_f32':\n"
+    "        return CaseSpec(arrays={'pSrc': a}, outputs={'pDst': 4}, scalars={'blockSize': 4},\n"
+    "                        instances={'pAcc': mat(a)})\n"
+    "    if case.entry == 'arm_mixed_f32':\n"
+    "        return CaseSpec(arrays={}, outputs={'pDst': 4}, scalars={'blockSize': 4},\n"
+    "                        instances={'S': Instance(args={'pA': a, 'pB': a.astype(np.float16)})})\n"
     "    if case.entry == 'arm_win_f32':\n"
     "        return CaseSpec(arrays={}, outputs={'pDst': 4}, scalars={},\n"
     "                        instances={'S': Instance(args={'pTable': a, 'lut': 1.0})})\n"
@@ -1348,6 +1365,20 @@ _MAT = _module(
     "        instances['pSrcA'] = Instance(args={'numRows': 2, 'pData': a})\n"
     "    if form == 'plain':\n"
     "        instances['pSrcA'] = a\n"
+    "    if form == 'renamed':\n"
+    "        instances['pDst'] = Instance(init='arm_mat_init_data_f32',\n"
+    "                                     args={'nRows': 2, 'nColumns': 2, 'data': Output(field='pData')})\n"
+    "    if form == 'renamed_unknown':\n"
+    "        instances['pDst'] = Instance(init='arm_mat_init_data_f32',\n"
+    "                                     args={'nRows': 2, 'nColumns': 2, 'data': Output(field='pNope')})\n"
+    "    if form == 'renamed_fields':\n"
+    "        instances['pDst'] = Instance(args={'numRows': 2, 'numCols': 2, 'pData': Output(field='numRows')})\n"
+    "    if form == 'mistyped':\n"
+    "        instances['pDst'] = Instance(init='arm_mat_init_q15data_f32',\n"
+    "                                     args={'nRows': 2, 'nColumns': 2, 'pData': Output()})\n"
+    "    if form == 'rows':\n"
+    "        instances['pSrcA'] = Instance(init='arm_mat_init_rows_f32', args={'nRows': 2, 'nColumns': 2,\n"
+    "                                                                       'pData': Buffer(4)})\n"
     "    if form == 'init_of_other':\n"
     "        instances['pSrcA'] = Instance(init='arm_fir_init_q15', args={})\n"
     "    return CaseSpec(arrays={}, outputs=outputs, scalars={}, instances=instances)")
@@ -1438,3 +1469,39 @@ def test_a_bad_type_in_the_contract_is_refused(monkeypatch, tmp_path, edit, said
 
     with pytest.raises(contract_ir.ContractError, match=said):
         load_current_contracts()
+
+
+def test_an_output_can_name_the_field_its_init_argument_becomes(monkeypatch, tmp_path) -> None:
+    _, source, header = _render(monkeypatch, tmp_path, module=_MAT, golden="record", entry="arm_mat_add_f32",
+                                params={"form": "renamed"})
+    assert "arm_mat_init_data_f32(&case_a_pDst, 2u, 2u, case_a_pDst_pData_output);" in source
+    assert "case_a_pDst_pData_expected_output" in header
+
+
+@pytest.mark.parametrize("form, said", [
+    ("renamed_unknown", "names field 'pNope', which arm_matrix_instance_f32 lacks"),
+    ("renamed_fields", "with no init, Output\\(\\) of field pData cannot name field 'numRows'"),
+    ("mistyped", r"Output\(\) of pData \(q15_t \*\) must be a writable pointer to the element of field pData"),
+    ("rows", r"pData is float32_t \* \*, a pointer to pointers"),
+])
+def test_an_init_argument_the_struct_cannot_take_is_refused(monkeypatch, tmp_path, form, said) -> None:
+    with pytest.raises(PackError, match=said):
+        _render(monkeypatch, tmp_path, module=_MAT, golden="record", entry="arm_mat_add_f32", params={"form": form})
+
+
+def test_an_in_out_struct_beside_a_plain_output_renders(monkeypatch, tmp_path) -> None:
+    _, source, _ = _render(monkeypatch, tmp_path, module=_MAT, golden="record", entry="arm_mat_acc_f32")
+    assert "arm_mat_init_f32(&case_a_pAcc, 2u, 2u, case_a_pAcc_pData);" in source
+    assert "&case_a_pAcc, /* pAcc */" in source and "case_a_pDst_output, /* pDst */" in source
+
+
+def test_every_float_field_of_a_struct_operand_is_in_the_precision_metadata(monkeypatch, tmp_path) -> None:
+    (case,), _ = _cases(monkeypatch, tmp_path, {"Matrix/a.yaml": _doc("a", "arm_mixed_f32")}, modules={"basic": _MAT})
+    dtypes = case["resolved_tensor_dtypes"]
+    assert dtypes["param:S.pA"] == "FP32" and dtypes["param:S.pB"] == "FP16"
+
+
+def test_a_struct_case_cannot_expect_an_error_status(monkeypatch, tmp_path) -> None:
+    with pytest.raises(PackError, match="takes struct operands \\(pSrcA, pSrcB, pDst\\).*not expected_status DSP_ARG"):
+        _cases(monkeypatch, tmp_path, {"Matrix/a.yaml": _doc("a", "arm_mat_add_f32", expected_status="DSP_ARG")},
+               modules={"basic": _MAT})
