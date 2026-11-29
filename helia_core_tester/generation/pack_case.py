@@ -73,7 +73,8 @@ def enum_assertions(used: Mapping[str, Any]) -> list:
     """One compile-time check per enumerator a case writes: its value in the header is the export's."""
     from helia_core_tester.generation.harness import StaticAssert
 
-    return [StaticAssert(f"{name} == {enum.value_of(name)}",
+    # Compared as long long: compared in the enum's own type, an unsigned header value equals a negative export.
+    return [StaticAssert(f"(long long)({name}) == {enum.value_of(name)}LL",
                          f"{name} is {enum.value_of(name)} in the kernel contract export; the export is stale for "
                          f"{enum.header}") for name, enum in sorted(used.items())]
 

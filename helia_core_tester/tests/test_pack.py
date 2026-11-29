@@ -1587,7 +1587,7 @@ def test_an_enum_scalar_is_written_as_its_enumerator(monkeypatch, tmp_path, valu
     _, source, _ = _render(monkeypatch, tmp_path, module=_SCALARS, entry="arm_order_q15", params={"value": value})
     assert "arm_order_q15(" in source and f"{written}, /* dir */" in source
     exported = {"ARM_SORT_ASCENDING": 1, "ARM_SORT_DESCENDING": 0}[written]
-    assert (f'_Static_assert({written} == {exported}, "{written} is {exported} in the kernel contract export; the export '
+    assert (f'_Static_assert((long long)({written}) == {exported}LL, "{written} is {exported} in the kernel contract export; the export '
             'is stale for Include/dsp.h");') in source
 
 
@@ -1616,7 +1616,8 @@ def test_an_instance_sets_enum_and_int_fields(monkeypatch, tmp_path) -> None:
     _, source, _ = _render(monkeypatch, tmp_path, module=_SCALARS, entry="arm_sort_q15", params={"value": 4})
     assert ("static arm_sort_instance_q15 case_a_S = { .alg = ARM_SORT_QUICK, .dir = ARM_SORT_ASCENDING, .depth = -2 };"
             in source)
-    assert "_Static_assert(ARM_SORT_ASCENDING == 1," in source and "_Static_assert(ARM_SORT_QUICK == 4," in source
+    assert "_Static_assert((long long)(ARM_SORT_ASCENDING) == 1LL," in source
+    assert "_Static_assert((long long)(ARM_SORT_QUICK) == 4LL," in source
 
 
 def test_a_stale_enum_value_fails_to_compile(monkeypatch, tmp_path) -> None:
@@ -1627,7 +1628,7 @@ def test_a_stale_enum_value_fails_to_compile(monkeypatch, tmp_path) -> None:
     if cc is None:
         pytest.skip("no host C compiler")
     _, source, _ = _render(monkeypatch, tmp_path, module=_SCALARS, entry="arm_sort_q15", params={"value": 4})
-    asserts = [line for line in source.splitlines() if line.startswith("_Static_assert(ARM_")]
+    asserts = [line for line in source.splitlines() if line.startswith("_Static_assert((long long)(ARM_")]
     assert len(asserts) == 2
     typedefs = "\n".join(line for line in (tmp_path / "Include" / "dsp.h").read_text().splitlines()
                           if line.startswith("typedef enum"))
@@ -1640,6 +1641,27 @@ def test_a_stale_enum_value_fails_to_compile(monkeypatch, tmp_path) -> None:
     assert compiles(typedefs).returncode == 0
     stale = compiles(typedefs.replace("ARM_SORT_QUICK = 4", "ARM_SORT_QUICK = 5"))
     assert stale.returncode != 0 and "ARM_SORT_QUICK is 4 in the kernel contract export" in stale.stderr
+
+
+def test_a_negative_export_does_not_match_an_unsigned_header_value(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    from helia_core_tester.contract.ir import EnumDecl
+    from helia_core_tester.generation.harness import render_declaration
+    from helia_core_tester.generation.pack_case import enum_assertions
+
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("no host C compiler")
+    enum = EnumDecl("arm_err_e", "Include/dsp.h", (("ARM_ERR", -1),))
+    (assertion,) = [render_declaration(a) for a in enum_assertions({"ARM_ERR": enum})]
+    assert assertion.startswith("_Static_assert((long long)(ARM_ERR) == -1LL,")
+    unit = tmp_path / "e.c"
+    for value, ok in (("-1", True), ("4294967295u", False)):
+        unit.write_text(f"typedef enum {{ ARM_ERR = {value} }} arm_err_e;\n{assertion}\n")
+        result = subprocess.run([cc, "-std=c11", "-fsyntax-only", str(unit)], capture_output=True, text=True)
+        assert (result.returncode == 0) == ok, (value, result.stderr)
 
 
 def test_a_static_assertion_message_must_be_plain_text() -> None:
