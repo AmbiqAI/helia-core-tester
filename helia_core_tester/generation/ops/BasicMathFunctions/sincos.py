@@ -80,6 +80,8 @@ class OpSinCos(OperationBase):
         context = {"name": name, "block_size": count, "output_dtype": "float16_t" if half else "float",
                    "kernel_fn": "arm_nn_sincos_f16" if half else "arm_nn_sincos_f32",
                    "input_array_str": literal(values), "validation_mode": "float"}
+        if half:
+            context["max_ulp"] = 1
         for output in reference.get_output_details():
             context[output["name"] + "_array_str"] = literal(reference.get_tensor(output["index"]).astype(dtype))
         template = "BasicMathFunctions/sincos/sincos"
