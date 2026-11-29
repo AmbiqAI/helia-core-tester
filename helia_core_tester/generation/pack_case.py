@@ -379,9 +379,13 @@ class PackCaseGenerator(OperationBase):
                 if isinstance(value.count, bool) or not isinstance(value.count, (int, np.integer)) or value.count < 0:
                     raise PackError(f"{where}: Buffer count {value.count!r} of {arg} is not a non-negative integer")
                 buffer = f"{name}_{param.name}_{arg}_buffer"
+                empty = int(value.count) == 0
                 guarded.append(GuardedBuffer(buffer, element, str(max(int(value.count), 1)), label=label))
-                arm.append(f"    HELIA_GUARD_ARM({buffer}, false);")
+                # An empty buffer's one-element placeholder is poisoned and must stay untouched.
+                arm.append(f"    HELIA_GUARD_ARM({buffer}, {'true' if empty else 'false'});")
                 check.append(f'    HELIA_GUARD_CHECK({buffer}, "{entry} {label}", failures);')
+                if empty:
+                    check.append(f'    HELIA_GUARD_CHECK_UNTOUCHED({buffer}, "{entry} {label}", failures);')
                 return buffer
             if isinstance(value, np.ndarray):
                 dtype = ELEMENT_NUMPY.get(element)

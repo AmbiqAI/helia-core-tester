@@ -1363,7 +1363,8 @@ _MAT = _module(
     "        return Instance(init='arm_mat_init_f32', args={'nRows': 2, 'nColumns': 2, 'pData': data})\n"
     "    if case.entry == 'arm_fir_q15':\n"
     "        s = Instance(init='arm_fir_init_q15', args={'numTaps': 3, 'pCoeffs': np.array([1, 2, 3], dtype=np.int16),\n"
-    "                                                   'pState': Buffer(6), 'blockSize': 4})\n"
+    "                                                   'pState': Buffer(0 if form == 'empty_state' else 6),\n"
+    "                                                   'blockSize': 4})\n"
     "        return CaseSpec(arrays={'pSrc': np.arange(4, dtype=np.int16)}, outputs={'pDst': 4},\n"
     "                        instances={'S': s}, scalars={'blockSize': 4})\n"
     "    if case.entry == 'arm_mat_acc_f32':\n"
@@ -1426,6 +1427,15 @@ def test_matrices_are_initialised_by_their_init_function(monkeypatch, tmp_path) 
     assert "&case_a_pSrcA, /* pSrcA */" in source and "&case_a_pDst /* pDst */" in source
     assert "HELIA_VALIDATE_OUTPUTS(\n        FLOAT,\n        case_a_pDst_pData_output" in source
     assert "static const float32_t case_a_pDst_pData_expected_output[]" in header
+
+
+def test_an_empty_instance_buffer_is_poisoned_and_must_stay_untouched(monkeypatch, tmp_path) -> None:
+    _, source, header = _render(monkeypatch, tmp_path, module=_MAT, entry="arm_fir_q15",
+                                params={"form": "empty_state"})
+    assert "HELIA_GUARD_ARM(case_a_S_pState_buffer, true);" in source
+    assert 'HELIA_GUARD_CHECK_UNTOUCHED(case_a_S_pState_buffer, "arm_fir_q15 S.pState", failures);' in source
+    _, source, _ = _render(monkeypatch, tmp_path / "full", module=_MAT, entry="arm_fir_q15")
+    assert "HELIA_GUARD_CHECK_UNTOUCHED(case_a_S_pState_buffer" not in source
 
 
 def test_an_instance_init_that_returns_a_status_is_checked(monkeypatch, tmp_path) -> None:
