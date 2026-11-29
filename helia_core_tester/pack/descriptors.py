@@ -60,7 +60,21 @@ def is_pointer(c_type: str) -> bool:
     return "*" in c_type
 
 
-def signature_problem(function: Any) -> Optional[str]:
+def struct_type(c_type: str, types: Mapping[str, Any]) -> Optional[Any]:
+    """The contract's struct a single-level pointer parameter points to, or None."""
+    return types.get(element_type(c_type)) if is_pointer(c_type) and c_type.count("*") == 1 else None
+
+
+def operand_element(param: Any, types: Mapping[str, Any]) -> Optional[str]:
+    """The element type a pointer operand holds: a struct's is that of its first element-pointer field."""
+    struct = struct_type(param.c_type, types)
+    if struct is None:
+        return element_type(param.c_type)
+    return next((element_type(f.c_type) for f in struct.fields if f.c_type.count("*") == 1 and not f.extent
+                 and element_type(f.c_type) in ELEMENT_DTYPES), None)
+
+
+def signature_problem(function: Any, types: Mapping[str, Any] = {}) -> Optional[str]:
     """Why a pack case cannot call `function` with what it supports, or None."""
     for param in function.params:
         element = element_type(param.c_type)
@@ -69,6 +83,8 @@ def signature_problem(function: Any) -> Optional[str]:
                     "pack cases do not support yet")
         if param.c_type.count("*") > 1:
             return f"{function.name}: {param.name} is {param.c_type}, a pointer to pointers, which pack cases do not support"
+        if struct_type(param.c_type, types) is not None:
+            continue
         if is_pointer(param.c_type):
             if element not in ELEMENT_DTYPES:
                 return (f"{function.name}: {param.name} is {param.c_type}, which pack cases do not support yet "
@@ -160,7 +176,8 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
         raise PackError(f"{where}: entry {entry} is not in the library's contract "
                         f"({getattr(contracts, 'path', None) or 'none'})")
     generator = registry.generator_for(entry, doc.get("generator"), where)
-    problem = signature_problem(function)
+    types = getattr(contracts, "types", {}) or {}
+    problem = signature_problem(function, types)
     if problem:
         raise PackError(f"{where}: {problem}")
     expected = doc.get("expected_status")
@@ -170,12 +187,12 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
                         f"({', '.join(sorted(codes))})")
     _generation_problems(doc, where, function, contracts)
     inputs = [p for p in function.params if p.direction == "in" and is_pointer(p.c_type)]
-    if not case_outputs(function) and not inout_pointers(function):
+    if not case_outputs(function, types) and not inout_pointers(function, types):
         raise PackError(f"{where}: {entry} has no output or in,out pointer and returns no value; a pack case "
                         "compares at least one output")
-    output_element = primary_output(function)[1]
+    output_element = primary_output(function, types)[1]
     output_dtype = ELEMENT_DTYPES[output_element]
-    input_element = element_type(inputs[0].c_type) if inputs else output_element
+    input_element = next((e for e in (operand_element(p, types) for p in inputs) if e), output_element)
     input_dtype = ELEMENT_DTYPES[input_element]
     family = path.parent.name
     suite = "float" if output_element in FLOAT_ELEMENTS else "int"
@@ -185,7 +202,7 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
         "entry": entry,
         "params": dict(doc.get("params") or {}),
         "suite": suite,
-        "resolved_tensor_dtypes": _signature_dtypes(function, input_dtype, output_dtype),
+        "resolved_tensor_dtypes": _signature_dtypes(function, input_dtype, output_dtype, types),
         "resolved_comparison": _comparison(doc, output_dtype, where),
     }
     for key in ("description", "expected_status", "required_capabilities", "degenerate_golden_reason"):
@@ -215,33 +232,54 @@ def value_return(function: Any) -> Optional[str]:
     return None if returns in ("void", current_harness().status.type) else returns
 
 
-def case_outputs(function: Any) -> List[Tuple[str, str]]:
-    """(name, element type) of every output a case compares: each output pointer, then a returned value."""
-    outputs = [(p.name, element_type(p.c_type)) for p in function.params
-               if p.direction == "out" and is_pointer(p.c_type)]
+def case_outputs(function: Any, types: Mapping[str, Any] = {}) -> List[Tuple[str, str]]:
+    """(name, element type) of every output a case compares: each output pointer, each writable element pointer
+    of a struct an output pointer points to (as `<param>.<field>`), then a returned value."""
+    outputs = []
+    for p in function.params:
+        if p.direction != "out" or not is_pointer(p.c_type):
+            continue
+        struct = struct_type(p.c_type, types)
+        if struct is None:
+            outputs.append((p.name, element_type(p.c_type)))
+            continue
+        for field_decl in struct.fields:
+            pointee = field_decl.c_type.split("*")[0].split()
+            if field_decl.c_type.count("*") == 1 and not field_decl.extent and "const" not in pointee \
+                    and element_type(field_decl.c_type) in ELEMENT_DTYPES:
+                outputs.append((f"{p.name}.{field_decl.name}", element_type(field_decl.c_type)))
     returned = value_return(function)
     return outputs + ([(RETURN_OUTPUT, returned)] if returned is not None else [])
 
 
-def inout_pointers(function: Any) -> List[Tuple[str, str]]:
-    """(name, element type) of every in,out pointer: a case gives its initial contents and may compare it."""
+def inout_pointers(function: Any, types: Mapping[str, Any] = {}) -> List[Tuple[str, str]]:
+    """(name, element type) of every in,out element pointer: a case gives its initial contents and may compare
+    it. A struct pointer is an instance, not one of these."""
     return [(p.name, element_type(p.c_type)) for p in function.params
-            if p.direction == "in,out" and is_pointer(p.c_type)]
+            if p.direction == "in,out" and is_pointer(p.c_type) and struct_type(p.c_type, types) is None]
 
 
-def primary_output(function: Any) -> Tuple[str, str]:
+def primary_output(function: Any, types: Mapping[str, Any] = {}) -> Tuple[str, str]:
     """The output a case's suite and descriptor comparison follow: its first float output, else its first; an
     entry whose only results are in,out pointers follows those."""
-    outputs = case_outputs(function) or inout_pointers(function)
+    outputs = case_outputs(function, types) or inout_pointers(function, types)
     return next((o for o in outputs if o[1] in FLOAT_ELEMENTS), outputs[0])
 
 
-def _signature_dtypes(function: Any, input_dtype: str, output_dtype: str) -> Dict[str, str]:
-    """The case's input and output dtypes plus every other float operand's, by parameter name, so precision
-    filtering and the derived fp16/fp32 requirements see a float16 input or scalar beyond the first."""
+def _signature_dtypes(function: Any, input_dtype: str, output_dtype: str,
+                      types: Mapping[str, Any] = {}) -> Dict[str, str]:
+    """The case's input and output dtypes plus every other float operand's, by parameter name (a struct
+    operand's float fields as `<param>.<field>`), so precision filtering and the derived fp16/fp32
+    requirements see a float16 input, scalar or struct field beyond the first."""
     dtypes = {"input": input_dtype, "output": output_dtype}
-    for name, element in [(p.name, element_type(p.c_type)) for p in function.params] + [
-            (RETURN_OUTPUT, value_return(function) or "")]:
+    operands = []
+    for p in function.params:
+        struct = struct_type(p.c_type, types)
+        if struct is None:
+            operands.append((p.name, element_type(p.c_type)))
+        else:
+            operands += [(f"{p.name}.{f.name}", element_type(f.c_type)) for f in struct.fields]
+    for name, element in operands + [(RETURN_OUTPUT, value_return(function) or "")]:
         dtype = ELEMENT_DTYPES.get(element)
         if dtype in ("FP16", "FP32", "FP64"):
             dtypes.setdefault(f"param:{name}", dtype)
@@ -264,7 +302,12 @@ def _generation_problems(doc: Mapping[str, Any], where: str, function: Any, cont
     if expected != success and status.type != " ".join(str(function.returns).split()):
         raise PackError(f"{where}: {function.name} returns {' '.join(str(function.returns).split())}, so "
                         f"expected_status {expected} can never be observed")
-    outputs = case_outputs(function)
+    types = getattr(contracts, "types", {}) or {}
+    outputs = case_outputs(function, types)
+    structs = [p.name for p in function.params if struct_type(p.c_type, types) is not None]
+    if expected != success and structs:
+        raise PackError(f"{where}: {function.name} takes struct operands ({', '.join(structs)}), and a case with "
+                        f"struct operands checks success only, not expected_status {expected}")
     if expected != success and len(outputs) > 1:
         raise PackError(f"{where}: {function.name} has {len(outputs)} outputs, and a case with several outputs "
                         f"checks success only, not expected_status {expected}")

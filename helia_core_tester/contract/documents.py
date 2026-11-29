@@ -55,6 +55,7 @@ class SignatureDocument:
     library: Optional[str]
     functions: tuple[Mapping[str, Any], ...]
     sha256: str
+    types: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -190,10 +191,49 @@ def load_signature_document(path: Path, root: Path) -> SignatureDocument:
     if schema == legacy_nn.SIGNATURES_SCHEMA:
         legacy_nn.check_signatures(path, functions, _fail)
     _check_functions(path, Path(root), functions)
+    types = document.get("types", [])
+    _check_types(path, Path(root), types)
     return SignatureDocument(path=path, schema=schema, library=document.get("library", legacy_nn.LIBRARY if
                                                                              schema == legacy_nn.SIGNATURES_SCHEMA
                                                                              else None),
-                             functions=tuple(functions), sha256=hashlib.sha256(raw).hexdigest())
+                             functions=tuple(functions), sha256=hashlib.sha256(raw).hexdigest(), types=tuple(types))
+
+
+def _check_types(path: Path, root: Path, types: list[Mapping[str, Any]]) -> None:
+    """Struct types: unique names and fields, well-formed field types, each defined in the header it names."""
+    seen: set[str] = set()
+    for record in types:
+        name = record["name"]
+        if name in seen:
+            raise _fail(path, f"type {name} appears twice")
+        seen.add(name)
+        fields = [field["name"] for field in record["fields"]]
+        if len(set(fields)) != len(fields):
+            raise _fail(path, f"type {name}: duplicate field names {fields}")
+        for field in record["fields"]:
+            if not type_is_well_formed(field["type"]):
+                raise _fail(path, f"type {name}.{field['name']}: type {field['type']!r} is not a C type hct reads")
+    try:
+        resolved_root = root.resolve()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise _fail(path, f"its checkout {root} cannot be resolved ({error})") from None
+    by_header: dict[str, list[str]] = {}
+    for record in types:
+        by_header.setdefault(record["header"], []).append(record["name"])
+    for header, names in sorted(by_header.items()):
+        try:
+            target = (root / header).resolve()
+        except (OSError, RuntimeError, ValueError) as error:
+            raise _fail(path, f"names {header}, which cannot be resolved in {root} ({error})") from None
+        if resolved_root not in target.parents:
+            raise _fail(path, f"names {header}, which is outside {root}")
+        try:
+            text = _COMMENT_RE.sub(" ", target.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError) as error:
+            raise _fail(path, f"names {header}, which cannot be read in {root} ({error})") from None
+        missing = [n for n in names if not re.search(rf"\}}\s*{re.escape(n)}\s*;", text)]
+        if missing:
+            raise _fail(path, f"types {', '.join(missing)} are not defined in {header}; the export is stale")
 
 
 def _symbol(path: Path, where: str, known: Mapping[str, Mapping[str, Any]], symbol: Optional[str]) -> None:

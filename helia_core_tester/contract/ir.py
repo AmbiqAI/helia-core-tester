@@ -90,6 +90,28 @@ class FunctionDecl:
 
 
 @dataclass(frozen=True)
+class FieldDecl:
+    name: str
+    c_type: str
+    extent: str = ""
+
+
+@dataclass(frozen=True)
+class StructDecl:
+    """A struct type the library's functions take a pointer to, with its fields in declaration order."""
+
+    name: str
+    header: str
+    fields: tuple[FieldDecl, ...]
+
+    def field(self, name: str) -> FieldDecl:
+        for field_decl in self.fields:
+            if field_decl.name == name:
+                return field_decl
+        raise KeyError(f"{self.name} has no field {name!r}")
+
+
+@dataclass(frozen=True)
 class BufferDecl:
     """A buffer of a manifest record: the parameter it binds to (None for one the call never
     sees), its size query, and whether it lives for the call, for the prepared data or only
@@ -154,6 +176,7 @@ class ContractSet:
     manifest_path: Optional[Path] = None
     library: Optional[str] = None
     schema: Optional[str] = None
+    types: Mapping[str, StructDecl] = field(default_factory=dict)
 
     @property
     def present(self) -> bool:
@@ -236,7 +259,7 @@ def clear_contract_cache() -> None:
 
 
 def _headers_of(contracts: ContractSet) -> list[Path]:
-    return sorted({contracts.root / decl.header for decl in contracts.functions.values()})
+    return sorted({contracts.root / decl.header for decl in [*contracts.functions.values(), *contracts.types.values()]})
 
 
 def load_contract_set(cmsis_nn_root: Optional[Path], *, signatures: Optional[Path] = None,
@@ -295,4 +318,8 @@ def _load_contract_set(root: Path, path: Path, manifest: Optional[Path]) -> Cont
         library_version=None if implementation_document is None else implementation_document.library_version,
         manifest_path=None if implementation_document is None else manifest,
         library=signature_document.library, schema=signature_document.schema,
+        types={record["name"]: StructDecl(name=record["name"], header=record["header"],
+                                          fields=tuple(FieldDecl(f["name"], f["type"], f.get("extent", ""))
+                                                       for f in record["fields"]))
+               for record in signature_document.types},
     )
