@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-from helia_core_tester.fvp.cmake import active_test_list, cmake_configure, find_elves
+from helia_core_tester.fvp.cmake import active_test_list, active_test_paths, cmake_configure, find_elves
 from helia_core_tester.fvp.errors import FvpScriptError
 
 
@@ -277,3 +277,57 @@ def test_find_elves_empty_when_manifest_admits_nothing(tmp_path: Path) -> None:
     _write_manifest(generated_tests_dir, [])
 
     assert find_elves(build_dir, active_test_list(generated_tests_dir)) == []
+
+
+# --------------------------------------------------------------------------- #
+# A case name another library's build left in a different family
+# --------------------------------------------------------------------------- #
+
+
+def _write_family_manifest(generated_tests_dir: Path, cases: list[tuple[str, str]]) -> None:
+    generated_tests_dir.mkdir(parents=True, exist_ok=True)
+    (generated_tests_dir / "manifest.json").write_text(json.dumps(
+        {"tests": [{"name": name, "relative_test_dir": f"{family}/{name}"} for family, name in cases]}))
+
+
+def test_active_test_paths_read_family_and_name(tmp_path: Path) -> None:
+    generated = tmp_path / "gen"
+    _write_family_manifest(generated, [("BasicMathFunctions", "add_q15_n1_full")])
+    assert active_test_paths(generated) == {"BasicMathFunctions/add_q15_n1_full"}
+
+
+def test_active_test_paths_none_when_an_entry_has_no_relative_dir(tmp_path: Path) -> None:
+    generated = tmp_path / "gen"
+    _write_manifest(generated, ["add_q15_n1_full"])
+    assert active_test_paths(generated) is None
+
+
+@pytest.mark.parametrize("relative", ["/abs/add", "../add", "add"])
+def test_active_test_paths_refuse_a_relative_dir_that_is_not_family_and_name(tmp_path: Path, relative) -> None:
+    generated = tmp_path / "gen"
+    generated.mkdir()
+    (generated / "manifest.json").write_text(json.dumps({"tests": [{"name": "add", "relative_test_dir": relative}]}))
+    with pytest.raises(FvpScriptError, match="is not <family>/<name>"):
+        active_test_paths(generated)
+
+
+def test_find_elves_ignores_a_same_named_elf_in_another_family(tmp_path: Path) -> None:
+    build_dir = tmp_path / "build-int-cortex-m55-gcc"
+    current = _touch(build_dir / "tests" / "BasicMathFunctions" / "add_q15.elf")
+    _touch(build_dir / "tests" / "OtherLibraryFamily" / "add_q15.elf")
+    generated = tmp_path / "gen"
+    _write_family_manifest(generated, [("BasicMathFunctions", "add_q15")])
+    assert find_elves(build_dir, active_test_list(generated), active_test_paths(generated)) == [current]
+
+
+def test_cmake_configure_prunes_a_same_named_elf_in_another_family(tmp_path: Path, monkeypatch) -> None:
+    _stub_configure_subprocess(monkeypatch)
+    build_dir = tmp_path / "build-int-cortex-m55-gcc"
+    keep = _touch(build_dir / "tests" / "BasicMathFunctions" / "add_q15.elf")
+    stale = _touch(build_dir / "tests" / "OtherLibraryFamily" / "add_q15.elf")
+    generated = tmp_path / "gen"
+    _write_family_manifest(generated, [("BasicMathFunctions", "add_q15")])
+    cmake_configure(source_dir=tmp_path / "src", build_dir=build_dir, toolchain_file=tmp_path / "toolchain.cmake",
+                    cpu="cortex-m55", cmsis5=tmp_path / "CMSIS_5", optimization="-Ofast", extra_defs=[],
+                    generator=None, generated_tests_dir=generated, enable_coverage=False, verbosity=0, env={})
+    assert keep.exists() and not stale.exists()

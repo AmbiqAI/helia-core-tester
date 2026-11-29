@@ -17,7 +17,7 @@ from helia_core_tester.reporting.descriptor_tracker import DescriptorTracker
 from helia_core_tester.reporting.generator import ReportGenerator
 from helia_core_tester.generation.artifact_identity import generated_case_artifact_sha256
 
-from .cmake import active_test_list, cmake_build, cmake_configure, cmake_truthy, find_elves, read_cmake_cache_value
+from .cmake import active_test_list, check_library_identity, active_test_paths, cmake_build, cmake_configure, cmake_truthy, find_elves, read_cmake_cache_value
 from .coverage import generate_coverage_reports, new_coverage_context
 from .env import REPO_ROOT, get_git_sha
 from .runner import ProcessSupervisor, run_elf_jobs_with_reporting
@@ -71,6 +71,22 @@ def _tests_report_dir(cpu: str, suite: str) -> Path:
     return canonical_tests_report_dir(REPO_ROOT, cpu, suite=suite)
 
 
+def descriptor_tracker() -> DescriptorTracker:
+    """The tracker for the library this run tests: its pack's cases, or hct's built-in descriptors."""
+    from helia_core_tester.generation.io.descriptors import load_all_descriptors
+    from helia_core_tester.pack.descriptors import load_case_descriptors
+    from helia_core_tester.pack.loader import current_pack
+
+    pack = current_pack()
+    if pack is None:
+        return DescriptorTracker(find_descriptors_dir())
+
+    def load(_directory, best_effort=False):
+        return load_case_descriptors(load_all_descriptors)[0]
+
+    return DescriptorTracker(pack.spec.descriptors, loader=load)
+
+
 def run_tests_with_reporting(
     cpus: List[str],
     suite: str,
@@ -86,8 +102,7 @@ def run_tests_with_reporting(
     all_results: List[TestResult] = []
     any_fail = False
     verbosity = getattr(args, "verbosity", 0)
-    descriptors_dir = find_descriptors_dir()
-    tracker = DescriptorTracker(descriptors_dir)
+    tracker = descriptor_tracker()
     all_descriptors_dict = tracker.load_all_descriptors()
 
     for cpu in cpus:
@@ -129,8 +144,9 @@ def run_tests_with_reporting(
         if args.no_run:
             continue
 
+        check_library_identity(build_dir)
         active_names = active_test_list(cpu_generated_tests_dir)
-        elves = find_elves(build_dir, active_names)
+        elves = find_elves(build_dir, active_names, active_test_paths(cpu_generated_tests_dir))
         if not elves:
             if verbosity >= 1:
                 print(f"(no .elf found under {build_dir}, nothing to run)")

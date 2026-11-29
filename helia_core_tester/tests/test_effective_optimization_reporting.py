@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from helia_core_tester.fvp.cmake import record_library_identity
+
 from helia_core_tester.fvp import reporting
 from helia_core_tester.fvp.cli import build_arg_parser
 from helia_core_tester.fvp.cmake import cmake_truthy, read_cmake_cache_value
@@ -112,12 +114,18 @@ def _run(tmp_path: Path, monkeypatch, argv: list[str], **cache: str) -> Path:
     build_dir = tmp_path / "build"
     if cache:
         _cache(build_dir, **cache)
+    build_dir.mkdir(parents=True, exist_ok=True)
+    record_library_identity(build_dir)
     elf = build_dir / "case.elf"
     monkeypatch.setattr(reporting, "canonical_build_dir", lambda *a, **k: build_dir)
-    monkeypatch.setattr(reporting, "cmake_configure", lambda **k: None)
+    def configure(**k):
+        k["build_dir"].mkdir(parents=True, exist_ok=True)
+        record_library_identity(k["build_dir"])
+
+    monkeypatch.setattr(reporting, "cmake_configure", configure)
     monkeypatch.setattr(reporting, "cmake_build", lambda **k: None)
     monkeypatch.setattr(reporting, "active_test_list", lambda d: None)
-    monkeypatch.setattr(reporting, "find_elves", lambda b, names: [elf])
+    monkeypatch.setattr(reporting, "find_elves", lambda b, names, paths=None: [elf])
     monkeypatch.setattr(reporting, "find_descriptors_dir", lambda: tmp_path / "descriptors")
     monkeypatch.setattr(reporting, "new_coverage_context", lambda *a: object())
     monkeypatch.setattr(reporting, "generate_coverage_reports", lambda *a, **k: None)

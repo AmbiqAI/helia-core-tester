@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import List, Optional, Set
 
 from .env import REPO_ROOT
@@ -87,8 +87,34 @@ def active_test_list(generated_tests_dir: Optional[Path]) -> Optional[Set[str]]:
     return names
 
 
+def active_test_paths(generated_tests_dir: Optional[Path]) -> Optional[Set[str]]:
+    """``<family>/<name>`` of every case the manifest admits, matching ``tests/<family>/<name>.elf``, or
+    None when the manifest is absent or an entry predates ``relative_test_dir``. Two libraries can share a
+    case name in different families, so a name alone can pick a stale ELF another library's build left."""
+    names = active_test_list(generated_tests_dir)
+    if names is None:
+        return None
+    manifest = json.loads((Path(generated_tests_dir) / "manifest.json").read_text())
+    paths: Set[str] = set()
+    for entry in manifest["tests"]:
+        relative = entry.get("relative_test_dir")
+        if not isinstance(relative, str) or not relative:
+            return None
+        rel = PurePosixPath(relative)
+        if rel.is_absolute() or ".." in rel.parts or len(rel.parts) < 2:
+            raise FvpScriptError(f"Manifest entry {entry.get('name')!r} has relative_test_dir {relative!r}, which "
+                                 "is not <family>/<name>")
+        paths.add(f"{rel.parent.as_posix()}/{entry['name']}")
+    return paths
+
+
+def _elf_key(tests_dir: Path, elf: Path) -> str:
+    return elf.relative_to(tests_dir).with_suffix("").as_posix()
+
+
 def _prune_stale_test_elves(
-    build_dir: Path, active_names: Optional[Set[str]], verbosity: int = 0
+    build_dir: Path, active_names: Optional[Set[str]], verbosity: int = 0,
+    active_paths: Optional[Set[str]] = None,
 ) -> List[Path]:
     """Delete ``build_dir/tests/**/*.elf`` files that fell out of the active
     test list before a (re)configure, so a filtered build in a tree a wider
@@ -101,7 +127,8 @@ def _prune_stale_test_elves(
         return []
     removed: List[Path] = []
     for elf in tests_dir.rglob("*.elf"):
-        if elf.is_file() and elf.stem not in active_names:
+        stale = elf.stem not in active_names or (active_paths is not None and _elf_key(tests_dir, elf) not in active_paths)
+        if elf.is_file() and stale:
             elf.unlink()
             removed.append(elf)
     if removed and verbosity >= 1:
@@ -222,6 +249,9 @@ def cmake_configure(
     env: dict,
 ) -> None:
     build_dir.mkdir(parents=True, exist_ok=True)
+    # Until a build succeeds the directory certifies no library: a failed rebuild for another library
+    # must not leave the previous library's stamp beside ELFs it may still hold.
+    (build_dir / LIBRARY_STAMP).unlink(missing_ok=True)
 
     cmake_cache = build_dir / "CMakeCache.txt"
     if cmake_cache.exists():
@@ -230,7 +260,8 @@ def cmake_configure(
     if enable_coverage:
         _clear_stale_gcda(build_dir)
 
-    _prune_stale_test_elves(build_dir, active_test_list(generated_tests_dir), verbosity)
+    _prune_stale_test_elves(build_dir, active_test_list(generated_tests_dir), verbosity,
+                            active_paths=active_test_paths(generated_tests_dir))
 
     cmd = [
         "cmake",
@@ -255,6 +286,69 @@ def cmake_configure(
     if rc != 0:
         raise FvpScriptError(f"CMake configure failed for {cpu} (rc={rc})")
     _clean_if_compiler_changed(build_dir, verbosity, env)
+    check_configured_library(build_dir)
+
+
+LIBRARY_STAMP = ".hct-library.json"
+
+
+def library_identity() -> dict:
+    """The library the run builds and runs: its name and resolved source root (ns-cmsis-nn's without a profile)."""
+    from helia_core_tester.core.harness import HarnessProfileError, current_library
+
+    try:
+        profile = current_library()
+    except HarnessProfileError as exc:
+        raise FvpScriptError(f"cannot resolve the run's library: {exc}") from exc
+    if profile is None:
+        return {"library": "cmsis-nn", "source_root": None, "build": _selection(None, None)}
+    build = getattr(profile, "build", None)
+    return {"library": profile.library, "source_root": str(Path(profile.source_root).resolve()),
+            "build": _selection(build.project, build.target) if build is not None else _selection(None, None)}
+
+
+def _selection(project, target) -> dict:
+    return {"project": str(Path(project).resolve()) if project else None, "target": target or None}
+
+
+def configured_library(build_dir: Path) -> dict:
+    """The library CMake was configured to build: HCT_LIBRARY_DIR and HCT_LIBRARY_TARGET from the cache."""
+    return _selection(read_cmake_cache_value(build_dir, "HCT_LIBRARY_DIR"),
+                      read_cmake_cache_value(build_dir, "HCT_LIBRARY_TARGET"))
+
+
+def check_configured_library(build_dir: Path) -> None:
+    """Refuse a configuration whose CMake definitions (--cmake-def included) select another library than the run's."""
+    expected = library_identity()
+    configured = configured_library(build_dir)
+    if configured != expected["build"]:
+        raise FvpScriptError(f"{build_dir} is configured to build {configured['target'] or 'cmsis-nn'} from "
+                             f"{configured['project'] or 'CMSIS_NN_ROOT'}, but this run is {expected['library']}, "
+                             f"which builds {expected['build']['target'] or 'cmsis-nn'} from "
+                             f"{expected['build']['project'] or 'CMSIS_NN_ROOT'}")
+
+
+def record_library_identity(build_dir: Path) -> None:
+    try:
+        (build_dir / LIBRARY_STAMP).write_text(json.dumps(library_identity(), sort_keys=True) + "\n")
+    except OSError as exc:
+        raise FvpScriptError(f"cannot record the library {build_dir} is built for: {exc}") from exc
+
+
+def check_library_identity(build_dir: Path) -> None:
+    """Refuse to run ELFs built for another library: a run that skips the build reuses the build directory,
+    whose path and test names carry no library."""
+    stamp = build_dir / LIBRARY_STAMP
+    try:
+        built = json.loads(stamp.read_text())
+    except FileNotFoundError:
+        raise FvpScriptError(f"{build_dir} records no library it was built for; build it again") from None
+    except (OSError, ValueError) as exc:
+        raise FvpScriptError(f"cannot read {stamp}: {exc}; build it again") from exc
+    expected = library_identity()
+    if built != expected:
+        raise FvpScriptError(f"{build_dir} was built for {built.get('library')} at {built.get('source_root')}, but "
+                             f"this run is {expected['library']} at {expected['source_root']}; build it again")
 
 
 COMPILER_STAMP = ".hct-compiler.json"
@@ -344,9 +438,12 @@ def cmake_build(build_dir: Path, verbosity: int, env: dict, jobs: Optional[int])
     rc = subprocess.call(cmd, cwd=str(REPO_ROOT), env=env, stdout=stdout, stderr=None)
     if rc != 0:
         raise FvpScriptError(f"CMake build failed (rc={rc})")
+    check_configured_library(build_dir)
+    record_library_identity(build_dir)
 
 
-def find_elves(build_dir: Path, active_names: Optional[Set[str]] = None) -> List[Path]:
+def find_elves(build_dir: Path, active_names: Optional[Set[str]] = None,
+               active_paths: Optional[Set[str]] = None) -> List[Path]:
     """Discover built test ELFs under ``build_dir``.
 
     ``active_names``, when given, restricts discovery to the current run's
@@ -360,4 +457,6 @@ def find_elves(build_dir: Path, active_names: Optional[Set[str]] = None) -> List
     elves = [path for path in root.rglob("*.elf") if path.is_file()]
     if active_names is not None:
         elves = [path for path in elves if path.stem in active_names]
+    if active_paths is not None and tests_dir.exists():
+        elves = [path for path in elves if _elf_key(tests_dir, path) in active_paths]
     return elves
