@@ -20,6 +20,7 @@ from typing import Dict, Optional
 
 import numpy as np
 
+from helia_core_tester.hardware.comparison import int_abs_diff
 from helia_core_tester.record.capture import FLOAT_DTYPES, TensorRecord
 
 IDENTICAL = "identical"
@@ -84,10 +85,12 @@ def compare(record: TensorRecord) -> TensorParity:
 
 
 def _compare_int(actual, golden, keep, record: TensorRecord):
-    diff = np.abs(actual.astype(np.int64) - golden.astype(np.int64)) if actual.size else np.zeros(0, np.int64)
+    diff = int_abs_diff(actual, golden) if actual.size else np.zeros(0, np.uint64)
     differing = (diff != 0) & keep
     allowed = record.tolerance if record.mode == "tolerant" else 0
-    failing = (diff > allowed) & keep
+    if allowed < 0:
+        raise ValueError(f"{record.symbol}: integer tolerance {allowed} is negative")
+    failing = (diff > np.uint64(allowed)) & keep
     max_diff = float(diff[keep].max()) if keep.any() else None
     return differing, failing, max_diff
 

@@ -65,6 +65,7 @@ _FUNCTIONS = [
                      ("out", "pResult", "float32_t *"), ("out", "pIndex", "uint32_t *")]),
     ("arm_minmax_q15", [("in", "pSrc", "const q15_t *"), ("in", "blockSize", "uint32_t"),
                         ("out", "pMin", "q15_t *"), ("out", "pMax", "q15_t *")]),
+    ("arm_fill_q15", [("in", "blockSize", "uint32_t"), ("out", "pLow", "q15_t *"), ("out", "pHigh", "q15_t *")]),
 ]
 # Return types other than void.
 _RETURNS = {"arm_status_state_q15": "dsp_status",
@@ -1131,6 +1132,15 @@ def test_a_float_result_and_an_index_compare_each_by_its_type(monkeypatch, tmp_p
     int_check = source.index("HELIA_VALIDATE_OUTPUTS(\n        EXACT_INT,\n        case_a_pIndex_output")
     assert "1e-05f" in source[float_check:int_check]
     assert "static const float32_t case_a_pResult_expected_output[]" in header
+
+
+def test_several_outputs_without_an_input_array_render(monkeypatch, tmp_path) -> None:
+    module = _module(
+        "    return CaseSpec(arrays={}, outputs={'pLow': 2, 'pHigh': 2}, scalars={'blockSize': 2},\n"
+        "                    goldens={'pLow': np.array([1, 2], np.int16), 'pHigh': np.array([3, 4], np.int16)})")
+    _, source, header = _render(monkeypatch, tmp_path, module=module, golden="hct_ref", entry="arm_fill_q15")
+    assert "static const q15_t case_a_pLow_expected_output[]" in header
+    assert source.count("HELIA_VALIDATE_OUTPUTS(\n        EXACT_INT,") == 2
 
 
 def test_several_recorded_outputs_start_as_placeholders(monkeypatch, tmp_path) -> None:
