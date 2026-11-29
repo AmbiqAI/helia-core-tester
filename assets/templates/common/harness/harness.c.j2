@@ -176,6 +176,9 @@ int32_t {{ name }}_run(
     {% for local, ctype in pool.run_params %}
     {{ ctype }} {{ local }}{{ "," if not loop.last }}
     {% endfor %}
+    {% if harness.outputs and not harness.inputs and not pool.run_params %}
+    void
+    {% endif %}
 ) {
     {{ harness_init() }}
     {% if pool.pre_call %}
@@ -204,6 +207,9 @@ int32_t {{ name }}_run(
 {{ pool.cleanup }}
     {% endif %}
     return kernel_status;
+    {% elif harness.return_into %}
+    {{ harness.return_into }} = {{ harness.run_call }};
+    return {{ lib.status.success }};
     {% elif harness.void_return %}
     {{ harness.run_call }};
     return {{ lib.status.success }};

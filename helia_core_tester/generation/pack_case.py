@@ -16,8 +16,8 @@ import numpy as np
 from helia_core_tester.generation.ops._shared.base import OperationBase
 from helia_core_tester.pack import Case, CaseSpec, PackError, Param
 from helia_core_tester.generation.utils.template_context import TemplateContextBuilder
-from helia_core_tester.pack.descriptors import (DOUBLE_ELEMENTS, FLOAT_SCALARS, INTEGER_SCALARS, element_type, is_pointer,
-                                                signature_problem)
+from helia_core_tester.pack.descriptors import (DOUBLE_ELEMENTS, FLOAT_SCALARS, INTEGER_SCALARS, RETURN_OUTPUT,
+                                                element_type, is_pointer, signature_problem, value_return)
 
 STEM = "pack"
 # Beside a case whose golden is a placeholder for the recorded one: there is no hct reference to compare with.
@@ -157,6 +157,9 @@ class PackCaseGenerator(OperationBase):
         spec = self._build(function, params)
         arrays = self._checked_arrays(spec, params)
         outputs = [p for p in params if p.pointer and p.direction == "out"]
+        returned = value_return(function)
+        if returned is not None:
+            outputs.append(Param(RETURN_OUTPUT, returned, "out", False, returned))
         counts = spec.output_counts(name)
         if set(counts) != {p.name for p in outputs}:
             raise PackError(f"{name}: outputs {sorted(counts)} must be exactly {entry}'s output pointers "
@@ -167,6 +170,9 @@ class PackCaseGenerator(OperationBase):
             value = counts[output.name]
             if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 0:
                 raise PackError(f"{name}: output_count {value!r} of {output.name} is not a non-negative integer")
+            if output.name == RETURN_OUTPUT and int(value) != 1:
+                raise PackError(f"{name}: {entry} returns one {output.element}, so output_count of "
+                                f"{RETURN_OUTPUT} is 1, not {value}")
         scalars = {p.name: p for p in params if not p.pointer}
         if set(spec.scalars) != set(scalars):
             raise PackError(f"{name}: scalars {sorted(spec.scalars)} must be exactly {entry}'s value parameters "
@@ -193,7 +199,7 @@ class PackCaseGenerator(OperationBase):
             goldens[output.name] = golden
         if self.golden_pending:
             (output_dir / f"{name}{PLACEHOLDER_SUFFIX}").write_text("", encoding="utf-8")
-        if len(outputs) > 1:
+        if len(outputs) > 1 or returned is not None:
             self._render_slots(output_dir, function, params, arrays, outputs, counts, goldens, values)
             return
         output = outputs[0]
@@ -250,13 +256,14 @@ class PackCaseGenerator(OperationBase):
 
         header = [Declaration(f"{name}_{p.name}", p.element, ArrayLiteral(literal(arrays[p.name], ELEMENT_NUMPY[p.element])),
                               array=True) for p in params if p.name in arrays]
-        primary = primary_output(function)
+        primary_name, primary_element = primary_output(function)
         primary_comparison = dict(self.desc["resolved_comparison"])
+        return_into = ""
         slots = []
         for output in outputs:
             slot = f"{name}_{output.name}"
             dtype = ELEMENT_DTYPES[output.element]
-            same = ELEMENT_DTYPES[element_type(primary.c_type)] == dtype
+            same = ELEMENT_DTYPES[primary_element] == dtype
             comparison = primary_comparison if same else default_comparison_for_dtype(dtype)
             mode = comparison["mode"].upper()
             header.append(Declaration(f"{slot}_expected_output", output.element,
@@ -267,19 +274,22 @@ class PackCaseGenerator(OperationBase):
                                     tolerance=int(comparison["tolerance"]) if mode == "TOLERANT_INT" else None,
                                     atol=float(comparison["atol"]) if mode == "FLOAT" else None,
                                     rtol=float(comparison["rtol"]) if mode == "FLOAT" else None))
-            values[output.name] = f"{slot}_output"
+            if output.name == RETURN_OUTPUT:
+                return_into = f"{slot}_output[0]"
+            else:
+                values[output.name] = f"{slot}_output"
         pool = ArgumentPool(
             name=name, values=values, header=header,
             inputs=tuple(HarnessInput(p.name, f"arg_{p.name}", f"{name}_{p.name}", ctype=p.element)
                          for p in params if p.name in arrays),
-            benchmark=False, scratch_buffer=False, outputs=tuple(slots),
+            benchmark=False, scratch_buffer=False, outputs=tuple(slots), return_into=return_into,
         )
         input_elements = [p.element for p in params if p.name in arrays]
         context: Dict[str, Any] = {
             "name": name,
             "kernel_fn": entry,
-            "input_dtype": input_elements[0] if input_elements else element_type(primary.c_type),
-            "output_dtype": element_type(primary.c_type),
+            "input_dtype": input_elements[0] if input_elements else primary_element,
+            "output_dtype": primary_element,
             "entry_scratch_bytes": 0,
             "validation_label": entry,
         }
