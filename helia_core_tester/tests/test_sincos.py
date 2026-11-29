@@ -1,4 +1,5 @@
 """The reference artifact must retain two ordered outputs from one angle tensor."""
+import json
 from pathlib import Path
 
 import numpy as np
@@ -33,3 +34,7 @@ def test_sincos_outputs(desc, tmp_path, monkeypatch):
     assert desc["required_kernel_symbols"] == ["arm_nn_sincos_f32"]
     for name in ["sine", "cosine"]:
         assert f'{desc["name"]}_expected_{name}' in source.read_text()
+    sidecar, = tmp_path.rglob("*_sincos.sidecar.json")
+    metadata = json.loads(sidecar.read_text())
+    assert metadata["kernel_fn"] == "arm_nn_sincos_f32"
+    assert all(not key.endswith("_array_str") for key in metadata["scalars"])

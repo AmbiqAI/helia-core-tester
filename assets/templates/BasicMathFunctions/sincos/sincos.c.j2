@@ -1,4 +1,5 @@
 #include "{{ name }}_sincos.h"
+#include <string.h>
 {% include "common/standalone/runtime_common.j2" %}
 {% from "common/standalone/runtime_common.j2" import helia_guard_declare %}
 {% for output in ["sine", "cosine"] %}
@@ -9,7 +10,7 @@ int32_t {{ name }}_test_case_run(void)
 {
     HELIA_GUARD_ARM({{ name }}_sine, true);
     HELIA_GUARD_ARM({{ name }}_cosine, true);
-    int32_t status = arm_nn_sincos_f32({{ name }}_input, {{ name }}_sine, {{ name }}_cosine, {{ block_size }});
+    int32_t status = {{ kernel_fn }}({{ name }}_input, {{ name }}_sine, {{ name }}_cosine, {{ block_size }});
     int failures = 0;
     HELIA_GUARD_CHECK({{ name }}_sine, "{{ name }} sine", failures);
     HELIA_GUARD_CHECK({{ name }}_cosine, "{{ name }} cosine", failures);
@@ -19,6 +20,13 @@ int32_t {{ name }}_test_case_run(void)
                            {{ block_size }}, {{ validation_tolerance }}, {{ validation_atol }}f, {{ validation_rtol }}f,
                            {{ validation_report_limit | default(20) }}, failures);
 {% endfor %}
+    /* Relative tolerance treats both signs of zero as equal. Check the sine bits at zero inputs. */
+    for (int i = 0; i < {{ block_size }}; ++i) {
+        if ({{ name }}_input[i] == 0.0f &&
+            memcmp(&{{ name }}_sine[i], &{{ name }}_input[i], sizeof(float)) != 0) {
+            ++failures;
+        }
+    }
     HELIA_VALIDATE_RETURN_FAILURES(failures);
 }
 

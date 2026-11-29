@@ -68,10 +68,10 @@ class OpSinCos(OperationBase):
         reference.set_tensor(reference.get_input_details()[0]["index"], values.reshape(shape))
         reference.invoke()
         literal = TemplateContextBuilder.format_array_as_c_literal
-        context = {"name": name, "block_size": count, "output_dtype": "float",
-                   "input_array": literal(values), "validation_mode": "float"}
+        context = {"name": name, "block_size": count, "output_dtype": "float", "kernel_fn": "arm_nn_sincos_f32",
+                   "input_array_str": literal(values), "validation_mode": "float"}
         for output in reference.get_output_details():
-            context[output["name"] + "_array"] = literal(reference.get_tensor(output["index"]))
+            context[output["name"] + "_array_str"] = literal(reference.get_tensor(output["index"]))
         template = "BasicMathFunctions/sincos/sincos"
         self._write_op_outputs(output_dir, "sincos", template + ".h.j2", template + ".c.j2", context,
                                {"name": name, "operator": "SinCos", "operator_name": "sincos"})
