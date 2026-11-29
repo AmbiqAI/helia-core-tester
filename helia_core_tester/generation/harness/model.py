@@ -3,6 +3,7 @@ call values, described as values rather than template text."""
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Mapping, Optional, Sequence, Union
@@ -295,6 +296,16 @@ class ArgumentPool:
                     raise HarnessError(f"{self.name}: float output slot {slot.name} needs its atol and rtol")
                 if slot.mode == "TOLERANT_INT" and slot.tolerance is None:
                     raise HarnessError(f"{self.name}: tolerant output slot {slot.name} needs its tolerance")
+                if slot.tolerance is not None and (
+                        isinstance(slot.tolerance, bool) or not isinstance(slot.tolerance, int) or slot.tolerance < 0):
+                    raise HarnessError(f"{self.name}: output slot {slot.name} tolerance {slot.tolerance!r} must be "
+                                       "a non-negative integer")
+                for bound in ("atol", "rtol"):
+                    value = getattr(slot, bound)
+                    if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                              or not math.isfinite(value) or value < 0):
+                        raise HarnessError(f"{self.name}: output slot {slot.name} {bound} {value!r} must be a "
+                                           "finite non-negative number")
         if (self.pre_call.strip() or self.post_call.strip() or self.cleanup.strip()) and (
                 self.benchmark or self.fault is not None):
             raise HarnessError(f"{self.name}: pre- and post-passes have no benchmark or fault form")
