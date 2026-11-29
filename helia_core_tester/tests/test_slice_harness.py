@@ -151,3 +151,48 @@ def test_a_floating_slot_compared_as_integers_or_booleans_is_refused(mode: str) 
     with pytest.raises(ValueError, match="output slot 'sp_out_0' .* holds 'float64_t' but is compared with"):
         render_pool(context, pool, stem="split", validation_key="ConcatenationFunctions/split/split.c.j2",
                     label="Split")
+
+
+def _validations(source: str) -> list[list[str]]:
+    import re
+
+    calls = re.findall(r"HELIA_VALIDATE_OUTPUTS\((.*?)\);", source, re.DOTALL)
+    return [[arg.strip() for arg in call.split(",")] for call in calls]
+
+
+def test_an_inheriting_slot_keeps_its_own_bounds() -> None:
+    context, pool = _float_slots(mode=None, atol=1e-8, rtol=None)
+    _, source = render_pool(context, pool, stem="split", validation_key="ConcatenationFunctions/split/split.c.j2",
+                            label="Split")
+    calls = _validations(source)
+    # atol is the slot's; mode, tolerance and rtol are the case's (FLOAT, 1, 1e-07 for float64).
+    assert calls and all(call[0] == "FLOAT" and call[4:7] == ["1", "1e-08", "1e-07"] for call in calls)
+
+
+def test_integral_float_bounds_render_as_float_literals() -> None:
+    import dataclasses
+
+    context = split_context(output_dtype="float32_t", input_dtype="float32_t")
+    pool = split_argument_pool(context)
+    pool = dataclasses.replace(pool, outputs=tuple(dataclasses.replace(s, mode="FLOAT", atol=0, rtol=1)
+                                                   for s in pool.outputs))
+    _, source = render_pool(context, pool, stem="split", validation_key="ConcatenationFunctions/split/split.c.j2",
+                            label="Split")
+    calls = _validations(source)
+    assert calls and all(call[5:7] == ["0.0f", "1.0f"] for call in calls)
+
+
+@pytest.mark.parametrize("slot, message", [
+    ({"mode": "TOLERANT_INT", "tolerance": -1}, "tolerance -1 must be a non-negative integer"),
+    ({"mode": "TOLERANT_INT", "tolerance": 1.5}, "tolerance 1.5 must be a non-negative integer"),
+    ({"mode": "TOLERANT_INT", "tolerance": True}, "tolerance True must be a non-negative integer"),
+    ({"mode": "FLOAT", "atol": -1e-6, "rtol": 0.0}, "atol -1e-06 must be a finite non-negative number"),
+    ({"mode": "FLOAT", "atol": 0.0, "rtol": float("nan")}, "rtol nan must be a finite non-negative number"),
+    ({"mode": "FLOAT", "atol": float("inf"), "rtol": 0.0}, "atol inf must be a finite non-negative number"),
+    ({"atol": -0.5}, "atol -0.5 must be a finite non-negative number"),
+])
+def test_a_slot_bound_must_be_finite_and_non_negative(slot: dict, message: str) -> None:
+    pool = ArgumentPool(name="x", values={"output_data": "x_ptrs"}, scratch_buffer=False, benchmark=False,
+                        outputs=(OutputSlot("a", 1, **slot),))
+    with pytest.raises(HarnessError, match=message):
+        pool.validate()
