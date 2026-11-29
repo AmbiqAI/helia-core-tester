@@ -25,19 +25,23 @@ PARITY_KIND = "pack"
 
 # Contract element types a pack case may use, as hct's descriptor dtypes.
 ELEMENT_DTYPES: Dict[str, str] = {
-    "q7_t": "S8", "int8_t": "S8",
+    "q7_t": "S8", "int8_t": "S8", "uint8_t": "U8",
     "q15_t": "S16", "int16_t": "S16",
-    "q31_t": "S32", "int32_t": "S32",
     "uint16_t": "U16",
+    "q31_t": "S32", "int32_t": "S32", "uint32_t": "U32",
+    "q63_t": "S64", "int64_t": "S64",
     "float32_t": "FP32", "float": "FP32",
     "float16_t": "FP16",
+    "float64_t": "FP64", "double": "FP64",
 }
-FLOAT_ELEMENTS = frozenset({"float32_t", "float", "float16_t"})
+FLOAT_ELEMENTS = frozenset({"float32_t", "float", "float16_t", "float64_t", "double"})
 # By-value element types a pack case passes.
 INTEGER_SCALARS = frozenset({
     "int8_t", "q7_t", "uint8_t", "int16_t", "q15_t", "uint16_t", "int32_t", "q31_t", "uint32_t",
+    "int64_t", "q63_t",
 })
-FLOAT_SCALARS = frozenset({"float32_t", "float", "float16_t"})
+FLOAT_SCALARS = frozenset({"float32_t", "float", "float16_t", "float64_t", "double"})
+DOUBLE_ELEMENTS = frozenset({"float64_t", "double"})
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,95}")
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -208,7 +212,7 @@ def _signature_dtypes(function: Any, input_dtype: str, output_dtype: str) -> Dic
     dtypes = {"input": input_dtype, "output": output_dtype}
     for param in function.params:
         dtype = ELEMENT_DTYPES.get(element_type(param.c_type))
-        if dtype in ("FP16", "FP32") :
+        if dtype in ("FP16", "FP32", "FP64"):
             dtypes.setdefault(f"param:{param.name}", dtype)
     return dtypes
 

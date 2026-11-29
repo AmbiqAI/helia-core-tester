@@ -426,3 +426,13 @@ def test_unusable_schema_fails_the_corpus_once(tmp_path: Path, monkeypatch, caps
     with pytest.raises(desc_io.DescriptorSchemaError):
         desc_io.load_all_descriptors(str(corpus), best_effort=best_effort)
     assert "Failed to load descriptor" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bound, value", [("tolerance", -1), ("atol", -1e-6), ("rtol", -0.5)])
+def test_a_negative_comparison_bound_is_rejected(tmp_path: Path, bound, value) -> None:
+    message = _rejected(tmp_path, _clamp(comparison={bound: value}))
+    assert bound in message
+
+
+def test_zero_comparison_bounds_are_accepted(tmp_path: Path) -> None:
+    assert _load(tmp_path, _clamp(comparison={"tolerance": 0, "atol": 0, "rtol": 0}))

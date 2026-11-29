@@ -156,7 +156,7 @@ def should_run_test(desc: Dict[str, Any], filters: Dict[str, Any]) -> bool:
         float_precision = _float_precision_mode(filters)
         resolved_tensor_dtypes = desc.get("resolved_tensor_dtypes") or resolve_tensor_dtypes(desc)
         has_f16 = any(dtype == "FP16" for dtype in resolved_tensor_dtypes.values())
-        has_f32 = any(dtype == "FP32" for dtype in resolved_tensor_dtypes.values())
+        has_f32 = any(dtype in ("FP32", "FP64") for dtype in resolved_tensor_dtypes.values())
         if float_precision == "f16" and not has_f16:
             return False
         # A case that touches FP16 anywhere (arm_dequantize_f16_f32 widens an

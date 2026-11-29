@@ -338,8 +338,8 @@ int32_t {{ name }}_test_case_run(void)
         {{ slot.name }}_expected_output,
         {{ slot.name|upper }}_OUTPUT_SIZE,
         {{ validation_tolerance | default(1) }},
-        {{ validation_atol }}f,
-        {{ validation_rtol }}f,
+        {{ validation_atol }}{{ validation_float_suffix | default("f") }},
+        {{ validation_rtol }}{{ validation_float_suffix | default("f") }},
         {{ validation_report_limit | default(20) }},
         failures
     );

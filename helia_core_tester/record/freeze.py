@@ -57,6 +57,8 @@ _SYMBOL = r"[A-Za-z_]\w*"
 _FIRST_ELEMENT = re.compile(r"&\s*(" + _SYMBOL + r")\s*\[\s*0\s*\]")
 _MEMBER = re.compile(r"(" + _SYMBOL + r")\s*\.\s*" + _SYMBOL)
 _FLOAT16_CAST = re.compile(r"^\(\s*(?:float16_t|__fp16|_Float16)\s*\)\s*")
+# INT64_MIN as the generator writes it (template_context.format_scalar_as_c_literal).
+_INT64_MIN = re.compile(r"\(\s*-\s*9223372036854775807LL\s*-\s*1\s*\)")
 
 
 class FreezeError(RuntimeError):
@@ -157,6 +159,8 @@ def parse_literal(token: str, dtype: str):
             return float(re.sub(r"[fFlL]$", "", text))
         except ValueError as exc:
             raise FreezeError(f"{token!r} is not a float literal") from exc
+    if _INT64_MIN.fullmatch(text):
+        return -(1 << 63)
     try:
         return int(re.sub(r"[uUlL]+$", "", text), 0)
     except ValueError as exc:

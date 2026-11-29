@@ -38,6 +38,49 @@ def test_integer_extremes_do_not_overflow() -> None:
     assert got.verdict == parity.MISMATCH and got.max_abs_diff == float(2**32 - 1)
 
 
+@pytest.mark.parametrize("mode, tolerance", [("exact", 0), ("tolerant", 1)])
+@pytest.mark.parametrize("actual, golden, gap", [
+    (-(2**63), 0, 2**63),
+    (0, -(2**63), 2**63),
+    (-(2**63), 2**63 - 1, 2**64 - 1),
+    (2**63 - 1, -(2**63), 2**64 - 1),
+])
+def test_int64_extremes_are_mismatches(actual, golden, gap, mode, tolerance) -> None:
+    got = parity.compare(_record([actual], [golden], "int64", mode=mode, tolerance=tolerance))
+    assert (got.verdict, got.failing, got.max_abs_diff) == (parity.MISMATCH, 1, float(gap))
+
+
+def test_int64_tolerance_boundary() -> None:
+    got = parity.compare(_record([2**63 - 1, -(2**63)], [2**63 - 2, -(2**63) + 1], "int64", mode="tolerant",
+                                 tolerance=1))
+    assert (got.verdict, got.differing, got.max_abs_diff) == (parity.WITHIN_TOLERANCE, 2, 1.0)
+
+
+@pytest.mark.parametrize("actual, golden, tolerance, verdict, gap", [
+    (2**63 - 1, 2**63, 1, parity.WITHIN_TOLERANCE, 1),
+    (2**63, 2**63 - 1, 1, parity.WITHIN_TOLERANCE, 1),
+    (2**64 - 1, 2**64 - 2, 1, parity.WITHIN_TOLERANCE, 1),
+    (2**64 - 1, 0, 1, parity.MISMATCH, 2**64 - 1),
+    (0, 2**64 - 1, 1, parity.MISMATCH, 2**64 - 1),
+    (2**63 + 1, 2**63 - 1, 1, parity.MISMATCH, 2),
+])
+def test_uint64_keeps_unsigned_order(actual, golden, tolerance, verdict, gap) -> None:
+    got = parity.compare(_record([actual], [golden], "uint64", mode="tolerant", tolerance=tolerance))
+    assert (got.verdict, got.max_abs_diff) == (verdict, float(gap))
+
+
+def test_mixed_signedness_distance_is_exact() -> None:
+    from helia_core_tester.hardware.comparison import int_abs_diff
+
+    got = int_abs_diff(np.array([2**64 - 1, 0, 2**63], np.uint64), np.array([-(2**63), -1, 2**63 - 1], np.int64))
+    assert got.dtype == np.uint64 and got.tolist() == [2**64 - 1, 1, 1]
+
+
+def test_a_negative_integer_tolerance_is_refused() -> None:
+    with pytest.raises(ValueError, match="negative"):
+        parity.compare(_record([1], [1], "int32", mode="tolerant", tolerance=-1))
+
+
 def test_booleans() -> None:
     assert parity.compare(_record([True, False], [True, False], "bool")).verdict == parity.IDENTICAL
     assert parity.compare(_record([True, True], [True, False], "bool")).verdict == parity.MISMATCH

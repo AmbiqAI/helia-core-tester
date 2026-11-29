@@ -259,6 +259,8 @@ class TemplateContextBuilder:
         output_dtype = str(context.get("output_dtype", "")).strip().lower()
         if output_dtype == "float16_t":
             comparison = default_comparison_for_dtype("FP16")
+        elif output_dtype in ("float64_t", "double"):
+            comparison = default_comparison_for_dtype("FP64")
         elif "float" in output_dtype:
             comparison = default_comparison_for_dtype("FP32")
         else:
@@ -293,7 +295,7 @@ class TemplateContextBuilder:
         output_dtype = str(
             resolved.get("output_dtype") or resolved.get("data_dtype") or ""
         ).strip().lower()
-        if "float" in output_dtype and mode in ("exact_int", "tolerant_int", "bool", "none"):
+        if ("float" in output_dtype or output_dtype == "double") and mode in ("exact_int", "tolerant_int", "bool", "none"):
             raise ValueError(
                 f"Validation-mode coercion: template '{template_path}' resolved "
                 f"validation mode '{mode}' for float output dtype "
@@ -319,6 +321,8 @@ class TemplateContextBuilder:
                 "validation_tolerance",
                 cls.infer_validation_tolerance(template_path, resolved, mode, desc),
             )
+        # A double output's tolerance is passed as a double literal: a float one would round it.
+        resolved.setdefault("validation_float_suffix", "" if output_dtype in ("float64_t", "double") else "f")
         float_defaults = cls.infer_float_comparison_defaults(resolved, desc)
         resolved.setdefault(
             "validation_atol",
@@ -480,7 +484,16 @@ class TemplateContextBuilder:
         if np.issubdtype(np_dtype, np.bool_):
             return "true" if bool(value) else "false"
         if np.issubdtype(np_dtype, np.integer):
-            return str(int(value))
+            integer = int(value)
+            # A decimal constant is never unsigned or negative in C: INT64_MIN is the negation of a constant no
+            # signed type holds, and one above INT64_MAX fits only unsigned long long.
+            if integer == -(1 << 63):
+                return "(-9223372036854775807LL - 1)"
+            if integer > (1 << 63) - 1:
+                return f"{integer}ULL"
+            return str(integer)
+        if np_dtype == np.float64:
+            return TemplateContextBuilder.format_double_literal(value)
         if np_dtype == np.float16:
             # Issue #64: was `.6f` (6 decimal places -- only ~6-7 significant
             # figures, up to ~4.8e-7 of rounding error for values near 1.0),
@@ -492,6 +505,15 @@ class TemplateContextBuilder:
         if np.issubdtype(np_dtype, np.floating):
             return TemplateContextBuilder.format_float_literal(value)
         return str(value)
+
+    @staticmethod
+    def format_double_literal(value: Any) -> str:
+        """A binary64 value as an unsuffixed C literal that round-trips: repr's shortest form."""
+        numeric = float(value)
+        if math.isnan(numeric) or math.isinf(numeric):
+            return TemplateContextBuilder.format_float_literal(numeric)
+        literal = repr(numeric)
+        return literal if any(c in literal for c in ".eE") else literal + ".0"
 
     @staticmethod
     def format_float_literal(value: Any, suffix: str = "f") -> str:
