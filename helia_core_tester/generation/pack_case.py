@@ -278,7 +278,7 @@ class PackCaseGenerator(OperationBase):
         context: Dict[str, Any] = {
             "name": name,
             "kernel_fn": entry,
-            "input_dtype": input_elements[0] if input_elements else primary.element,
+            "input_dtype": input_elements[0] if input_elements else element_type(primary.c_type),
             "output_dtype": element_type(primary.c_type),
             "entry_scratch_bytes": 0,
             "validation_label": entry,
