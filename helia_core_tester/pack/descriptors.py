@@ -165,12 +165,12 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
     generator = registry.generator_for(entry, doc.get("generator"), where)
     outputs = [p for p in function.params if p.direction == "out" and is_pointer(p.c_type)]
     inputs = [p for p in function.params if p.direction == "in" and is_pointer(p.c_type)]
-    if len(outputs) != 1:
-        raise PackError(f"{where}: {entry} has {len(outputs)} output pointers; a pack case has exactly one")
+    if not outputs:
+        raise PackError(f"{where}: {entry} has no output pointer; a pack case compares at least one")
     problem = signature_problem(function)
     if problem:
         raise PackError(f"{where}: {problem}")
-    output_element = element_type(outputs[0].c_type)
+    output_element = element_type(primary_output(function).c_type)
     output_dtype = ELEMENT_DTYPES[output_element]
     input_element = element_type(inputs[0].c_type) if inputs else output_element
     input_dtype = ELEMENT_DTYPES[input_element]
@@ -206,6 +206,12 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
     return case
 
 
+def primary_output(function: Any) -> Any:
+    """The output a case's suite and descriptor comparison follow: its first float output, else its first."""
+    outputs = [p for p in function.params if p.direction == "out" and is_pointer(p.c_type)]
+    return next((p for p in outputs if element_type(p.c_type) in FLOAT_ELEMENTS), outputs[0])
+
+
 def _signature_dtypes(function: Any, input_dtype: str, output_dtype: str) -> Dict[str, str]:
     """The case's input and output dtypes plus every other float operand's, by parameter name, so precision
     filtering and the derived fp16/fp32 requirements see a float16 input or scalar beyond the first."""
@@ -232,6 +238,10 @@ def _generation_problems(doc: Mapping[str, Any], where: str, function: Any, cont
     expected = str(doc.get("expected_status", success))
     if expected != success and str(function.returns).strip() == "void":
         raise PackError(f"{where}: {function.name} returns void, so expected_status {expected} can never be observed")
+    outputs = [p for p in function.params if p.direction == "out" and is_pointer(p.c_type)]
+    if expected != success and len(outputs) > 1:
+        raise PackError(f"{where}: {function.name} has {len(outputs)} outputs, and a case with several outputs "
+                        f"checks success only, not expected_status {expected}")
     try:
         derived = apply_entry_manifest(dict(doc), contracts)
     except EntryError as exc:

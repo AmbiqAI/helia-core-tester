@@ -3,6 +3,7 @@ call values, described as values rather than template text."""
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Mapping, Optional, Sequence, Union
@@ -77,6 +78,13 @@ class OutputSlot:
 
     name: str
     count: int
+    # The slot's own element type and comparison, where they differ from the case's: None takes the case's
+    # output_dtype and validation settings.
+    ctype: Optional[str] = None
+    mode: Optional[str] = None
+    tolerance: Optional[int] = None
+    atol: Optional[float] = None
+    rtol: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -281,6 +289,23 @@ class ArgumentPool:
                     raise HarnessError(f"{self.name}: output slot {slot} collides with the declaration {slot}_output")
             if any(slot.count < 0 for slot in self.outputs):
                 raise HarnessError(f"{self.name}: an output slot cannot hold a negative element count")
+            for slot in self.outputs:
+                if slot.mode is not None and slot.mode not in ("EXACT_INT", "TOLERANT_INT", "FLOAT", "BOOL"):
+                    raise HarnessError(f"{self.name}: output slot {slot.name} has validation mode {slot.mode!r}")
+                if slot.mode == "FLOAT" and (slot.atol is None or slot.rtol is None):
+                    raise HarnessError(f"{self.name}: float output slot {slot.name} needs its atol and rtol")
+                if slot.mode == "TOLERANT_INT" and slot.tolerance is None:
+                    raise HarnessError(f"{self.name}: tolerant output slot {slot.name} needs its tolerance")
+                if slot.tolerance is not None and (
+                        isinstance(slot.tolerance, bool) or not isinstance(slot.tolerance, int) or slot.tolerance < 0):
+                    raise HarnessError(f"{self.name}: output slot {slot.name} tolerance {slot.tolerance!r} must be "
+                                       "a non-negative integer")
+                for bound in ("atol", "rtol"):
+                    value = getattr(slot, bound)
+                    if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                              or not math.isfinite(value) or value < 0):
+                        raise HarnessError(f"{self.name}: output slot {slot.name} {bound} {value!r} must be a "
+                                           "finite non-negative number")
         if (self.pre_call.strip() or self.post_call.strip() or self.cleanup.strip()) and (
                 self.benchmark or self.fault is not None):
             raise HarnessError(f"{self.name}: pre- and post-passes have no benchmark or fault form")

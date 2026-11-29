@@ -157,37 +157,49 @@ class PackCaseGenerator(OperationBase):
         spec = self._build(function, params)
         arrays = self._checked_arrays(spec, params)
         outputs = [p for p in params if p.pointer and p.direction == "out"]
-        if len(outputs) != 1 or spec.output != outputs[0].name:
-            raise PackError(f"{name}: output {spec.output!r} must be {entry}'s one output pointer "
+        counts = spec.output_counts(name)
+        if set(counts) != {p.name for p in outputs}:
+            raise PackError(f"{name}: outputs {sorted(counts)} must be exactly {entry}'s output pointers "
                             f"({', '.join(p.name for p in outputs) or 'none'})")
-        output = outputs[0]
-        out_dtype = ELEMENT_NUMPY.get(output.element)
-        if out_dtype is None:
-            raise PackError(f"{name}: {output.name} is {output.c_type}, which pack outputs do not support yet")
-        if isinstance(spec.output_count, bool) or not isinstance(spec.output_count, (int, np.integer)) \
-                or int(spec.output_count) < 0:
-            raise PackError(f"{name}: output_count {spec.output_count!r} is not a non-negative integer")
-        count = int(spec.output_count)
+        for output in outputs:
+            if ELEMENT_NUMPY.get(output.element) is None:
+                raise PackError(f"{name}: {output.name} is {output.c_type}, which pack outputs do not support yet")
+            value = counts[output.name]
+            if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 0:
+                raise PackError(f"{name}: output_count {value!r} of {output.name} is not a non-negative integer")
         scalars = {p.name: p for p in params if not p.pointer}
         if set(spec.scalars) != set(scalars):
             raise PackError(f"{name}: scalars {sorted(spec.scalars)} must be exactly {entry}'s value parameters "
                             f"{sorted(scalars)}")
         values = {key: scalar_literal(scalars[key], value, name) for key, value in spec.scalars.items()}
 
-        if spec.golden is None:
-            if self.golden != "record":
-                raise PackError(f"{name}: generator gives no golden, so the case's golden comes from the library's "
-                                "host reference build: generate it with --golden record")
-            golden = np.zeros(count, dtype=out_dtype)
-            self.golden_pending = True
-            (output_dir / f"{name}{PLACEHOLDER_SUFFIX}").write_text("", encoding="utf-8")
-        else:
-            golden = np.asarray(spec.golden)
+        goldens: Dict[str, np.ndarray] = {}
+        for output in outputs:
+            count, out_dtype = int(counts[output.name]), ELEMENT_NUMPY[output.element]
+            raw = spec.golden_of(output.name)
+            if raw is None:
+                if self.golden != "record":
+                    raise PackError(f"{name}: generator gives no golden, so the case's golden comes from the "
+                                    "library's host reference build: generate it with --golden record")
+                goldens[output.name] = np.zeros(count, dtype=out_dtype)
+                self.golden_pending = True
+                continue
+            golden = np.asarray(raw)
             if golden.dtype != np.dtype(out_dtype):
                 raise PackError(f"{name}: golden is {golden.dtype.name}, but {output.name} is {output.element}")
             golden = golden.reshape(-1)
             if golden.size != count:
                 raise PackError(f"{name}: golden has {golden.size} elements, output_count is {count}")
+            goldens[output.name] = golden
+        if self.golden_pending:
+            (output_dir / f"{name}{PLACEHOLDER_SUFFIX}").write_text("", encoding="utf-8")
+        if len(outputs) > 1:
+            self._render_slots(output_dir, function, params, arrays, outputs, counts, goldens, values)
+            return
+        output = outputs[0]
+        out_dtype = ELEMENT_NUMPY[output.element]
+        count = int(counts[output.name])
+        golden = goldens[output.name]
 
         builder = TemplateContextBuilder()
 
@@ -217,6 +229,60 @@ class PackCaseGenerator(OperationBase):
         }
         if "expected_status" in self.desc:
             context["expected_status"] = self.desc["expected_status"]
+        self.render_harness_case(
+            output_dir, stem=STEM, context=context, pool=pool, validation_key=f"pack/{self.desc['operator']}",
+            label=entry, operator=str(self.desc["operator"]), sidecar=False,
+        )
+
+    def _render_slots(self, output_dir: Path, function: Any, params: tuple[Param, ...], arrays: Dict[str, np.ndarray],
+                      outputs: list, counts: Mapping[str, Any], goldens: Mapping[str, np.ndarray],
+                      values: Dict[str, str]) -> None:
+        """Several outputs: one harness slot per output pointer, each with its own type and comparison."""
+        from helia_core_tester.generation.harness import ArgumentPool, ArrayLiteral, Declaration, HarnessInput, OutputSlot
+        from helia_core_tester.generation.io.dtypes import default_comparison_for_dtype
+        from helia_core_tester.pack.descriptors import ELEMENT_DTYPES, primary_output
+
+        name, entry = self.desc["name"], self.desc["entry"]
+        builder = TemplateContextBuilder()
+
+        def literal(array: np.ndarray, dtype: Any) -> str:
+            return builder.format_array_as_c_literal(array if array.size else np.zeros(1, dtype=dtype))
+
+        header = [Declaration(f"{name}_{p.name}", p.element, ArrayLiteral(literal(arrays[p.name], ELEMENT_NUMPY[p.element])),
+                              array=True) for p in params if p.name in arrays]
+        primary = primary_output(function)
+        primary_comparison = dict(self.desc["resolved_comparison"])
+        slots = []
+        for output in outputs:
+            slot = f"{name}_{output.name}"
+            dtype = ELEMENT_DTYPES[output.element]
+            same = ELEMENT_DTYPES[element_type(primary.c_type)] == dtype
+            comparison = primary_comparison if same else default_comparison_for_dtype(dtype)
+            mode = comparison["mode"].upper()
+            header.append(Declaration(f"{slot}_expected_output", output.element,
+                                      ArrayLiteral(literal(goldens[output.name], ELEMENT_NUMPY[output.element])),
+                                      array=True, comment=f"Expected {output.name} (golden)"))
+            slots.append(OutputSlot(slot, int(counts[output.name]), ctype=output.element,
+                                    mode=mode,
+                                    tolerance=int(comparison["tolerance"]) if mode == "TOLERANT_INT" else None,
+                                    atol=float(comparison["atol"]) if mode == "FLOAT" else None,
+                                    rtol=float(comparison["rtol"]) if mode == "FLOAT" else None))
+            values[output.name] = f"{slot}_output"
+        pool = ArgumentPool(
+            name=name, values=values, header=header,
+            inputs=tuple(HarnessInput(p.name, f"arg_{p.name}", f"{name}_{p.name}", ctype=p.element)
+                         for p in params if p.name in arrays),
+            benchmark=False, scratch_buffer=False, outputs=tuple(slots),
+        )
+        input_elements = [p.element for p in params if p.name in arrays]
+        context: Dict[str, Any] = {
+            "name": name,
+            "kernel_fn": entry,
+            "input_dtype": input_elements[0] if input_elements else element_type(primary.c_type),
+            "output_dtype": element_type(primary.c_type),
+            "entry_scratch_bytes": 0,
+            "validation_label": entry,
+        }
         self.render_harness_case(
             output_dir, stem=STEM, context=context, pool=pool, validation_key=f"pack/{self.desc['operator']}",
             label=entry, operator=str(self.desc["operator"]), sidecar=False,
