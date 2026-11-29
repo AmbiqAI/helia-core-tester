@@ -338,32 +338,24 @@ int32_t {{ name }}_test_case_run(void)
     HELIA_VALIDATE_STATUS("{{ label }}", status);
 
     {% for slot in harness.outputs %}
-    {% if slot.mode is none %}
-    HELIA_VALIDATE_OUTPUTS(
-        {{ validation_mode_token | default("TOLERANT_INT") }},
-        {{ slot.name }}_output,
-        {{ slot.name }}_expected_output,
-        {{ slot.name|upper }}_OUTPUT_SIZE,
-        {{ validation_tolerance | default(1) }},
-        {{ validation_atol }}{{ validation_float_suffix | default("f") }},
-        {{ validation_rtol }}{{ validation_float_suffix | default("f") }},
-        {{ validation_report_limit | default(20) }},
-        failures
-    );
+    {% if slot.ctype %}
+    {% set slot_suffix = "" if slot.ctype in ("float64_t", "double") else "f" %}
+    {% elif slot.mode is none %}
+    {% set slot_suffix = validation_float_suffix | default("f") %}
     {% else %}
-    {% set slot_suffix = "" if (slot.ctype or output_dtype) in ("float64_t", "double") else "f" %}
+    {% set slot_suffix = "" if output_dtype in ("float64_t", "double") else "f" %}
+    {% endif %}
     HELIA_VALIDATE_OUTPUTS(
-        {{ slot.mode }},
+        {{ slot.mode if slot.mode is not none else (validation_mode_token | default("TOLERANT_INT")) }},
         {{ slot.name }}_output,
         {{ slot.name }}_expected_output,
         {{ slot.name|upper }}_OUTPUT_SIZE,
-        {{ slot.tolerance if slot.tolerance is not none else 0 }},
-        {{ slot.atol if slot.atol is not none else 0.0 }}{{ slot_suffix }},
-        {{ slot.rtol if slot.rtol is not none else 0.0 }}{{ slot_suffix }},
+        {{ slot.tolerance if slot.tolerance is not none else (validation_tolerance | default(1) if slot.mode is none else 0) }},
+        {{ slot.atol|float if slot.atol is not none else (validation_atol if slot.mode is none else 0.0) }}{{ slot_suffix }},
+        {{ slot.rtol|float if slot.rtol is not none else (validation_rtol if slot.mode is none else 0.0) }}{{ slot_suffix }},
         {{ validation_report_limit | default(20) }},
         failures
     );
-    {% endif %}
     {% endfor %}
     {% elif autovectorize_declines %}
 #if {{ autovectorize_declines_if }}
