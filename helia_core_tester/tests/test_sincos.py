@@ -41,4 +41,7 @@ def test_sincos_outputs(desc, tmp_path, monkeypatch):
     sidecar, = tmp_path.rglob("*_sincos.sidecar.json")
     metadata = json.loads(sidecar.read_text())
     assert metadata["kernel_fn"] == symbol
+    if half:
+        assert metadata["scalars"]["max_ulp"] == 1
+        assert source.read_text().count("HELIA_VALIDATE_FLOAT_BITS(") == 2
     assert all(not key.endswith("_array_str") for key in metadata["scalars"])

@@ -16,9 +16,21 @@ int32_t {{ name }}_test_case_run(void)
     HELIA_GUARD_CHECK({{ name }}_cosine, "{{ name }} cosine", failures);
     HELIA_VALIDATE_STATUS("{{ name }}", status);
 {% for output in ["sine", "cosine"] %}
+{% if max_ulp is defined %}
+    for (int i = 0; i < {{ block_size }}; ++i) {
+        uint16_t actual, expected;
+        memcpy(&actual, &{{ name }}_{{ output }}[i], sizeof(actual));
+        memcpy(&expected, &{{ name }}_expected_{{ output }}[i], sizeof(expected));
+        /* Map expected negative values to positive magnitudes for the ULP helper.
+         * A sign mismatch leaves the actual sign set and fails the comparison. */
+        const uint16_t sign = expected & 0x8000u;
+        HELIA_VALIDATE_FLOAT_BITS(actual ^ sign, expected ^ sign, 0x7c00u, {{ max_ulp }}, i, 20, failures);
+    }
+{% else %}
     HELIA_VALIDATE_OUTPUTS({{ validation_mode_token }}, {{ name }}_{{ output }}, {{ name }}_expected_{{ output }},
                            {{ block_size }}, {{ validation_tolerance }}, {{ validation_atol }}f, {{ validation_rtol }}f,
                            {{ validation_report_limit | default(20) }}, failures);
+{% endif %}
 {% endfor %}
     /* Relative tolerance treats both signs of zero as equal. Check the sine bits at zero inputs. */
     for (int i = 0; i < {{ block_size }}; ++i) {
