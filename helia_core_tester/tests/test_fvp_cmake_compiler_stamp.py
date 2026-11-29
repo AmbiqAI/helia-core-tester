@@ -28,15 +28,19 @@ def _fake_gcc(path: Path, version: str) -> Path:
 @pytest.fixture
 def cmake(monkeypatch, tmp_path: Path) -> dict:
     """Fake cmake: configure writes a cache naming `state['compiler']`; clean calls are recorded."""
-    state: dict = {"compiler": None, "cleans": 0, "clean_rc": 0, "configures": 0}
+    state: dict = {"compiler": None, "cleans": 0, "clean_rc": 0, "configures": 0, "build_rc": 0}
 
     def fake_call(cmd, **kwargs):
+        if "--build" in cmd and "--target" not in cmd:
+            return state["build_rc"]
         build_dir = Path(cmd[cmd.index("-B") + 1]) if "-B" in cmd else Path(cmd[2])
         if "--target" in cmd and cmd[cmd.index("--target") + 1] == "clean":
             state["cleans"] += 1
             return state["clean_rc"]
         state["configures"] += 1
         lines = ["CMAKE_HOME_DIRECTORY:INTERNAL=/src"]
+        lines += [f"{d[2:].split('=', 1)[0]}:STRING={d.split('=', 1)[1]}" for d in cmd
+                  if d.startswith(("-DHCT_LIBRARY_DIR=", "-DHCT_LIBRARY_TARGET="))]
         build_dir.mkdir(parents=True, exist_ok=True)
         if state["compiler"] is not None and state.get("via") == "probe":
             probe = build_dir / "CMakeFiles" / "3.31.0" / "CMakeCCompiler.cmake"
@@ -52,7 +56,7 @@ def cmake(monkeypatch, tmp_path: Path) -> dict:
     return state
 
 
-def _configure(tmp_path: Path, env: dict | None = None) -> Path:
+def _configure(tmp_path: Path, env: dict | None = None, extra_defs: list | None = None) -> Path:
     build_dir = tmp_path / "build"
     fvp_cmake.cmake_configure(
         source_dir=tmp_path / "src",
@@ -61,7 +65,7 @@ def _configure(tmp_path: Path, env: dict | None = None) -> Path:
         cpu="cortex-m55",
         cmsis5=tmp_path / "cmsis5",
         optimization="-Ofast",
-        extra_defs=[],
+        extra_defs=extra_defs or [],
         generator=None,
         generated_tests_dir=None,
         enable_coverage=False,
@@ -217,3 +221,59 @@ def test_an_unresolvable_library_stops_the_run(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(harness, "current_library", broken)
     with pytest.raises(FvpScriptError, match="cannot resolve the run's library"):
         fvp_cmake.record_library_identity(tmp_path)
+
+
+def _dsp_profile(monkeypatch, tmp_path: Path, project: str = "dsp"):
+    from types import SimpleNamespace
+
+    from helia_core_tester.core import harness
+
+    profile = SimpleNamespace(library="cmsis-dsp", source_root=tmp_path / "dsp",
+                              build=SimpleNamespace(project=tmp_path / project, target="CMSIS-DSP"))
+    monkeypatch.setattr(harness, "current_library", lambda: profile)
+    return profile
+
+
+def test_only_a_successful_build_certifies_the_library(tmp_path: Path, cmake: dict, monkeypatch) -> None:
+    _dsp_profile(monkeypatch, tmp_path)
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    stamp = build_dir / fvp_cmake.LIBRARY_STAMP
+    stamp.write_text(json.dumps({"library": "cmsis-nn", "source_root": None}))
+    defs = [f"HCT_LIBRARY_DIR={tmp_path / 'dsp'}", "HCT_LIBRARY_TARGET=CMSIS-DSP"]
+    _configure(tmp_path, extra_defs=defs)
+    assert not stamp.exists()
+    cmake["build_rc"] = 2
+    with pytest.raises(FvpScriptError, match="CMake build failed"):
+        fvp_cmake.cmake_build(build_dir, verbosity=0, env={}, jobs=None)
+    assert not stamp.exists()
+    with pytest.raises(FvpScriptError, match="records no library"):
+        fvp_cmake.check_library_identity(build_dir)
+    cmake["build_rc"] = 0
+    fvp_cmake.cmake_build(build_dir, verbosity=0, env={}, jobs=None)
+    assert json.loads(stamp.read_text())["build"] == {"project": str((tmp_path / "dsp").resolve()),
+                                                      "target": "CMSIS-DSP"}
+    fvp_cmake.check_library_identity(build_dir)
+
+
+@pytest.mark.parametrize("defs", [
+    ["HCT_LIBRARY_DIR={other}", "HCT_LIBRARY_TARGET=CMSIS-DSP"],
+    ["HCT_LIBRARY_DIR={dsp}", "HCT_LIBRARY_TARGET=other"],
+    [],
+])
+def test_cmake_definitions_that_select_another_library_are_refused(tmp_path: Path, cmake: dict, monkeypatch,
+                                                                  defs: list) -> None:
+    _dsp_profile(monkeypatch, tmp_path)
+    defs = [d.format(other=tmp_path / "other", dsp=tmp_path / "dsp") for d in defs]
+    with pytest.raises(FvpScriptError, match="is configured to build .* but this run is cmsis-dsp"):
+        _configure(tmp_path, extra_defs=defs)
+    assert not (tmp_path / "build" / fvp_cmake.LIBRARY_STAMP).exists()
+
+
+def test_cmsis_nn_refuses_a_definition_that_selects_another_library(tmp_path: Path, cmake: dict,
+                                                                   monkeypatch) -> None:
+    from helia_core_tester.core import harness
+
+    monkeypatch.setattr(harness, "current_library", lambda: None)
+    with pytest.raises(FvpScriptError, match="builds cmsis-nn from CMSIS_NN_ROOT"):
+        _configure(tmp_path, extra_defs=[f"HCT_LIBRARY_DIR={tmp_path}", "HCT_LIBRARY_TARGET=x"])
