@@ -70,9 +70,6 @@ def signature_problem(function: Any) -> Optional[str]:
         if param.c_type.count("*") > 1:
             return f"{function.name}: {param.name} is {param.c_type}, a pointer to pointers, which pack cases do not support"
         if is_pointer(param.c_type):
-            if param.direction not in ("in", "out"):
-                return (f"{function.name}: {param.name} is an {param.direction} pointer, which pack cases do not "
-                        "support yet")
             if element not in ELEMENT_DTYPES:
                 return (f"{function.name}: {param.name} is {param.c_type}, which pack cases do not support yet "
                         f"(they take {', '.join(sorted(ELEMENT_DTYPES))})")
@@ -173,9 +170,9 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
                         f"({', '.join(sorted(codes))})")
     _generation_problems(doc, where, function, contracts)
     inputs = [p for p in function.params if p.direction == "in" and is_pointer(p.c_type)]
-    if not case_outputs(function):
-        raise PackError(f"{where}: {entry} has no output pointer and returns no value; a pack case compares at "
-                        "least one output")
+    if not case_outputs(function) and not inout_pointers(function):
+        raise PackError(f"{where}: {entry} has no output or in,out pointer and returns no value; a pack case "
+                        "compares at least one output")
     output_element = primary_output(function)[1]
     output_dtype = ELEMENT_DTYPES[output_element]
     input_element = element_type(inputs[0].c_type) if inputs else output_element
@@ -226,9 +223,16 @@ def case_outputs(function: Any) -> List[Tuple[str, str]]:
     return outputs + ([(RETURN_OUTPUT, returned)] if returned is not None else [])
 
 
+def inout_pointers(function: Any) -> List[Tuple[str, str]]:
+    """(name, element type) of every in,out pointer: a case gives its initial contents and may compare it."""
+    return [(p.name, element_type(p.c_type)) for p in function.params
+            if p.direction == "in,out" and is_pointer(p.c_type)]
+
+
 def primary_output(function: Any) -> Tuple[str, str]:
-    """The output a case's suite and descriptor comparison follow: its first float output, else its first."""
-    outputs = case_outputs(function)
+    """The output a case's suite and descriptor comparison follow: its first float output, else its first; an
+    entry whose only results are in,out pointers follows those."""
+    outputs = case_outputs(function) or inout_pointers(function)
     return next((o for o in outputs if o[1] in FLOAT_ELEMENTS), outputs[0])
 
 
@@ -264,6 +268,9 @@ def _generation_problems(doc: Mapping[str, Any], where: str, function: Any, cont
     if expected != success and len(outputs) > 1:
         raise PackError(f"{where}: {function.name} has {len(outputs)} outputs, and a case with several outputs "
                         f"checks success only, not expected_status {expected}")
+    if expected != success and inout_pointers(function):
+        raise PackError(f"{where}: {function.name} has in,out pointers, and a case with in,out pointers checks "
+                        f"success only, not expected_status {expected}")
     try:
         derived = apply_entry_manifest(dict(doc), contracts)
     except EntryError as exc:
