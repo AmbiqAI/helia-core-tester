@@ -1,5 +1,6 @@
 """The reference artifact must retain two ordered outputs from one angle tensor."""
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +43,20 @@ def test_sincos_outputs(desc, tmp_path, monkeypatch):
     metadata = json.loads(sidecar.read_text())
     assert metadata["kernel_fn"] == symbol
     if half:
+        header, = tmp_path.rglob("*_sincos.h")
+        arrays = {"input": angles}
+        for output in outputs:
+            arrays["expected_" + output["name"]] = reference.get_tensor(output["index"])
+        for suffix, values in arrays.items():
+            declaration = rf'static const float16_t {desc["name"]}_{suffix}\[\] = \{{([^}}]*)\}};'
+            match = re.search(declaration, header.read_text())
+            assert match is not None, suffix
+            tokens = match[1].replace("(float16_t)", "").replace("f", "").strip().rstrip(",").split(",")
+            emitted = np.array([float(token) for token in tokens], dtype=np.float16)
+            np.testing.assert_array_equal(emitted.view(np.uint16), values.ravel().astype(np.float16).view(np.uint16))
+        if desc["hint"]["pattern"] == "mixed":
+            assert np.signbit(angles.ravel()[1]) and angles.ravel()[1] == 0
+        assert f'&{desc["name"]}_input[i], sizeof(float16_t)' in source.read_text()
         assert metadata["scalars"]["max_ulp"] == 1
         assert source.read_text().count("HELIA_VALIDATE_FLOAT_BITS(") == 2
     assert all(not key.endswith("_array_str") for key in metadata["scalars"])
