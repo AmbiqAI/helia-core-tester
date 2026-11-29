@@ -249,6 +249,9 @@ def cmake_configure(
     env: dict,
 ) -> None:
     build_dir.mkdir(parents=True, exist_ok=True)
+    # Until a build succeeds the directory certifies no library: a failed rebuild for another library
+    # must not leave the previous library's stamp beside ELFs it may still hold.
+    (build_dir / LIBRARY_STAMP).unlink(missing_ok=True)
 
     cmake_cache = build_dir / "CMakeCache.txt"
     if cmake_cache.exists():
@@ -283,7 +286,7 @@ def cmake_configure(
     if rc != 0:
         raise FvpScriptError(f"CMake configure failed for {cpu} (rc={rc})")
     _clean_if_compiler_changed(build_dir, verbosity, env)
-    record_library_identity(build_dir)
+    check_configured_library(build_dir)
 
 
 LIBRARY_STAMP = ".hct-library.json"
@@ -298,8 +301,31 @@ def library_identity() -> dict:
     except HarnessProfileError as exc:
         raise FvpScriptError(f"cannot resolve the run's library: {exc}") from exc
     if profile is None:
-        return {"library": "cmsis-nn", "source_root": None}
-    return {"library": profile.library, "source_root": str(Path(profile.source_root).resolve())}
+        return {"library": "cmsis-nn", "source_root": None, "build": _selection(None, None)}
+    build = getattr(profile, "build", None)
+    return {"library": profile.library, "source_root": str(Path(profile.source_root).resolve()),
+            "build": _selection(build.project, build.target) if build is not None else _selection(None, None)}
+
+
+def _selection(project, target) -> dict:
+    return {"project": str(Path(project).resolve()) if project else None, "target": target or None}
+
+
+def configured_library(build_dir: Path) -> dict:
+    """The library CMake was configured to build: HCT_LIBRARY_DIR and HCT_LIBRARY_TARGET from the cache."""
+    return _selection(read_cmake_cache_value(build_dir, "HCT_LIBRARY_DIR"),
+                      read_cmake_cache_value(build_dir, "HCT_LIBRARY_TARGET"))
+
+
+def check_configured_library(build_dir: Path) -> None:
+    """Refuse a configuration whose CMake definitions (--cmake-def included) select another library than the run's."""
+    expected = library_identity()
+    configured = configured_library(build_dir)
+    if configured != expected["build"]:
+        raise FvpScriptError(f"{build_dir} is configured to build {configured['target'] or 'cmsis-nn'} from "
+                             f"{configured['project'] or 'CMSIS_NN_ROOT'}, but this run is {expected['library']}, "
+                             f"which builds {expected['build']['target'] or 'cmsis-nn'} from "
+                             f"{expected['build']['project'] or 'CMSIS_NN_ROOT'}")
 
 
 def record_library_identity(build_dir: Path) -> None:
@@ -412,6 +438,8 @@ def cmake_build(build_dir: Path, verbosity: int, env: dict, jobs: Optional[int])
     rc = subprocess.call(cmd, cwd=str(REPO_ROOT), env=env, stdout=stdout, stderr=None)
     if rc != 0:
         raise FvpScriptError(f"CMake build failed (rc={rc})")
+    check_configured_library(build_dir)
+    record_library_identity(build_dir)
 
 
 def find_elves(build_dir: Path, active_names: Optional[Set[str]] = None,

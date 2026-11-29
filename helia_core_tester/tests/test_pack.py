@@ -57,12 +57,15 @@ _FUNCTIONS = [
     ("arm_sin_f32", [("in", "x", "float32_t")]),
     ("arm_ptr_f32", [("in", "x", "float32_t")]),
     ("arm_entropy_f64", [("in", "pSrcA", "const float64_t *"), ("in", "blockSize", "uint32_t")]),
+    ("arm_status_state_q15", [("in", "pSrc", "const q15_t *"), ("in,out", "pState", "q15_t *"),
+                              ("out", "pDst", "q15_t *"), ("in", "blockSize", "uint32_t")]),
     ("arm_circ_q15", [("in", "pSrc", "const q15_t *"), ("in,out", "pBuf", "q15_t *"), ("in,out", "pOffset", "uint16_t *"),
                       ("in", "blockSize", "uint32_t")]),
     ("arm_max_f32", [("in", "pSrc", "const float32_t *"), ("in", "blockSize", "uint32_t"),
                      ("out", "pResult", "float32_t *"), ("out", "pIndex", "uint32_t *")]),
     ("arm_minmax_q15", [("in", "pSrc", "const q15_t *"), ("in", "blockSize", "uint32_t"),
                         ("out", "pMin", "q15_t *"), ("out", "pMax", "q15_t *")]),
+    ("arm_fill_q15", [("in", "blockSize", "uint32_t"), ("out", "pLow", "q15_t *"), ("out", "pHigh", "q15_t *")]),
 ]
 _TYPES = [
     ("arm_matrix_instance_f32", [("numRows", "uint16_t"), ("numCols", "uint16_t"), ("pData", "float32_t *")]),
@@ -92,7 +95,8 @@ _FUNCTIONS += [
                        ("in", "blockSize", "uint32_t")]),
 ]
 # Return types other than void.
-_RETURNS = {"arm_ret_f32": "float32_t", "arm_ret_q15": "dsp_status", "arm_minmax_q15": "dsp_status",
+_RETURNS = {"arm_status_state_q15": "dsp_status",
+            "arm_ret_f32": "float32_t", "arm_ret_q15": "dsp_status", "arm_minmax_q15": "dsp_status",
             "arm_mat_add_f32": "dsp_status", "arm_fir_init_q15": "dsp_status",
             "arm_sin_f32": "float32_t", "arm_ptr_f32": "float32_t *", "arm_entropy_f64": "float64_t"}
 
@@ -1164,6 +1168,15 @@ def test_a_float_result_and_an_index_compare_each_by_its_type(monkeypatch, tmp_p
     assert "static const float32_t case_a_pResult_expected_output[]" in header
 
 
+def test_several_outputs_without_an_input_array_render(monkeypatch, tmp_path) -> None:
+    module = _module(
+        "    return CaseSpec(arrays={}, outputs={'pLow': 2, 'pHigh': 2}, scalars={'blockSize': 2},\n"
+        "                    goldens={'pLow': np.array([1, 2], np.int16), 'pHigh': np.array([3, 4], np.int16)})")
+    _, source, header = _render(monkeypatch, tmp_path, module=module, golden="hct_ref", entry="arm_fill_q15")
+    assert "static const q15_t case_a_pLow_expected_output[]" in header
+    assert source.count("HELIA_VALIDATE_OUTPUTS(\n        EXACT_INT,") == 2
+
+
 def test_several_recorded_outputs_start_as_placeholders(monkeypatch, tmp_path) -> None:
     case_dir, _, header = _render(monkeypatch, tmp_path, module=_MAX, entry="arm_max_q15")
     assert (case_dir / "case_a.golden_placeholder").is_file()
@@ -1277,6 +1290,8 @@ _STATE = _module(
     "    if case.entry == 'arm_circ_q15':\n"
     "        return CaseSpec(arrays={'pSrc': a, 'pBuf': np.zeros(8, dtype=np.int16), 'pOffset': np.array([3], dtype=np.uint16)},\n"
     "                        outputs={'pBuf': 8, 'pOffset': 1}, scalars={'blockSize': 4})\n"
+    "    if form == 'empty':\n"
+    "        state = np.zeros(0, dtype=np.int16)\n"
     "    arrays = {'pSrc': a} if form == 'missing' else {'pSrc': a, 'pState': state}\n"
     "    outputs = {'pDst': 4}\n"
     "    if form in ('compared', 'short'):\n"
@@ -1295,6 +1310,19 @@ def test_an_in_out_pointer_starts_from_its_contents_and_is_guarded(monkeypatch, 
     assert 'HELIA_GUARD_CHECK(case_a_pState_buffer, "arm_state_q15 pState", failures);' in source
     assert "case_a_pState_buffer, /* pState */" in source and "#include <string.h>" in source
     assert "case_a_pState_expected_output" not in header
+
+
+def test_an_empty_in_out_pointer_must_stay_untouched(monkeypatch, tmp_path) -> None:
+    _, source, _ = _render(monkeypatch, tmp_path, module=_STATE, entry="arm_state_q15", params={"form": "empty"})
+    assert "q15_t body[1];" in source and "HELIA_GUARD_ARM(case_a_pState_buffer, true);" in source
+    assert 'HELIA_GUARD_CHECK_UNTOUCHED(case_a_pState_buffer, "arm_state_q15 pState", failures);' in source
+    assert "memcpy(case_a_pState_buffer" not in source
+
+
+def test_an_in_out_case_cannot_expect_an_error_status(monkeypatch, tmp_path) -> None:
+    with pytest.raises(PackError, match="has in,out pointers, and a case with in,out pointers checks success only"):
+        _cases(monkeypatch, tmp_path, {"BasicMath/a.yaml": _doc("a", "arm_status_state_q15", expected_status="DSP_ARG")},
+               modules={"basic": _STATE})
 
 
 def test_an_in_out_pointer_the_case_compares_is_a_slot(monkeypatch, tmp_path) -> None:

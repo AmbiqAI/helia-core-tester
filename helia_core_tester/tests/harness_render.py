@@ -97,6 +97,7 @@ def render_pool(context: dict, pool: ArgumentPool, *, stem: str, validation_key:
                         scratch_bytes=None if sizer else int(context.get("entry_scratch_bytes") or 0),
                         contracts=contracts)
     render_context = TemplateContextBuilder.build_validation_context(validation_key, dict(context))
+    TemplateContextBuilder.check_output_slot_modes(validation_key, pool, render_context)
     from helia_core_tester.generation.ops._shared.base import _render_pool_snippets
 
     rendered_pool = _render_pool_snippets(env, pool, render_context)

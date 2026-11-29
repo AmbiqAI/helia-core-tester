@@ -311,6 +311,9 @@ def _generation_problems(doc: Mapping[str, Any], where: str, function: Any, cont
     if expected != success and len(outputs) > 1:
         raise PackError(f"{where}: {function.name} has {len(outputs)} outputs, and a case with several outputs "
                         f"checks success only, not expected_status {expected}")
+    if expected != success and inout_pointers(function):
+        raise PackError(f"{where}: {function.name} has in,out pointers, and a case with in,out pointers checks "
+                        f"success only, not expected_status {expected}")
     try:
         derived = apply_entry_manifest(dict(doc), contracts)
     except EntryError as exc:

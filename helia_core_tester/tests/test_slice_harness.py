@@ -128,3 +128,26 @@ def test_output_slots_let_the_pool_supply_the_output_pointer_array() -> None:
     pool.validate()
     with pytest.raises(HarnessError, match="output_data is supplied per call site"):
         ArgumentPool(name="x", values={"output_data": "x_ptrs"}, scratch_buffer=False, benchmark=False).validate()
+
+
+def _float_slots(**slot) -> tuple[dict, ArgumentPool]:
+    import dataclasses
+
+    context = split_context(output_dtype="float64_t", input_dtype="float64_t")
+    pool = split_argument_pool(context)
+    return context, dataclasses.replace(pool, outputs=tuple(dataclasses.replace(s, **slot) for s in pool.outputs))
+
+
+def test_a_slot_inheriting_double_keeps_double_tolerances() -> None:
+    context, pool = _float_slots(mode="FLOAT", atol=1e-50, rtol=0.0)
+    _, source = render_pool(context, pool, stem="split", validation_key="ConcatenationFunctions/split/split.c.j2",
+                            label="Split")
+    assert source.count("1e-50,") == 2 and "1e-50f" not in source
+
+
+@pytest.mark.parametrize("mode", ["BOOL", "EXACT_INT", "TOLERANT_INT"])
+def test_a_floating_slot_compared_as_integers_or_booleans_is_refused(mode: str) -> None:
+    context, pool = _float_slots(mode=mode, tolerance=1 if mode == "TOLERANT_INT" else None)
+    with pytest.raises(ValueError, match="output slot 'sp_out_0' .* holds 'float64_t' but is compared with"):
+        render_pool(context, pool, stem="split", validation_key="ConcatenationFunctions/split/split.c.j2",
+                    label="Split")
