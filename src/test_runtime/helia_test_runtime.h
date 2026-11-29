@@ -373,6 +373,12 @@ void helia_guard_check_untouched(const char *label, const void *body, size_t bod
     do { \
         HELIA_ASSERT_INT_VALIDATOR_INPUT(actual); \
         HELIA_ASSERT_INT_VALIDATOR_INPUT(expected); \
+        long long helia_tol = (long long)(tolerance); \
+        if (helia_tol < 0) { \
+            ++(failures); \
+            printf("Invalid tolerance %lld: must be non-negative\r\n", helia_tol); \
+            break; \
+        } \
         for (int helia_i = 0; helia_i < (size); ++helia_i) { \
             long long helia_act_val = (long long)((actual)[helia_i]); \
             long long helia_exp_val = (long long)((expected)[helia_i]); \
@@ -380,7 +386,7 @@ void helia_guard_check_untouched(const char *label, const void *body, size_t bod
             unsigned long long helia_diff = helia_act_val >= helia_exp_val \
                 ? (unsigned long long)helia_act_val - (unsigned long long)helia_exp_val \
                 : (unsigned long long)helia_exp_val - (unsigned long long)helia_act_val; \
-            if (helia_diff > (unsigned long long)(tolerance)) { \
+            if (helia_diff > (unsigned long long)helia_tol) { \
                 ++(failures); \
                 if ((failures) <= (max_reports)) { \
                     printf( \

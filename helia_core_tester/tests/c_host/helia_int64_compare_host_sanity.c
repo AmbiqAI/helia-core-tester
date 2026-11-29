@@ -28,6 +28,7 @@ int main(void)
     check("min_within", INT64_MIN, INT64_MIN + 1, 1);
     check("max_past", INT64_MAX, INT64_MAX - 2, 1);
     check("equal_min", INT64_MIN, INT64_MIN, 0);
+    check("negative_tolerance", 5, 5, -1);
     printf("HOST_SANITY_DONE\n");
     return 0;
 }

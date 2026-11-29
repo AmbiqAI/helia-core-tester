@@ -46,6 +46,8 @@ def test_int64_boundaries_compare_without_overflow(tmp_path: Path) -> None:
     assert "HOST_SANITY_DONE" in done.stdout
     counts = dict(re.findall(r"^CASE (\w+) failures=(\d+)$", done.stdout, re.MULTILINE))
     assert counts == {"min_vs_zero": "1", "zero_vs_min": "1", "min_vs_max": "1", "max_vs_min": "1",
-                      "max_within": "0", "min_within": "0", "max_past": "1", "equal_min": "0"}
+                      "max_within": "0", "min_within": "0", "max_past": "1", "equal_min": "0",
+                      "negative_tolerance": "1"}
+    assert "Invalid tolerance -1: must be non-negative" in done.stdout
     assert "diff=18446744073709551615" in done.stdout
     assert "diff=9223372036854775808" in done.stdout
