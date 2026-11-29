@@ -1,0 +1,23 @@
+name: count_true_mixed_tail_s32
+operator: CountTrue
+suite: default
+tensor_dtypes: {input: BOOL, output: S32}
+input_shape: [37]
+required_kernel_symbols: [arm_nn_count_true]
+hint: {pattern: mixed}
+---
+name: count_true_all_set_s32
+operator: CountTrue
+suite: default
+tensor_dtypes: {input: BOOL, output: S32}
+input_shape: [257]
+required_kernel_symbols: [arm_nn_count_true]
+hint: {pattern: all_true}
+---
+name: count_true_all_clear_s32
+operator: CountTrue
+suite: default
+tensor_dtypes: {input: BOOL, output: S32}
+input_shape: [17]
+required_kernel_symbols: [arm_nn_count_true]
+hint: {pattern: all_false}
