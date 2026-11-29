@@ -232,6 +232,16 @@ OPERATOR_SPECS: Dict[str, OperatorSpec] = {
         descriptor_relpaths=("BasicMathFunctions/argmin.yaml", "BasicMathFunctions/argmin_float.yaml"),
         template_relpath="BasicMathFunctions/argmin",
     ),
+    "CastBool": _spec(
+        "CastBool", "ComparisonFunctions", "bool_mask", "OpBoolMask",
+        template_relpath="ComparisonFunctions/bool_mask",
+        descriptor_relpaths=("ComparisonFunctions/cast_bool.yaml", "ComparisonFunctions/cast_bool_float.yaml"),
+    ),
+    "CountTrue": _spec(
+        "CountTrue", "ComparisonFunctions", "bool_mask", "OpBoolMask",
+        template_relpath="ComparisonFunctions/bool_mask",
+        descriptor_relpaths=("ComparisonFunctions/count_true.yaml",),
+    ),
     "SinCos": _spec("SinCos", "BasicMathFunctions", "sincos", "OpSinCos",
                     template_relpath="BasicMathFunctions/sincos",
                     descriptor_relpaths=("BasicMathFunctions/sincos_float.yaml",)),

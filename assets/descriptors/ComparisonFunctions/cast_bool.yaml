@@ -1,0 +1,7 @@
+name: cast_bool_mixed_tail_s32
+operator: CastBool
+suite: default
+tensor_dtypes: {input: BOOL, output: S32}
+input_shape: [37]
+required_kernel_symbols: [arm_nn_cast_bool_s32]
+hint: {pattern: mixed}
