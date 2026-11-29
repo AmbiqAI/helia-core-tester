@@ -269,8 +269,11 @@ class PackCaseGenerator(OperationBase):
                                 f"{counts[p.name]}")
             if p.name not in compared:
                 guarded.append(GuardedBuffer(buffer, p.element, str(max(size, 1)), label=p.name))
-                arm.append(f"    HELIA_GUARD_ARM({buffer}, false);")
+                # An empty buffer's one placeholder element is poisoned and must stay so: it has no capacity.
+                arm.append(f"    HELIA_GUARD_ARM({buffer}, {'false' if size else 'true'});")
                 check.append(f'    HELIA_GUARD_CHECK({buffer}, "{entry} {p.name}", failures);')
+                if not size:
+                    check.append(f'    HELIA_GUARD_CHECK_UNTOUCHED({buffer}, "{entry} {p.name}", failures);')
                 values[p.name] = buffer
             if size:
                 pre_call.append(f"    memcpy({buffer}, {name}_{p.name}, sizeof({name}_{p.name}));")
