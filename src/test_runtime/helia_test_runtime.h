@@ -376,15 +376,15 @@ void helia_guard_check_untouched(const char *label, const void *body, size_t bod
         for (int helia_i = 0; helia_i < (size); ++helia_i) { \
             long long helia_act_val = (long long)((actual)[helia_i]); \
             long long helia_exp_val = (long long)((expected)[helia_i]); \
-            long long helia_diff = helia_act_val - helia_exp_val; \
-            if (helia_diff < 0) { \
-                helia_diff = -helia_diff; \
-            } \
-            if (helia_diff > (long long)(tolerance)) { \
+            /* Unsigned: |a - b| of two int64 values can exceed INT64_MAX. */ \
+            unsigned long long helia_diff = helia_act_val >= helia_exp_val \
+                ? (unsigned long long)helia_act_val - (unsigned long long)helia_exp_val \
+                : (unsigned long long)helia_exp_val - (unsigned long long)helia_act_val; \
+            if (helia_diff > (unsigned long long)(tolerance)) { \
                 ++(failures); \
                 if ((failures) <= (max_reports)) { \
                     printf( \
-                        "Mismatch[%d]: exp=%lld got=%lld (diff=%lld)\r\n", \
+                        "Mismatch[%d]: exp=%lld got=%lld (diff=%llu)\r\n", \
                         helia_i, \
                         helia_exp_val, \
                         helia_act_val, \
