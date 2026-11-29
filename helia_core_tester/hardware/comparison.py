@@ -41,6 +41,18 @@ def strict_comparison(comparison: dict[str, Any]) -> dict[str, Any]:
 
 def int_abs_diff(actual: np.ndarray, expected: np.ndarray) -> np.ndarray:
     """|actual - expected| as uint64, overflow-free."""
+    actual = np.asarray(actual)
+    expected = np.asarray(expected)
+    unsigned = (actual.dtype.kind == "u", expected.dtype.kind == "u")
+    if all(unsigned):
+        a = actual.astype(np.uint64)
+        b = expected.astype(np.uint64)
+        return np.maximum(a, b) - np.minimum(a, b)
+    if any(unsigned):
+        # Mixed signedness: no 64-bit type holds both ranges; saturate past UINT64_MAX.
+        gap = np.abs(actual.astype(object) - expected.astype(object))
+        limit = int(np.iinfo(np.uint64).max)
+        return np.array([min(int(g), limit) for g in gap.ravel()], dtype=np.uint64).reshape(gap.shape)
     a = actual.astype(np.int64)
     b = expected.astype(np.int64)
     # Wrapping uint64 subtraction gives the exact gap.
