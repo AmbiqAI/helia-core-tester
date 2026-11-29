@@ -1,4 +1,4 @@
-"""Generate two independent LiteRT outputs for a direct paired FP32 call."""
+"""Generate two independent LiteRT outputs for a direct paired FP32 or FP16 call."""
 
 import math
 from pathlib import Path
@@ -20,10 +20,12 @@ class OpSinCos(OperationBase):
         raise NotImplementedError("SinCos uses LiteRT builtins.")
 
     def validate_descriptor(self) -> None:
-        if (self.tensor_dtype("input"), self.tensor_dtype("output")) != ("FP32", "FP32"):
-            raise ValueError("SinCos requires FP32 input and outputs")
+        dtype = self.tensor_dtype("input")
+        if dtype not in ("FP32", "FP16") or self.tensor_dtype("output") != dtype:
+            raise ValueError("SinCos requires matching FP32 or FP16 input and outputs")
         shape = self.desc["input_shape"]
-        if not shape or min(shape) <= 0 or math.prod(shape) > (2**31 - 1) // 4:
+        element_bytes = 2 if dtype == "FP16" else 4
+        if not shape or min(shape) <= 0 or math.prod(shape) > (2**31 - 1) // element_bytes:
             raise ValueError("SinCos requires positive dimensions and tensor bytes fitting INT32_MAX")
         if self.activation_name() != "NONE":
             raise ValueError("SinCos requires activation NONE")
@@ -55,23 +57,33 @@ class OpSinCos(OperationBase):
         shape = self.desc["input_shape"]
         count = math.prod(shape)
         pattern = self.desc.get("hint", {}).get("pattern", "encoder")
+        half = self.tensor_dtype("input") == "FP16"
+        dtype = np.float16 if half else np.float32
         if pattern == "encoder":
             # One representative position with logarithmically spaced frequencies.
-            values = (191 * np.geomspace(1.0, 1e-4, count)).astype(np.float32)
+            values = (191 * np.geomspace(1.0, 1e-4, count)).astype(dtype)
         elif pattern == "mixed":
-            values = np.resize(np.array([0., -0., -0.75, np.pi/2, -np.pi, 2.0, 1e10, 1e-20,
-                                         256., np.nextafter(np.float32(256), np.float32(np.inf)), -256.,
-                                         -1e7, 3*np.pi/2, -31.5, 1., -0.125, 0.375], dtype=np.float32), count)
+            if half:
+                angles = [0., -0., -0.75, np.pi/2, -np.pi, 2., 65504., 2**-14, 256.,
+                          177.5, -355., -65504., 3*np.pi/2, -31.5, 1., -0.125, 0.375]
+            else:
+                angles = [0., -0., -0.75, np.pi/2, -np.pi, 2., 1e10, 1e-20, 256.,
+                          np.nextafter(np.float32(256), np.float32(np.inf)), -256.,
+                          -1e7, 3*np.pi/2, -31.5, 1., -0.125, 0.375]
+            values = np.resize(np.array(angles, dtype=dtype), count)
         else:
             raise ValueError(f"Unknown SinCos input pattern {pattern!r}")
         reference = load_builtin_reference(str(output_dir / f"{name}.tflite"))
-        reference.set_tensor(reference.get_input_details()[0]["index"], values.reshape(shape))
+        reference.set_tensor(reference.get_input_details()[0]["index"], values.astype(np.float32).reshape(shape))
         reference.invoke()
         literal = TemplateContextBuilder.format_array_as_c_literal
-        context = {"name": name, "block_size": count, "output_dtype": "float", "kernel_fn": "arm_nn_sincos_f32",
+        context = {"name": name, "block_size": count, "output_dtype": "float16_t" if half else "float",
+                   "kernel_fn": "arm_nn_sincos_f16" if half else "arm_nn_sincos_f32",
                    "input_array_str": literal(values), "validation_mode": "float"}
+        if half:
+            context["max_ulp"] = 1
         for output in reference.get_output_details():
-            context[output["name"] + "_array_str"] = literal(reference.get_tensor(output["index"]))
+            context[output["name"] + "_array_str"] = literal(reference.get_tensor(output["index"]).astype(dtype))
         template = "BasicMathFunctions/sincos/sincos"
         self._write_op_outputs(output_dir, "sincos", template + ".h.j2", template + ".c.j2", context,
                                {"name": name, "operator": "SinCos", "operator_name": "sincos"})
