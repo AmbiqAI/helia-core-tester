@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, Mapping, Optional
 
 import numpy as np
 
@@ -42,11 +42,15 @@ def contract_params(function: Any) -> tuple[Param, ...]:
                  for p in function.params)
 
 
-def enum_literal(param: Param, value: Any, where: str, enums: Mapping[str, Any]) -> str:
-    """The enumerator a by-value enum parameter is given, by name or by value; it must be one of its type's."""
+def enum_literal(param: Param, value: Any, where: str, enums: Mapping[str, Any],
+                 used: Optional[Dict[str, Any]] = None) -> str:
+    """The enumerator a by-value enum parameter is given, by name or by value; it must be one of its type's.
+    `used` collects each enumerator written, with its type, so the case can assert its exported value."""
     enum = enums[param.element]
     if isinstance(value, str):
         if enum.value_of(value) is not None:
+            if used is not None:
+                used[value] = enum
             return value
         other = next((e.name for e in enums.values() if e.value_of(value) is not None), None)
         if other is not None:
@@ -60,13 +64,25 @@ def enum_literal(param: Param, value: Any, where: str, enums: Mapping[str, Any])
     if name is None:
         raise PackError(f"{where}: {param.name} = {int(value)} is not the value of an enumerator of {enum.name} "
                         f"({', '.join(f'{n} = {v}' for n, v in enum.enumerators)})")
+    if used is not None:
+        used[name] = enum
     return name
 
 
-def scalar_literal(param: Param, value: Any, where: str, enums: Mapping[str, Any] = {}) -> str:
+def enum_assertions(used: Mapping[str, Any]) -> list:
+    """One compile-time check per enumerator a case writes: its value in the header is the export's."""
+    from helia_core_tester.generation.harness import StaticAssert
+
+    return [StaticAssert(f"{name} == {enum.value_of(name)}",
+                         f"{name} is {enum.value_of(name)} in the kernel contract export; the export is stale for "
+                         f"{enum.header}") for name, enum in sorted(used.items())]
+
+
+def scalar_literal(param: Param, value: Any, where: str, enums: Mapping[str, Any] = {},
+                   used: Optional[Dict[str, Any]] = None) -> str:
     """A C literal for a by-value parameter, checked against its type."""
     if param.element in enums and not param.pointer:
-        return enum_literal(param, value, where, enums)
+        return enum_literal(param, value, where, enums, used)
     if param.element in INTEGER_SCALARS | INT_SCALARS:
         if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
             raise PackError(f"{where}: {param.name} ({param.element}) takes an integer, got {value!r}")
@@ -209,7 +225,9 @@ class PackCaseGenerator(OperationBase):
         if set(spec.scalars) != set(scalars):
             raise PackError(f"{name}: scalars {sorted(spec.scalars)} must be exactly {entry}'s value parameters "
                             f"{sorted(scalars)}")
-        values = {key: scalar_literal(scalars[key], value, name, contracts.enums) for key, value in spec.scalars.items()}
+        self._enumerators: Dict[str, Any] = {}
+        values = {key: scalar_literal(scalars[key], value, name, contracts.enums, self._enumerators)
+                  for key, value in spec.scalars.items()}
 
         goldens: Dict[str, np.ndarray] = {}
         for output in outputs:
@@ -251,7 +269,8 @@ class PackCaseGenerator(OperationBase):
         header.append(Declaration(f"{name}_expected_output", output.element, ArrayLiteral(literal(golden, out_dtype)),
                                   array=True, comment="Expected output (golden)"))
         pool = ArgumentPool(
-            name=name, values=values, header=header, output_param=output.name, output_count=f"({count})",
+            name=name, values=values, header=header, source=tuple(enum_assertions(self._enumerators)),
+            output_param=output.name, output_count=f"({count})",
             inputs=tuple(HarnessInput(p.name, f"arg_{p.name}", f"{name}_{p.name}", ctype=p.element)
                          for p in params if p.name in arrays),
             benchmark=False, scratch_buffer=False,
@@ -339,7 +358,7 @@ class PackCaseGenerator(OperationBase):
             elif "." not in output.name:
                 values[output.name] = f"{slot}_output"
         pool = ArgumentPool(
-            name=name, values=values, header=header, source=tuple(source),
+            name=name, values=values, header=header, source=tuple(source + enum_assertions(self._enumerators)),
             inputs=tuple(HarnessInput(p.name, f"arg_{p.name}", f"{name}_{p.name}", ctype=p.element)
                          for p in params if p.name in arrays and p.direction == "in"),
             benchmark=False, scratch_buffer=False, outputs=tuple(slots), return_into=return_into,
@@ -429,7 +448,8 @@ class PackCaseGenerator(OperationBase):
                 return f"{name}_{param.name}_{arg}"
             if is_pointer(c_type):
                 raise PackError(f"{where}: {arg} is {c_type}, so it takes an array, a Buffer or Output(), not {value!r}")
-            return scalar_literal(Param(arg, c_type, "in", False, element), value, where, contracts.enums)
+            return scalar_literal(Param(arg, c_type, "in", False, element), value, where, contracts.enums,
+                                  self._enumerators)
 
         if instance.init is not None:
             init = contracts.find(instance.init)

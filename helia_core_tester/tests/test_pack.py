@@ -1586,6 +1586,9 @@ _SCALARS = _module(
 def test_an_enum_scalar_is_written_as_its_enumerator(monkeypatch, tmp_path, value, written) -> None:
     _, source, _ = _render(monkeypatch, tmp_path, module=_SCALARS, entry="arm_order_q15", params={"value": value})
     assert "arm_order_q15(" in source and f"{written}, /* dir */" in source
+    exported = {"ARM_SORT_ASCENDING": 1, "ARM_SORT_DESCENDING": 0}[written]
+    assert (f'_Static_assert({written} == {exported}, "{written} is {exported} in the kernel contract export; the export '
+            'is stale for Include/dsp.h");') in source
 
 
 def test_an_enum_scalar_given_as_a_numpy_integer_is_written_as_its_enumerator() -> None:
@@ -1613,6 +1616,39 @@ def test_an_instance_sets_enum_and_int_fields(monkeypatch, tmp_path) -> None:
     _, source, _ = _render(monkeypatch, tmp_path, module=_SCALARS, entry="arm_sort_q15", params={"value": 4})
     assert ("static arm_sort_instance_q15 case_a_S = { .alg = ARM_SORT_QUICK, .dir = ARM_SORT_ASCENDING, .depth = -2 };"
             in source)
+    assert "_Static_assert(ARM_SORT_ASCENDING == 1," in source and "_Static_assert(ARM_SORT_QUICK == 4," in source
+
+
+def test_a_stale_enum_value_fails_to_compile(monkeypatch, tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("no host C compiler")
+    _, source, _ = _render(monkeypatch, tmp_path, module=_SCALARS, entry="arm_sort_q15", params={"value": 4})
+    asserts = [line for line in source.splitlines() if line.startswith("_Static_assert(ARM_")]
+    assert len(asserts) == 2
+    typedefs = "\n".join(line for line in (tmp_path / "Include" / "dsp.h").read_text().splitlines()
+                          if line.startswith("typedef enum"))
+
+    def compiles(header: str) -> subprocess.CompletedProcess:
+        unit = tmp_path / "enums.c"
+        unit.write_text(header + "\n" + "\n".join(asserts) + "\n")
+        return subprocess.run([cc, "-std=c11", "-fsyntax-only", str(unit)], capture_output=True, text=True)
+
+    assert compiles(typedefs).returncode == 0
+    stale = compiles(typedefs.replace("ARM_SORT_QUICK = 4", "ARM_SORT_QUICK = 5"))
+    assert stale.returncode != 0 and "ARM_SORT_QUICK is 4 in the kernel contract export" in stale.stderr
+
+
+def test_a_static_assertion_message_must_be_plain_text() -> None:
+    from helia_core_tester.generation.harness import HarnessError, StaticAssert, render_declaration
+
+    assert render_declaration(StaticAssert("A == 1", "A is 1")) == '_Static_assert(A == 1, "A is 1");'
+    for message in ('a "b"', "a\\b", "a\nb"):
+        with pytest.raises(HarnessError, match="must be plain text"):
+            render_declaration(StaticAssert("A == 1", message))
 
 
 def test_enum_and_int_entries_load_as_cases(monkeypatch, tmp_path) -> None:
