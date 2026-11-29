@@ -167,13 +167,16 @@
       "additionalProperties": false,
       "properties": {
         "atol": {
-          "type": "number"
+          "type": "number",
+          "minimum": 0
         },
         "rtol": {
-          "type": "number"
+          "type": "number",
+          "minimum": 0
         },
         "tolerance": {
-          "type": "integer"
+          "type": "integer",
+          "minimum": 0
         }
       }
     },
