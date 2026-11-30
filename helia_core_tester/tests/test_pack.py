@@ -1918,6 +1918,13 @@ def test_a_bad_error_status_case_is_refused(monkeypatch, tmp_path, entry, fields
         load_case_descriptors(load_all_descriptors)
 
 
+def test_an_expected_status_the_contract_enum_lacks_is_refused(monkeypatch, tmp_path) -> None:
+    with pytest.raises(PackError, match=r"expected_status DSP_LEN is not an enumerator of dsp_status in the kernel "
+                                        r"contract \(DSP_OK, DSP_ARG\)"):
+        _status_cases(monkeypatch, tmp_path, _doc("a", "arm_root_q15", expected_status="DSP_LEN",
+                                                  status_outputs="compared"), exported=_STATUS_CODES[:2])
+
+
 def test_an_output_cannot_be_both_untouched_and_compared(monkeypatch, tmp_path) -> None:
     with pytest.raises(PackError, match="pOut has output_count 0, so it must stay untouched, but status_outputs "
                                         "compared compares it under DSP_ARG"):

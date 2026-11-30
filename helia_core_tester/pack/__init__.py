@@ -25,7 +25,8 @@ A by-value ``int`` (API 1.3) takes an integer in the 32-bit int range. A by-valu
 written with the enumerator's name. A name or value that is not an enumerator of the parameter's own enum is refused.
 
 A case that calls an entry returning the profile's status type may expect another status (API 1.4): its descriptor's
-``expected_status`` names the enumerator, one of the profile's codes. By default a call returning that error must leave its outputs untouched: they are poisoned and
+``expected_status`` names the enumerator (one of the profile's codes and, when the contract exports the status enum,
+one of its enumerators). By default a call returning that error must leave its outputs untouched: they are poisoned and
 checked unwritten. ``status_outputs: compared`` states that the call writes them anyway (``arm_sqrt_q15`` writes 0 for
 a negative input and returns ``ARM_MATH_ARGUMENT_ERROR``): each output, several included, is poisoned, the status is
 checked, and every output is compared with its golden, which ``generate --golden record`` freezes as usual.

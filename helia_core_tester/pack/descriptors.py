@@ -313,6 +313,10 @@ def _generation_problems(doc: Mapping[str, Any], where: str, function: Any, cont
     if written is not None and expected == success:
         raise PackError(f"{where}: status_outputs {written} states what a call returning an error status does to "
                         f"its outputs; this case expects {success}, whose outputs are always compared")
+    status_enum = (getattr(contracts, "enums", {}) or {}).get(status.type)
+    if status_enum is not None and status_enum.value_of(expected) is None:
+        raise PackError(f"{where}: expected_status {expected} is not an enumerator of {status.type} in the kernel "
+                        f"contract ({', '.join(name for name, _ in status_enum.enumerators)})")
     types = getattr(contracts, "types", {}) or {}
     outputs = case_outputs(function, types)
     structs = [p.name for p in function.params if struct_type(p.c_type, types) is not None]
