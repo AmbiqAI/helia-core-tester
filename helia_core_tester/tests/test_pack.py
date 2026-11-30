@@ -114,13 +114,14 @@ _FUNCTIONS += [
     ("arm_root_q15", [("in", "in", "q15_t"), ("out", "pOut", "q15_t *")]),
     ("arm_divide_q15", [("in", "numerator", "q15_t"), ("in", "denominator", "q15_t"), ("out", "quotient", "q15_t *"),
                         ("out", "shift", "int16_t *")]),
+    ("arm_clash_q15", [("in", "pOut_first_call", "const q15_t *"), ("out", "pOut", "q15_t *")]),
 ]
 # Return types other than void.
 _RETURNS = {"arm_status_state_q15": "dsp_status",
             "arm_ret_f32": "float32_t", "arm_ret_q15": "dsp_status", "arm_minmax_q15": "dsp_status",
             "arm_mat_add_f32": "dsp_status", "arm_fir_init_q15": "dsp_status",
             "arm_sin_f32": "float32_t", "arm_ptr_f32": "float32_t *", "arm_entropy_f64": "float64_t",
-            "arm_root_q15": "dsp_status", "arm_divide_q15": "dsp_status"}
+            "arm_root_q15": "dsp_status", "arm_divide_q15": "dsp_status", "arm_clash_q15": "dsp_status"}
 
 _BINARY = '''
 import numpy as np
@@ -1790,6 +1791,9 @@ def test_the_contract_exposes_its_enums(monkeypatch, tmp_path) -> None:
 
 _STATUS = _module(
     "    v = case.values\n"
+    "    if case.entry == 'arm_clash_q15':\n"
+    "        return CaseSpec(arrays={'pOut_first_call': np.zeros(1, np.int16)}, output='pOut', output_count=1,\n"
+    "                        golden=np.zeros(1, np.int16))\n"
     "    if case.entry == 'arm_root_q15':\n"
     "        g = v.get('golden')\n"
     "        return CaseSpec(arrays={}, output='pOut', output_count=v.get('count', 1), scalars={'in': v.get('x', -5)},\n"
@@ -2149,3 +2153,21 @@ def test_an_overrun_on_the_first_call_is_caught_when_the_second_restores_the_can
     result = _host_run(tmp_path, case_dir, "-DOVERRUN_FIRST_CALL")
     assert result.returncode != 0
     assert "GuardBreach[arm_root_q15 case_a_pOut output, first call]: overrun" in result.stdout, result.stdout
+
+
+def test_an_input_named_as_the_first_call_copy_is_refused(monkeypatch, tmp_path) -> None:
+    from helia_core_tester.generation.harness import HarnessError
+
+    with pytest.raises(HarnessError, match="output slot case_a_pOut collides with the declaration case_a_pOut_first_call"):
+        _status_render(monkeypatch, tmp_path, entry="arm_clash_q15", expected_status="DSP_ARG",
+                       status_outputs="compared")
+    assert not (tmp_path / "out" / "FastMath" / "case_a" / "case_a_pack.c").exists()
+
+
+def test_an_output_slot_reserves_its_first_call_copy() -> None:
+    from helia_core_tester.generation.harness import ArgumentPool, Declaration, HarnessError, OutputSlot
+
+    pool = ArgumentPool(name="x", values={}, scratch_buffer=False, benchmark=False, inputs=(),
+                        outputs=(OutputSlot("a", 1),), header=(Declaration("a_first_call", "int8_t", "0"),))
+    with pytest.raises(HarnessError, match="output slot a collides with the declaration a_first_call"):
+        pool.validate()
