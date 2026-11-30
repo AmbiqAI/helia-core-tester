@@ -69,6 +69,10 @@ static {{ lib.require("context") }} {{ name }}_ctx;
 #define {{ slot.name|upper }}_OUTPUT_SIZE ({{ slot.count }})
 {% if slot.count > 0 %}
 {{ helia_guard_declare(slot.ctype or output_dtype, slot.name ~ "_output", slot.name|upper ~ "_OUTPUT_SIZE") }}
+{% if expected_status | default(lib.status.success) != lib.status.success %}
+// the output as the first of two calls left it
+{{ helia_guard_declare(slot.ctype or output_dtype, slot.name ~ "_first_call", slot.name|upper ~ "_OUTPUT_SIZE") }}
+{% endif %}
 {% else %}
 // zero-extent slice: storage only, nothing is compared
 {{ helia_guard_declare(slot.ctype or output_dtype, slot.name ~ "_output", 1) }}
@@ -306,6 +310,22 @@ int32_t {{ name }}_test_case_run(void)
     {% endif %}
     int32_t status = {{ name }}_run({% for local, ctype, array in harness.inputs %}{{ array }}{{ ", " if not (loop.last and harness.outputs) }}{% endfor %}{% if not harness.outputs %}{{ name }}_output{% endif %});
     int failures = 0;
+    {% if harness.outputs and expected_status | default(lib.status.success) != lib.status.success %}
+    // Outputs compared under {{ expected_status }}: call again over a second poison, so a byte the call
+    // never writes is caught even where the golden was recorded from it.
+    {% for slot in harness.outputs %}
+    HELIA_GUARD_ARM({{ slot.name }}_first_call, false /* overwritten by the first call's output */);
+    HELIA_GUARD_REPOISON({{ slot.name }}_output, {{ slot.name }}_first_call);
+    {% endfor %}
+    if ({{ name }}_run({% for local, ctype, array in harness.inputs %}{{ array }}{{ ", " if not loop.last }}{% endfor %}) != status) {
+        printf("{{ label }}: the second call returned another status\r\n");
+        ++failures;
+    }
+    {% for slot in harness.outputs %}
+    HELIA_GUARD_CHECK({{ slot.name }}_first_call, "{{ label }} {{ slot.name }} first call", failures);
+    HELIA_GUARD_CHECK_WRITTEN({{ slot.name }}_output, {{ slot.name }}_first_call, "{{ label }} {{ slot.name }} output", failures);
+    {% endfor %}
+    {% endif %}
     {% for result_var, call, fn, expected in harness.checks %}
     int32_t {{ result_var }} = {{ call }};
     if ({{ result_var }} != {{ expected }}) {

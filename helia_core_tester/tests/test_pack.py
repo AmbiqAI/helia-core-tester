@@ -1948,7 +1948,11 @@ dsp_status arm_root_q15(q15_t in, q15_t *pOut)
 {
     if (in < 0) {
 #ifndef SKIP_ERROR_WRITE
+#ifdef ERROR_VALUE
+        *pOut = (q15_t)ERROR_VALUE;
+#else
         *pOut = 0;
+#endif
 #endif
         return DSP_ARG;
     }
@@ -2048,3 +2052,49 @@ def test_record_mode_captures_an_error_status_case_and_its_outputs(monkeypatch, 
     assert [(s.status, s.expected) for s in recorded.statuses] == [(-2, -2)]
     actual = {t.symbol: np.frombuffer(t.actual, dtype=np.int16).tolist() for t in recorded.tensors}
     assert actual == {"case_a_quotient_expected_output": [-32768], "case_a_shift_expected_output": [0]}
+
+
+def _record_and_freeze(monkeypatch, tmp_path, *flags: str):
+    """Generate a recorded error-status case, record it with the fixture's kernels built with `flags`, and freeze
+    the tree from that record."""
+    import os as _os
+
+    from helia_core_tester.mutation.host_build import CaseResult, KIND_CASE_FAIL, KIND_PASS
+    from helia_core_tester.record import freeze, runner
+
+    case_dir, _, _ = _status_render(monkeypatch, tmp_path, golden="record", expected_status="DSP_ARG",
+                                    status_outputs="compared")
+    capture = tmp_path / "cap.hctr"
+    run = _host_run(tmp_path, case_dir, "-DHCT_RECORD", *flags, env={**_os.environ, runner.CAPTURE_ENV: str(capture)})
+    result = CaseResult("case_a", "FastMath", run.returncode == 0, run.stdout.strip().splitlines()[-1],
+                        kind=KIND_PASS if run.returncode == 0 else KIND_CASE_FAIL, exit_code=run.returncode)
+    record = runner.CaseRecord("FastMath", "case_a", str(case_dir), hk.STATUS_BLOCKING, runner.RECORDED,
+                               capture_path=str(capture))
+    record = runner.judge(record, result, capture, runner.F16_HOST_TYPE)
+    report = runner.RecordReport(str(tmp_path), {}, "key", "cc", runner.F16_HOST_TYPE, [str(tmp_path / "out")],
+                                 cases=[record])
+    return case_dir, record, lambda: freeze.freeze_tree(report)
+
+
+def test_a_kernel_that_leaves_its_error_output_unwritten_cannot_be_recorded(monkeypatch, tmp_path) -> None:
+    from helia_core_tester.record import runner
+    from helia_core_tester.record.freeze import FreezeError
+
+    case_dir, record, freeze_it = _record_and_freeze(monkeypatch, tmp_path, "-DSKIP_ERROR_WRITE")
+    assert record.outcome == runner.HARNESS_FAILED
+    with pytest.raises(FreezeError, match="could not be recorded"):
+        freeze_it()
+    replay = _host_run(tmp_path, case_dir, "-DSKIP_ERROR_WRITE")
+    assert replay.returncode != 0 and "left unwritten" in replay.stdout
+
+
+@pytest.mark.parametrize("value, held", [("0", 0), ("0x5A5A", 0x5A5A), ("0xC3C3", -0x3C3D)])
+def test_an_error_output_equal_to_a_poison_records_and_replays(monkeypatch, tmp_path, value, held) -> None:
+    from helia_core_tester.record import freeze, runner
+
+    case_dir, record, freeze_it = _record_and_freeze(monkeypatch, tmp_path, f"-DERROR_VALUE={value}")
+    assert record.outcome == runner.RECORDED, record.detail
+    freeze_it()
+    assert freeze.find_golden(case_dir, "case_a_pOut_expected_output").values == (str(held),)
+    replay = _host_run(tmp_path, case_dir, f"-DERROR_VALUE={value}")
+    assert replay.returncode == 0, replay.stdout
