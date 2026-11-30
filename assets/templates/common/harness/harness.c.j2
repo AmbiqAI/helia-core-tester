@@ -311,8 +311,8 @@ int32_t {{ name }}_test_case_run(void)
     int32_t status = {{ name }}_run({% for local, ctype, array in harness.inputs %}{{ array }}{{ ", " if not (loop.last and harness.outputs) }}{% endfor %}{% if not harness.outputs %}{{ name }}_output{% endif %});
     int failures = 0;
     {% if harness.outputs and expected_status | default(lib.status.success) != lib.status.success %}
-    // Outputs compared under {{ expected_status }}: call again over a second poison, so a byte the call
-    // never writes is caught even where the golden was recorded from it.
+    // Outputs compared under {{ expected_status }}: call again over a second poison; every byte must be the
+    // same after both calls, so an unwritten or unstable byte fails even where the golden was recorded from it.
     {% for slot in harness.outputs %}
     HELIA_GUARD_ARM({{ slot.name }}_first_call, false /* overwritten by the first call's output */);
     HELIA_GUARD_REPOISON({{ slot.name }}_output, {{ slot.name }}_first_call);
@@ -323,7 +323,7 @@ int32_t {{ name }}_test_case_run(void)
     }
     {% for slot in harness.outputs %}
     HELIA_GUARD_CHECK({{ slot.name }}_first_call, "{{ label }} {{ slot.name }} first call", failures);
-    HELIA_GUARD_CHECK_WRITTEN({{ slot.name }}_output, {{ slot.name }}_first_call, "{{ label }} {{ slot.name }} output", failures);
+    HELIA_GUARD_CHECK_SAME({{ slot.name }}_output, {{ slot.name }}_first_call, "{{ label }} {{ slot.name }} output", failures);
     {% endfor %}
     {% endif %}
     {% for result_var, call, fn, expected in harness.checks %}

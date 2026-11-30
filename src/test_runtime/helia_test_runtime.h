@@ -236,15 +236,15 @@ void helia_guard_check_at(const char *label, const void *body, size_t body_bytes
  * not write its output. Arm the guard with poison_body=true and verify every
  * body byte still carries HELIA_GUARD_POISON_BYTE afterwards. */
 void helia_guard_check_untouched(const char *label, const void *body, size_t body_bytes, int *failures);
-/* Written check, for outputs compared under an error status: the first call ran over
+/* Same-result check, for outputs compared under an error status: the first call ran over
  * HELIA_GUARD_POISON_BYTE; helia_guard_repoison keeps that body in `first` and refills it with
- * HELIA_GUARD_SECOND_POISON_BYTE for a second call. A byte holding each poison after its own call
- * was never written. A written byte is the same after both calls, so a result equal to either poison
- * passes. */
+ * HELIA_GUARD_SECOND_POISON_BYTE for a second call. Every byte must be the same after both calls: as
+ * the fills differ, a byte either call left unwritten differs, and so does a result that changes
+ * between calls. A deterministic result equal to either fill passes. */
 #define HELIA_GUARD_SECOND_POISON_BYTE 0xC3u
 void helia_guard_repoison(void *first, void *body, size_t body_bytes);
-void helia_guard_check_written(const char *label, const void *first, const void *body, size_t body_bytes,
-                               int *failures);
+void helia_guard_check_same(const char *label, const void *first, const void *body, size_t body_bytes,
+                            int *failures);
 
 #ifdef __cplusplus
 }
@@ -290,8 +290,8 @@ void helia_guard_check_written(const char *label, const void *first, const void 
 #define HELIA_GUARD_REPOISON(ident, first) \
     helia_guard_repoison((first), (ident##_guard.body), sizeof(ident##_guard.body))
 
-#define HELIA_GUARD_CHECK_WRITTEN(ident, first, label, failures) \
-    helia_guard_check_written((label), (first), (ident##_guard.body), sizeof(ident##_guard.body), &(failures))
+#define HELIA_GUARD_CHECK_SAME(ident, first, label, failures) \
+    helia_guard_check_same((label), (first), (ident##_guard.body), sizeof(ident##_guard.body), &(failures))
 
 #define HELIA_VALIDATE_EXPECTED_STATUS(label, status, expected_status) \
     do { \

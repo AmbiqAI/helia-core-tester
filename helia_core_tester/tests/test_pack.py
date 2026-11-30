@@ -1964,8 +1964,16 @@ def test_generation_refuses_compared_outputs_without_an_error_status(monkeypatch
 _KERNELS = '''#include "dsp.h"
 dsp_status arm_root_q15(q15_t in, q15_t *pOut)
 {
+    static int calls;
+    ++calls;
     if (in < 0) {
-#ifndef SKIP_ERROR_WRITE
+#if defined(WRITE_ON_CALL)
+        if (calls == WRITE_ON_CALL) {
+            *pOut = 0;
+        }
+#elif defined(WRITE_THE_CALL_COUNT)
+        *pOut = (q15_t)calls;
+#elif !defined(SKIP_ERROR_WRITE)
 #ifdef ERROR_VALUE
         *pOut = (q15_t)ERROR_VALUE;
 #else
@@ -2103,7 +2111,20 @@ def test_a_kernel_that_leaves_its_error_output_unwritten_cannot_be_recorded(monk
     with pytest.raises(FreezeError, match="could not be recorded"):
         freeze_it()
     replay = _host_run(tmp_path, case_dir, "-DSKIP_ERROR_WRITE")
-    assert replay.returncode != 0 and "left unwritten" in replay.stdout
+    assert replay.returncode != 0 and "0x5a after the first call and 0xc3 after the second" in replay.stdout
+
+
+@pytest.mark.parametrize("flag", ["-DWRITE_ON_CALL=1", "-DWRITE_ON_CALL=2", "-DWRITE_THE_CALL_COUNT"])
+def test_an_error_output_must_be_the_same_after_both_calls(monkeypatch, tmp_path, flag) -> None:
+    from helia_core_tester.record import runner
+    from helia_core_tester.record.freeze import FreezeError
+
+    case_dir, record, freeze_it = _record_and_freeze(monkeypatch, tmp_path, flag)
+    assert record.outcome == runner.HARNESS_FAILED
+    with pytest.raises(FreezeError, match="could not be recorded"):
+        freeze_it()
+    replay = _host_run(tmp_path, case_dir, flag)
+    assert replay.returncode != 0 and "after the first call" in replay.stdout, replay.stdout
 
 
 @pytest.mark.parametrize("value, held", [("0", 0), ("0x5A5A", 0x5A5A), ("0xC3C3", -0x3C3D)])

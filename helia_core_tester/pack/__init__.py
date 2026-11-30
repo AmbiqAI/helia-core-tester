@@ -30,7 +30,7 @@ one of its enumerators). By default a call returning that error must leave its o
 checked unwritten. ``status_outputs: compared`` states that the call writes them anyway (``arm_sqrt_q15`` writes 0 for
 a negative input and returns ``ARM_MATH_ARGUMENT_ERROR``): each output, several included, is poisoned, the status is
 checked, and every output is compared with its golden, which ``generate --golden record`` freezes as usual. The call
-runs twice, over two poisons, and a byte that holds each poison after its call fails the case, so a kernel that does
+runs twice, over two poisons, and a byte that is not the same after both calls fails the case, so a kernel that does
 not write an output cannot record the poison as its golden.
 ``status_outputs`` is refused on an entry that does not return the status type, under a success status, and with an
 output whose ``output_count`` is 0, which stays untouched.
