@@ -1925,6 +1925,24 @@ def test_an_expected_status_the_contract_enum_lacks_is_refused(monkeypatch, tmp_
                                                   status_outputs="compared"), exported=_STATUS_CODES[:2])
 
 
+def test_an_alias_success_name_is_not_checked_against_the_status_enum_unless_given(monkeypatch, tmp_path) -> None:
+    profile = _status_library(tmp_path, {"FastMath/a.yaml": _doc("a", "arm_root_q15") + "---\n"
+                                         + _doc("b", "arm_root_q15", expected_status="DSP_ARG", status_outputs="compared")})
+    profile.write_text(profile.read_text().replace("success: DSP_OK", "success: DSP_SUCCESS")
+                       .replace("DSP_OK: 0", "DSP_SUCCESS: 0"))
+    header = tmp_path / "Include" / "dsp.h"
+    header.write_text(header.read_text().replace("#endif\n", "#define DSP_SUCCESS DSP_OK\n#endif\n"))
+    _use(monkeypatch, profile)
+    from helia_core_tester.generation.io.descriptors import load_all_descriptors
+
+    cases, _ = load_case_descriptors(load_all_descriptors)
+    assert [c["name"] for c in cases] == ["a", "b"] and "expected_status" not in cases[0]
+    (profile.parent / "descriptors" / "FastMath" / "a.yaml").write_text(
+        _doc("a", "arm_root_q15", expected_status="DSP_SUCCESS"))
+    with pytest.raises(PackError, match="expected_status DSP_SUCCESS is not an enumerator of dsp_status"):
+        load_case_descriptors(load_all_descriptors)
+
+
 def test_an_output_cannot_be_both_untouched_and_compared(monkeypatch, tmp_path) -> None:
     with pytest.raises(PackError, match="pOut has output_count 0, so it must stay untouched, but status_outputs "
                                         "compared compares it under DSP_ARG"):
