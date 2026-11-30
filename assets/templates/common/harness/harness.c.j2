@@ -283,7 +283,9 @@ int32_t {{ name }}_test_case_run(void)
     {% endif %}
     {% if harness.outputs %}
     {% for slot in harness.outputs %}
-    {% if slot.count > 0 %}
+    {% if slot.count > 0 and expected_status | default(lib.status.success) != lib.status.success %}
+    HELIA_GUARD_ARM({{ slot.name }}_output, true /* written under {{ expected_status }}: poison */);
+    {% elif slot.count > 0 %}
     HELIA_GUARD_ARM({{ slot.name }}_output, false /* real output, not scratch: don't poison */);
     {% else %}
     HELIA_GUARD_ARM({{ slot.name }}_output, true /* zero-extent slice must not be written: poison */);
@@ -335,7 +337,15 @@ int32_t {{ name }}_test_case_run(void)
 {{ pool.extra_checks }}
     {% endif %}
     {% if harness.outputs %}
+    {% if expected_status | default(lib.status.success) != lib.status.success %}
+    HELIA_VALIDATE_EXPECTED_STATUS(
+        "{{ label }}",
+        status,
+        {{ expected_status }}
+    );
+    {% else %}
     HELIA_VALIDATE_STATUS("{{ label }}", status);
+    {% endif %}
 
     {% for slot in harness.outputs %}
     {% if slot.ctype %}

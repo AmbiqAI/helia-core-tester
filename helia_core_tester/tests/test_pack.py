@@ -110,11 +110,17 @@ _FUNCTIONS += [
                       ("out", "pDst", "q15_t *"), ("in", "blockSize", "uint32_t")]),
     ("arm_count_q15", [("in", "pSrc", "const int *"), ("out", "pDst", "q15_t *"), ("in", "blockSize", "uint32_t")]),
 ]
+_FUNCTIONS += [
+    ("arm_root_q15", [("in", "in", "q15_t"), ("out", "pOut", "q15_t *")]),
+    ("arm_divide_q15", [("in", "numerator", "q15_t"), ("in", "denominator", "q15_t"), ("out", "quotient", "q15_t *"),
+                        ("out", "shift", "int16_t *")]),
+]
 # Return types other than void.
 _RETURNS = {"arm_status_state_q15": "dsp_status",
             "arm_ret_f32": "float32_t", "arm_ret_q15": "dsp_status", "arm_minmax_q15": "dsp_status",
             "arm_mat_add_f32": "dsp_status", "arm_fir_init_q15": "dsp_status",
-            "arm_sin_f32": "float32_t", "arm_ptr_f32": "float32_t *", "arm_entropy_f64": "float64_t"}
+            "arm_sin_f32": "float32_t", "arm_ptr_f32": "float32_t *", "arm_entropy_f64": "float64_t",
+            "arm_root_q15": "dsp_status", "arm_divide_q15": "dsp_status"}
 
 _BINARY = '''
 import numpy as np
@@ -1778,3 +1784,260 @@ def test_the_contract_exposes_its_enums(monkeypatch, tmp_path) -> None:
     enum = load_current_contracts().enums["arm_sort_dir"]
     assert enum.header == "Include/dsp.h" and enum.value_of("ARM_SORT_ASCENDING") == 1
     assert enum.name_of(0) == "ARM_SORT_DESCENDING" and enum.name_of(7) is None and enum.value_of("ARM_X") is None
+
+
+# --- outputs written under an error status -------------------------------------------------------
+
+_STATUS = _module(
+    "    v = case.values\n"
+    "    if case.entry == 'arm_root_q15':\n"
+    "        g = v.get('golden')\n"
+    "        return CaseSpec(arrays={}, output='pOut', output_count=v.get('count', 1), scalars={'in': v.get('x', -5)},\n"
+    "                        golden=None if g is None else np.array(g, dtype=np.int16))\n"
+    "    g = v.get('golden')\n"
+    "    goldens = None if g is None else {'quotient': np.array(g[:1], np.int16), 'shift': np.array(g[1:], np.int16)}\n"
+    "    return CaseSpec(arrays={}, outputs={'quotient': 1, 'shift': 1},\n"
+    "                    scalars={'numerator': v.get('num', 100), 'denominator': v.get('den', 0)}, goldens=goldens)")
+_STATUS_CODES = [("DSP_OK", 0), ("DSP_ARG", -1), ("DSP_LEN", -2)]
+_TYPEDEFS = (
+    "#include <stddef.h>\n#include <stdint.h>\n"
+    "typedef int8_t q7_t; typedef int16_t q15_t; typedef int32_t q31_t; typedef int64_t q63_t;\n"
+    "typedef float float32_t; typedef double float64_t; typedef _Float16 float16_t;\n"
+)
+
+
+def _status_library(tmp_path, descriptors: dict, *, exported=_STATUS_CODES) -> Path:
+    """The fixture library with its status type a C enum the header defines and, unless `exported` is None, the
+    contract exports."""
+    profile = _library(tmp_path, descriptors=descriptors, modules={"fast": _STATUS})
+    header = tmp_path / "Include" / "dsp.h"
+    status = "typedef enum {" + ", ".join(f"{n} = {v}" for n, v in _STATUS_CODES) + "} dsp_status;\n"
+    header.write_text("#ifndef DSP_H\n#define DSP_H\n" + _TYPEDEFS + status + header.read_text() + "#endif\n")
+    if exported is not None:
+        contract = profile.parent / "kernel_contracts.json"
+        data = json.loads(contract.read_text())
+        data["enums"].append({"name": "dsp_status", "header": "Include/dsp.h",
+                              "enumerators": [{"name": n, "value": v} for n, v in exported]})
+        contract.write_text(json.dumps(data))
+    return profile
+
+
+def _status_cases(monkeypatch, tmp_path, *docs: str, **kwargs):
+    profile = _status_library(tmp_path, {"FastMath/a.yaml": "---\n".join(docs)}, **kwargs)
+    _use(monkeypatch, profile)
+    from helia_core_tester.generation.io.descriptors import load_all_descriptors
+
+    return load_case_descriptors(load_all_descriptors)[0]
+
+
+def _status_render(monkeypatch, tmp_path, entry: str = "arm_root_q15", golden: str = "hct_ref", **fields):
+    from helia_core_tester.generation.test_ops import generate_test
+
+    (case,) = _status_cases(monkeypatch, tmp_path, _doc("case_a", entry, **fields))
+    out = tmp_path / "out"
+    kwargs = {"golden": "record", "kernel_numerics": "bounded"} if golden == "record" else {}
+    generate_test(case, str(out), seed=5, cpu="cortex-m55", **kwargs)
+    case_dir = out / "FastMath" / "case_a"
+    return case_dir, (case_dir / "case_a_pack.c").read_text(), (case_dir / "includes" / "case_a_pack.h").read_text()
+
+
+def test_an_error_status_case_loads_with_compared_outputs(monkeypatch, tmp_path) -> None:
+    cases = _status_cases(monkeypatch, tmp_path,
+                          _doc("a", "arm_root_q15", expected_status="DSP_ARG", status_outputs="compared"),
+                          _doc("b", "arm_divide_q15", expected_status="DSP_LEN", status_outputs="compared"),
+                          _doc("c", "arm_root_q15", expected_status="DSP_ARG", status_outputs="untouched"),
+                          _doc("d", "arm_root_q15", expected_status="DSP_ARG"))
+    assert [(c["name"], c.get("status_outputs")) for c in cases] == [
+        ("a", "compared"), ("b", "compared"), ("c", "untouched"), ("d", None)]
+
+
+def test_an_error_status_case_compares_its_output(monkeypatch, tmp_path) -> None:
+    case_dir, source, header = _status_render(monkeypatch, tmp_path, expected_status="DSP_ARG",
+                                              status_outputs="compared", params={"golden": [0]})
+    assert "return arm_root_q15(\n        -5, /* in */\n        case_a_pOut_output /* pOut */" in source
+    assert "HELIA_GUARD_ARM(case_a_pOut_output, true /* written under DSP_ARG: poison */);" in source
+    assert 'HELIA_VALIDATE_EXPECTED_STATUS(\n        "arm_root_q15",\n        status,\n        DSP_ARG\n    );' in source
+    assert "HELIA_VALIDATE_STATUS(" not in source and "HELIA_GUARD_CHECK_UNTOUCHED" not in source
+    assert source.index("HELIA_VALIDATE_EXPECTED_STATUS(") < source.index(
+        "HELIA_VALIDATE_OUTPUTS(\n        EXACT_INT,\n        case_a_pOut_output")
+    assert "static const q15_t case_a_pOut_expected_output[]" in header
+    assert not (case_dir / "case_a.golden_placeholder").exists()
+
+
+def test_both_outputs_of_an_error_status_case_are_compared(monkeypatch, tmp_path) -> None:
+    _, source, header = _status_render(monkeypatch, tmp_path, entry="arm_divide_q15", expected_status="DSP_LEN",
+                                       status_outputs="compared", params={"golden": [32767, 0]})
+    assert source.count("/* written under DSP_LEN: poison */") == 2
+    assert "case_a_quotient_output, /* quotient */" in source and "case_a_shift_output /* shift */" in source
+    assert source.count("HELIA_VALIDATE_OUTPUTS(\n        EXACT_INT,") == 2
+    assert "static const int16_t case_a_shift_expected_output[]" in header and "32767" in header
+
+
+def test_a_recorded_error_status_case_starts_as_a_placeholder(monkeypatch, tmp_path) -> None:
+    case_dir, source, _ = _status_render(monkeypatch, tmp_path, entry="arm_divide_q15", golden="record",
+                                         expected_status="DSP_LEN", status_outputs="compared")
+    assert (case_dir / "case_a.golden_placeholder").is_file()
+    assert "HELIA_VALIDATE_EXPECTED_STATUS(" in source
+
+
+@pytest.mark.parametrize("fields", [dict(expected_status="DSP_ARG"),
+                                    dict(expected_status="DSP_ARG", status_outputs="untouched")])
+def test_an_error_status_case_without_compared_outputs_keeps_them_untouched(monkeypatch, tmp_path, fields) -> None:
+    _, source, _ = _status_render(monkeypatch, tmp_path, params={"golden": [0]}, **fields)
+    assert "HELIA_GUARD_ARM(case_a_output, true /* a declined call must not write it: poison */);" in source
+    assert 'HELIA_GUARD_CHECK_UNTOUCHED(case_a_output, "arm_root_q15 output", failures);' in source
+    assert "HELIA_VALIDATE_OUTPUTS(" not in source
+
+
+@pytest.mark.parametrize("entry, fields, said", [
+    ("arm_root_q15", dict(expected_status="DSP_NOPE", status_outputs="compared"),
+     "expected_status DSP_NOPE is not one of the profile's codes"),
+    ("arm_root_q15", dict(expected_status="DSP_ARG", status_outputs="written"), "status_outputs: 'written' is not one of"),
+    ("arm_root_q15", dict(status_outputs="compared"),
+     "status_outputs compared states what a call returning an error status does to its outputs; this case expects "
+     "DSP_OK"),
+    ("arm_root_q15", dict(expected_status="DSP_OK", status_outputs="compared"), "this case expects DSP_OK"),
+    ("arm_root_q15", dict(expected_status="DSP_OK", status_outputs="untouched"), "this case expects DSP_OK"),
+    ("arm_add_q15", dict(expected_status="DSP_ARG", status_outputs="compared"),
+     "arm_add_q15 returns void, not the status type dsp_status, so status_outputs compared has no status"),
+    ("arm_sin_f32", dict(status_outputs="compared"), "arm_sin_f32 returns float32_t, not the status type dsp_status"),
+    ("arm_divide_q15", dict(expected_status="DSP_LEN"),
+     "arm_divide_q15 has 2 outputs, .* unless status_outputs is compared"),
+    ("arm_divide_q15", dict(expected_status="DSP_LEN", status_outputs="untouched"), "unless status_outputs is compared"),
+    ("arm_status_state_q15", dict(expected_status="DSP_ARG", status_outputs="compared"),
+     "a case with in,out pointers checks success only"),
+    ("arm_mat_add_f32", dict(expected_status="DSP_ARG", status_outputs="compared"),
+     "a case with struct operands checks success only"),
+])
+def test_a_bad_error_status_case_is_refused(monkeypatch, tmp_path, entry, fields, said) -> None:
+    profile = _library(tmp_path, descriptors={"FastMath/a.yaml": _doc("a", entry, **fields)}, modules={"fast": _STATUS})
+    _use(monkeypatch, profile)
+    from helia_core_tester.generation.io.descriptors import load_all_descriptors
+
+    with pytest.raises(PackError, match=said):
+        load_case_descriptors(load_all_descriptors)
+
+
+def test_an_output_cannot_be_both_untouched_and_compared(monkeypatch, tmp_path) -> None:
+    with pytest.raises(PackError, match="pOut has output_count 0, so it must stay untouched, but status_outputs "
+                                        "compared compares it under DSP_ARG"):
+        _status_render(monkeypatch, tmp_path, expected_status="DSP_ARG", status_outputs="compared",
+                       params={"golden": [], "count": 0})
+    assert not (tmp_path / "out" / "FastMath" / "case_a" / "case_a_pack.c").exists()
+
+
+def test_generation_refuses_compared_outputs_without_an_error_status(monkeypatch, tmp_path) -> None:
+    from helia_core_tester.generation.test_ops import generate_test
+
+    (case,) = _status_cases(monkeypatch, tmp_path, _doc("case_a", "arm_root_q15", expected_status="DSP_ARG",
+                                                        status_outputs="compared", params={"golden": [0]}))
+    case = {k: v for k, v in case.items() if k != "expected_status"}
+    with pytest.raises(PackError, match="status_outputs compared needs an error expected_status"):
+        generate_test(case, str(tmp_path / "out"), seed=5, cpu="cortex-m55")
+
+
+_KERNELS = '''#include "dsp.h"
+dsp_status arm_root_q15(q15_t in, q15_t *pOut)
+{
+    if (in < 0) {
+#ifndef SKIP_ERROR_WRITE
+        *pOut = 0;
+#endif
+        return DSP_ARG;
+    }
+    *pOut = in;
+    return DSP_OK;
+}
+dsp_status arm_divide_q15(q15_t numerator, q15_t denominator, q15_t *quotient, int16_t *shift)
+{
+    if (denominator == 0) {
+        *quotient = numerator > 0 ? 0x7FFF : (q15_t)0x8000;
+        *shift = 0;
+        return DSP_LEN;
+    }
+    *quotient = (q15_t)(numerator / denominator);
+    *shift = 0;
+    return DSP_OK;
+}
+'''
+
+
+def _host_run(tmp_path: Path, case_dir: Path, *flags: str, env: Optional[dict] = None):
+    """Compile a generated case with the test runtime and the fixture's kernels on the host, and run it."""
+    import shutil
+    import subprocess
+
+    from helia_core_tester.core.harness import current_harness, header_dir
+    from helia_core_tester.mutation.host_build import HOST_FINISH
+    from helia_core_tester.record.runner import RECORD_SOURCE
+
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("no host C compiler")
+    root = hk.tester_root()
+    kernels = tmp_path / "kernels.c"
+    kernels.write_text(_KERNELS)
+    includes = ["-I", str(root / "src"), "-I", str(header_dir(current_harness())), "-I", str(tmp_path / "Include"),
+                "-I", str(case_dir), "-I", str(case_dir / "includes")]
+    work = tmp_path / ("bin" + "".join(f.strip("-").replace("=", "_") for f in flags))
+    work.mkdir(parents=True, exist_ok=True)
+    runtime = work / "runtime.o"
+    built = subprocess.run([cc, "-std=gnu11", "-c", "-O1", *flags, "-Dhelia_test_finish=helia_test_finish_fvp_unused",
+                            *includes, str(root / "src" / "test_runtime" / "helia_test_runtime.c"), "-o", str(runtime)],
+                           capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+    record = [str(RECORD_SOURCE)] if "-DHCT_RECORD" in flags else []
+    binary = work / "case"
+    built = subprocess.run([cc, "-std=gnu11", "-O1", *flags, *includes, *map(str, sorted(case_dir.glob("*.c"))),
+                            str(runtime), str(HOST_FINISH), str(kernels), *record, "-lm", "-o", str(binary)],
+                           capture_output=True, text=True)
+    assert built.returncode == 0, built.stderr
+    return subprocess.run([str(binary)], capture_output=True, text=True, timeout=60, env=env)
+
+
+@pytest.mark.parametrize("entry, status, golden, passes", [
+    ("arm_root_q15", "DSP_ARG", [0], True),
+    ("arm_root_q15", "DSP_ARG", [7], False),
+    ("arm_root_q15", "DSP_LEN", [0], False),
+    ("arm_divide_q15", "DSP_LEN", [32767, 0], True),
+    ("arm_divide_q15", "DSP_LEN", [32767, 1], False),
+    ("arm_divide_q15", "DSP_LEN", [32766, 0], False),
+])
+def test_a_generated_error_status_case_fails_when_an_output_differs(monkeypatch, tmp_path, entry, status, golden,
+                                                                     passes) -> None:
+    case_dir, _, _ = _status_render(monkeypatch, tmp_path, entry=entry, expected_status=status,
+                                    status_outputs="compared", params={"golden": golden})
+    result = _host_run(tmp_path, case_dir)
+    assert (result.returncode == 0) == passes, result.stdout + result.stderr
+
+
+def test_a_generated_error_status_case_fails_when_the_call_leaves_an_output_unwritten(monkeypatch, tmp_path) -> None:
+    case_dir, _, _ = _status_render(monkeypatch, tmp_path, expected_status="DSP_ARG", status_outputs="compared",
+                                    params={"golden": [0]})
+    assert _host_run(tmp_path, case_dir).returncode == 0
+    result = _host_run(tmp_path, case_dir, "-DSKIP_ERROR_WRITE")
+    assert result.returncode != 0, result.stdout
+
+
+def test_a_generated_untouched_error_status_case_fails_when_the_call_writes(monkeypatch, tmp_path) -> None:
+    case_dir, _, _ = _status_render(monkeypatch, tmp_path, expected_status="DSP_ARG", params={"golden": [0]})
+    assert _host_run(tmp_path, case_dir, "-DSKIP_ERROR_WRITE").returncode == 0
+    result = _host_run(tmp_path, case_dir)
+    assert result.returncode != 0, result.stdout
+
+
+def test_record_mode_captures_an_error_status_case_and_its_outputs(monkeypatch, tmp_path) -> None:
+    import os as _os
+
+    from helia_core_tester.record.capture import read_capture
+    from helia_core_tester.record.runner import CAPTURE_ENV
+
+    case_dir, _, _ = _status_render(monkeypatch, tmp_path, entry="arm_divide_q15", golden="record",
+                                    expected_status="DSP_LEN", status_outputs="compared", params={"num": -9})
+    capture = tmp_path / "cap.hctr"
+    result = _host_run(tmp_path, case_dir, "-DHCT_RECORD", env={**_os.environ, CAPTURE_ENV: str(capture)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    recorded = read_capture(capture)
+    assert [(s.status, s.expected) for s in recorded.statuses] == [(-2, -2)]
+    actual = {t.symbol: np.frombuffer(t.actual, dtype=np.int16).tolist() for t in recorded.tensors}
+    assert actual == {"case_a_quotient_expected_output": [-32768], "case_a_shift_expected_output": [0]}
