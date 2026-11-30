@@ -1967,6 +1967,9 @@ dsp_status arm_root_q15(q15_t in, q15_t *pOut)
     static int calls;
     ++calls;
     if (in < 0) {
+#ifdef OVERRUN_FIRST_CALL
+        pOut[1] = calls == 1 ? (q15_t)0x1234 : (q15_t)0xA5A5;
+#endif
 #if defined(WRITE_ON_CALL)
         if (calls == WRITE_ON_CALL) {
             *pOut = 0;
@@ -2137,3 +2140,12 @@ def test_an_error_output_equal_to_a_poison_records_and_replays(monkeypatch, tmp_
     assert freeze.find_golden(case_dir, "case_a_pOut_expected_output").values == (str(held),)
     replay = _host_run(tmp_path, case_dir, f"-DERROR_VALUE={value}")
     assert replay.returncode == 0, replay.stdout
+
+
+def test_an_overrun_on_the_first_call_is_caught_when_the_second_restores_the_canary(monkeypatch, tmp_path) -> None:
+    case_dir, _, _ = _status_render(monkeypatch, tmp_path, expected_status="DSP_ARG", status_outputs="compared",
+                                    params={"golden": [0]})
+    assert _host_run(tmp_path, case_dir).returncode == 0
+    result = _host_run(tmp_path, case_dir, "-DOVERRUN_FIRST_CALL")
+    assert result.returncode != 0
+    assert "GuardBreach[arm_root_q15 case_a_pOut output, first call]: overrun" in result.stdout, result.stdout

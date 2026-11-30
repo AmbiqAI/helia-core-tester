@@ -314,6 +314,7 @@ int32_t {{ name }}_test_case_run(void)
     // Outputs compared under {{ expected_status }}: call again over a second poison; every byte must be the
     // same after both calls, so an unwritten or unstable byte fails even where the golden was recorded from it.
     {% for slot in harness.outputs %}
+    HELIA_GUARD_CHECK({{ slot.name }}_output, "{{ label }} {{ slot.name }} output, first call", failures);
     HELIA_GUARD_ARM({{ slot.name }}_first_call, false /* overwritten by the first call's output */);
     HELIA_GUARD_REPOISON({{ slot.name }}_output, {{ slot.name }}_first_call);
     {% endfor %}
