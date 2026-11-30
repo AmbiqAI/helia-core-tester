@@ -48,6 +48,14 @@ class Declaration:
 
 
 @dataclass(frozen=True)
+class StaticAssert:
+    """A file-scope `_Static_assert(condition, "message");`."""
+
+    condition: str
+    message: str
+
+
+@dataclass(frozen=True)
 class HarnessInput:
     """One input tensor of the case: the kernel parameter it answers to, the `_run` argument
     that carries it, and the header array the test passes in."""
@@ -151,7 +159,7 @@ class ArgumentPool:
     name: str
     values: Mapping[str, str]
     header: Sequence[Declaration] = ()
-    source: Sequence[Declaration] = ()
+    source: Sequence[Union[Declaration, "StaticAssert"]] = ()
     providers: Sequence[Provider] = ()
     checks: Sequence[RuleCheck] = ()
     input_param: str = "input_data"
@@ -213,6 +221,8 @@ class ArgumentPool:
     def validate(self) -> None:
         names: set[str] = set()
         for decl in [*self.header, *self.source, *(d for p in self.providers for d in p.declarations)]:
+            if isinstance(decl, StaticAssert):
+                continue
             if not _IDENT_RE.match(decl.name):
                 raise HarnessError(f"{self.name}: declaration name {decl.name!r} is not a C identifier")
             if decl.name in names:
@@ -367,7 +377,11 @@ def fragment(path: str, macro: str) -> str:
     return f'{{% from "{path}" import {macro} with context %}}{{{{ {macro}() }}}}'
 
 
-def render_declaration(decl: Union[Declaration, Define]) -> str:
+def render_declaration(decl: Union[Declaration, Define, StaticAssert]) -> str:
+    if isinstance(decl, StaticAssert):
+        if '"' in decl.message or "\\" in decl.message or "\n" in decl.message:
+            raise HarnessError(f"static assertion message {decl.message!r} must be plain text")
+        return f'_Static_assert({decl.condition}, "{decl.message}");'
     if isinstance(decl, Define):
         return (f"// {decl.comment}\n" if decl.comment else "") + f"#define {decl.name} {decl.value}"
     suffix = f"[{decl.extent or ''}]" if decl.array else ""

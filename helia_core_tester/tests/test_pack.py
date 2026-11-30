@@ -94,6 +94,22 @@ _FUNCTIONS += [
     ("arm_mixed_f32", [("in", "S", "const arm_mixed_instance_f32 *"), ("out", "pDst", "float32_t *"),
                        ("in", "blockSize", "uint32_t")]),
 ]
+_ENUMS = [
+    ("arm_sort_alg", [("ARM_SORT_BUBBLE", 1), ("ARM_SORT_QUICK", 4)]),
+    ("arm_sort_dir", [("ARM_SORT_DESCENDING", 0), ("ARM_SORT_ASCENDING", 1)]),
+    ("arm_dtw_window", [("ARM_DTW_SAKOE_CHIBA_WINDOW", 1), ("ARM_DTW_SLANTED_BAND_WINDOW", 3)]),
+]
+_TYPES += [("arm_sort_instance_q15", [("alg", "arm_sort_alg"), ("dir", "arm_sort_dir"), ("depth", "int")])]
+_FUNCTIONS += [
+    ("arm_order_q15", [("in", "pSrc", "const q15_t *"), ("in", "dir", "arm_sort_dir"), ("out", "pDst", "q15_t *"),
+                       ("in", "blockSize", "uint32_t")]),
+    ("arm_levinson_q15", [("in", "pSrc", "const q15_t *"), ("out", "pDst", "q15_t *"), ("in", "nbCoefs", "int")]),
+    ("arm_band_q15", [("in", "pSrc", "const q15_t *"), ("in", "kind", "const arm_dtw_window"),
+                      ("out", "pDst", "q15_t *"), ("in", "blockSize", "uint32_t")]),
+    ("arm_sort_q15", [("in", "S", "const arm_sort_instance_q15 *"), ("in", "pSrc", "const q15_t *"),
+                      ("out", "pDst", "q15_t *"), ("in", "blockSize", "uint32_t")]),
+    ("arm_count_q15", [("in", "pSrc", "const int *"), ("out", "pDst", "q15_t *"), ("in", "blockSize", "uint32_t")]),
+]
 # Return types other than void.
 _RETURNS = {"arm_status_state_q15": "dsp_status",
             "arm_ret_f32": "float32_t", "arm_ret_q15": "dsp_status", "arm_minmax_q15": "dsp_status",
@@ -146,7 +162,11 @@ def _library(root: Path, *, pack: Optional[str] = None, modules: dict | None = N
              contract_library: Optional[str] = None) -> Path:
     """A small DSP-like library: a header, its contract export and a profile below Testing/hct."""
     (root / "Include").mkdir(parents=True, exist_ok=True)
-    header, records, types = [], [], []
+    header, records, types, enums = [], [], [], []
+    for enum_name, enumerators in _ENUMS:
+        header.append("typedef enum {" + ", ".join(f"{n} = {v}" for n, v in enumerators) + f"}} {enum_name};")
+        enums.append({"name": enum_name, "header": "Include/dsp.h",
+                      "enumerators": [{"name": n, "value": v} for n, v in enumerators]})
     for type_name, fields in _TYPES:
         header.append("typedef struct {" + " ".join(f"{t} {n}{e[0] if e else ''};" for n, t, *e in fields)
                       + f"}} {type_name};")
@@ -163,7 +183,7 @@ def _library(root: Path, *, pack: Optional[str] = None, modules: dict | None = N
     (pack_dir / "descriptors").mkdir(parents=True, exist_ok=True)
     (pack_dir / "kernel_contracts.json").write_text(json.dumps(
         {"schema": "hct/kernel-contracts/1", "library": contract_library or library, "functions": records,
-         "types": types}))
+         "types": types, "enums": enums}))
     for name, text in (modules if modules is not None else {"basic": _BINARY}).items():
         (pack_dir / f"{name}.py").write_text(text)
     for rel, text in (descriptors or {}).items():
@@ -1543,3 +1563,218 @@ def test_a_struct_case_cannot_expect_an_error_status(monkeypatch, tmp_path) -> N
     with pytest.raises(PackError, match="takes struct operands \\(pSrcA, pSrcB, pDst\\).*not expected_status DSP_ARG"):
         _cases(monkeypatch, tmp_path, {"Matrix/a.yaml": _doc("a", "arm_mat_add_f32", expected_status="DSP_ARG")},
                modules={"basic": _MAT})
+
+
+# --- int and enum scalars ------------------------------------------------------------------------
+
+_SCALARS = _module(
+    "    from helia_core_tester.pack import Instance\n"
+    "    a = np.arange(4, dtype=np.int16)\n"
+    "    value = case.values.get('value')\n"
+    "    if case.entry == 'arm_levinson_q15':\n"
+    "        return CaseSpec(arrays={'pSrc': a}, output='pDst', output_count=4, scalars={'nbCoefs': value})\n"
+    "    if case.entry == 'arm_band_q15':\n"
+    "        return CaseSpec(arrays={'pSrc': a}, output='pDst', output_count=4, scalars={'kind': value, 'blockSize': 4})\n"
+    "    if case.entry == 'arm_sort_q15':\n"
+    "        s = Instance(args={'alg': value, 'dir': 'ARM_SORT_ASCENDING', 'depth': -2})\n"
+    "        return CaseSpec(arrays={'pSrc': a}, outputs={'pDst': 4}, scalars={'blockSize': 4}, instances={'S': s})\n"
+    "    return CaseSpec(arrays={'pSrc': a}, output='pDst', output_count=4, scalars={'dir': value, 'blockSize': 4})")
+
+
+@pytest.mark.parametrize("value, written", [("ARM_SORT_ASCENDING", "ARM_SORT_ASCENDING"), (0, "ARM_SORT_DESCENDING"),
+                                            (1, "ARM_SORT_ASCENDING")])
+def test_an_enum_scalar_is_written_as_its_enumerator(monkeypatch, tmp_path, value, written) -> None:
+    _, source, _ = _render(monkeypatch, tmp_path, module=_SCALARS, entry="arm_order_q15", params={"value": value})
+    assert "arm_order_q15(" in source and f"{written}, /* dir */" in source
+    exported = {"ARM_SORT_ASCENDING": 1, "ARM_SORT_DESCENDING": 0}[written]
+    assert (f'_Static_assert((long long)({written}) == {exported}LL, "{written} is {exported} in the kernel contract export; the export '
+            'is stale for Include/dsp.h");') in source
+
+
+def test_an_enum_scalar_given_as_a_numpy_integer_is_written_as_its_enumerator() -> None:
+    from helia_core_tester.contract.ir import EnumDecl
+    from helia_core_tester.generation.pack_case import scalar_literal
+    from helia_core_tester.pack import Param
+
+    enums = {"arm_sort_dir": EnumDecl("arm_sort_dir", "Include/dsp.h",
+                                      (("ARM_SORT_DESCENDING", 0), ("ARM_SORT_ASCENDING", 1)))}
+    param = Param("dir", "arm_sort_dir", "in", False, "arm_sort_dir")
+    assert scalar_literal(param, np.int64(1), "case", enums) == "ARM_SORT_ASCENDING"
+
+
+def test_a_const_enum_and_an_int_scalar_are_called(monkeypatch, tmp_path) -> None:
+    _, source, _ = _render(monkeypatch, tmp_path, module=_SCALARS, entry="arm_band_q15",
+                           params={"value": "ARM_DTW_SLANTED_BAND_WINDOW"})
+    assert "ARM_DTW_SLANTED_BAND_WINDOW, /* kind */" in source
+    for value in (-5, 2 ** 31 - 1, -2 ** 31):
+        _, source, _ = _render(monkeypatch, tmp_path / str(value), module=_SCALARS, entry="arm_levinson_q15",
+                               params={"value": value})
+        assert f"{value} /* nbCoefs */" in source
+
+
+def test_an_instance_sets_enum_and_int_fields(monkeypatch, tmp_path) -> None:
+    _, source, _ = _render(monkeypatch, tmp_path, module=_SCALARS, entry="arm_sort_q15", params={"value": 4})
+    assert ("static arm_sort_instance_q15 case_a_S = { .alg = ARM_SORT_QUICK, .dir = ARM_SORT_ASCENDING, .depth = -2 };"
+            in source)
+    assert "_Static_assert((long long)(ARM_SORT_ASCENDING) == 1LL," in source
+    assert "_Static_assert((long long)(ARM_SORT_QUICK) == 4LL," in source
+
+
+def test_a_stale_enum_value_fails_to_compile(monkeypatch, tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("no host C compiler")
+    _, source, _ = _render(monkeypatch, tmp_path, module=_SCALARS, entry="arm_sort_q15", params={"value": 4})
+    asserts = [line for line in source.splitlines() if line.startswith("_Static_assert((long long)(ARM_")]
+    assert len(asserts) == 2
+    typedefs = "\n".join(line for line in (tmp_path / "Include" / "dsp.h").read_text().splitlines()
+                          if line.startswith("typedef enum"))
+
+    def compiles(header: str) -> subprocess.CompletedProcess:
+        unit = tmp_path / "enums.c"
+        unit.write_text(header + "\n" + "\n".join(asserts) + "\n")
+        return subprocess.run([cc, "-std=c11", "-fsyntax-only", str(unit)], capture_output=True, text=True)
+
+    assert compiles(typedefs).returncode == 0
+    stale = compiles(typedefs.replace("ARM_SORT_QUICK = 4", "ARM_SORT_QUICK = 5"))
+    assert stale.returncode != 0 and "ARM_SORT_QUICK is 4 in the kernel contract export" in stale.stderr
+
+
+def test_a_negative_export_does_not_match_an_unsigned_header_value(tmp_path) -> None:
+    import shutil
+    import subprocess
+
+    from helia_core_tester.contract.ir import EnumDecl
+    from helia_core_tester.generation.harness import render_declaration
+    from helia_core_tester.generation.pack_case import enum_assertions
+
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("no host C compiler")
+    enum = EnumDecl("arm_err_e", "Include/dsp.h", (("ARM_ERR", -1),))
+    (assertion,) = [render_declaration(a) for a in enum_assertions({"ARM_ERR": enum})]
+    assert assertion.startswith("_Static_assert((long long)(ARM_ERR) == -1LL,")
+    unit = tmp_path / "e.c"
+    for value, ok in (("-1", True), ("4294967295u", False)):
+        unit.write_text(f"typedef enum {{ ARM_ERR = {value} }} arm_err_e;\n{assertion}\n")
+        result = subprocess.run([cc, "-std=c11", "-fsyntax-only", str(unit)], capture_output=True, text=True)
+        assert (result.returncode == 0) == ok, (value, result.stderr)
+
+
+def test_a_static_assertion_message_must_be_plain_text() -> None:
+    from helia_core_tester.generation.harness import HarnessError, StaticAssert, render_declaration
+
+    assert render_declaration(StaticAssert("A == 1", "A is 1")) == '_Static_assert(A == 1, "A is 1");'
+    for message in ('a "b"', "a\\b", "a\nb"):
+        with pytest.raises(HarnessError, match="must be plain text"):
+            render_declaration(StaticAssert("A == 1", message))
+
+
+def test_enum_and_int_entries_load_as_cases(monkeypatch, tmp_path) -> None:
+    cases, _ = _cases(monkeypatch, tmp_path, {"Support/a.yaml": _doc("a", "arm_order_q15") + "---\n"
+                                              + _doc("b", "arm_levinson_q15") + "---\n" + _doc("c", "arm_band_q15")},
+                      modules={"basic": _SCALARS})
+    assert [case["entry"] for case in cases] == ["arm_order_q15", "arm_levinson_q15", "arm_band_q15"]
+
+
+@pytest.mark.parametrize("entry, value, said", [
+    ("arm_order_q15", "ARM_SORT_SIDEWAYS", r"dir = 'ARM_SORT_SIDEWAYS' is not an enumerator of arm_sort_dir "
+                                           r"\(ARM_SORT_DESCENDING, ARM_SORT_ASCENDING\)"),
+    ("arm_order_q15", "arm_sort_dir", "is not an enumerator of arm_sort_dir"),
+    ("arm_order_q15", 2, r"dir = 2 is not the value of an enumerator of arm_sort_dir"),
+    ("arm_order_q15", -1, r"dir = -1 is not the value of an enumerator of arm_sort_dir"),
+    ("arm_order_q15", "ARM_SORT_QUICK", "dir is arm_sort_dir, but ARM_SORT_QUICK is an enumerator of arm_sort_alg"),
+    ("arm_band_q15", "ARM_SORT_ASCENDING", "kind is arm_dtw_window, but ARM_SORT_ASCENDING is an enumerator of "
+                                           "arm_sort_dir"),
+    ("arm_order_q15", True, r"dir \(arm_sort_dir\) takes an enumerator name or its integer value, got True"),
+    ("arm_order_q15", 1.0, "takes an enumerator name or its integer value, got 1.0"),
+    ("arm_levinson_q15", 2 ** 31, r"nbCoefs = 2147483648 is outside int \[-2147483648, 2147483647\]"),
+    ("arm_levinson_q15", -2 ** 31 - 1, "nbCoefs = -2147483649 is outside int"),
+    ("arm_levinson_q15", True, r"nbCoefs \(int\) takes an integer, got True"),
+    ("arm_levinson_q15", False, r"nbCoefs \(int\) takes an integer, got False"),
+    ("arm_levinson_q15", 3.0, "takes an integer, got 3.0"),
+    ("arm_levinson_q15", "3", "takes an integer, got '3'"),
+    ("arm_sort_q15", "ARM_SORT_ASCENDING", "alg is arm_sort_alg, but ARM_SORT_ASCENDING is an enumerator of arm_sort_dir"),
+    ("arm_sort_q15", 0, "alg = 0 is not the value of an enumerator of arm_sort_alg"),
+])
+def test_a_bad_int_or_enum_scalar_is_refused(monkeypatch, tmp_path, entry, value, said) -> None:
+    with pytest.raises(PackError, match=said):
+        _render(monkeypatch, tmp_path, module=_SCALARS, entry=entry, params={"value": value})
+    assert not (tmp_path / "out" / "BasicMath" / "case_a" / "case_a_pack.c").exists()
+
+
+def test_an_int_pointer_is_still_refused(monkeypatch, tmp_path) -> None:
+    with pytest.raises(PackError, match=r"pSrc is const int \*, which pack cases do not support yet"):
+        _cases(monkeypatch, tmp_path, {"BasicMath/a.yaml": _doc("a", "arm_count_q15")}, modules={"basic": _SCALARS})
+
+
+def test_an_enum_the_contract_does_not_export_is_refused(monkeypatch, tmp_path) -> None:
+    profile = _library(tmp_path, descriptors={"BasicMath/a.yaml": _doc("a", "arm_order_q15")},
+                       modules={"basic": _SCALARS})
+    contract = profile.parent / "kernel_contracts.json"
+    data = json.loads(contract.read_text())
+    data["enums"] = [e for e in data["enums"] if e["name"] != "arm_sort_dir"]
+    contract.write_text(json.dumps(data))
+    _use(monkeypatch, profile)
+    from helia_core_tester.generation.io.descriptors import load_all_descriptors
+
+    with pytest.raises(PackError, match="dir is arm_sort_dir, which pack scalars do not support yet"):
+        load_case_descriptors(load_all_descriptors)
+
+
+def test_a_field_by_field_instance_refuses_an_enum_of_another_type(monkeypatch, tmp_path) -> None:
+    module = _SCALARS.replace("'dir': 'ARM_SORT_ASCENDING'", "'dir': 'ARM_SORT_BUBBLE'")
+    with pytest.raises(PackError, match="instance S .*dir is arm_sort_dir, but ARM_SORT_BUBBLE is an enumerator of "
+                                        "arm_sort_alg"):
+        _render(monkeypatch, tmp_path, module=module, entry="arm_sort_q15", params={"value": 4})
+
+
+def _enum_at(name):
+    return lambda d: next(e for e in d["enums"] if e["name"] == name)
+
+
+@pytest.mark.parametrize("edit, said", [
+    (lambda d: d["enums"].append(dict(d["enums"][0])), "enum arm_sort_alg appears twice"),
+    (lambda d: d["enums"].append({"name": "arm_sort_instance_q15", "header": "Include/dsp.h",
+                                  "enumerators": [{"name": "ARM_X", "value": 0}]}),
+     "arm_sort_instance_q15 is both a struct type and an enum"),
+    (lambda d: _enum_at("arm_sort_dir")(d)["enumerators"].append({"name": "ARM_SORT_QUICK", "value": 9}),
+     "enum arm_sort_dir: enumerator ARM_SORT_QUICK is also in enum arm_sort_alg"),
+    (lambda d: _enum_at("arm_sort_dir")(d)["enumerators"].append({"name": "ARM_SORT_ASCENDING", "value": 9}),
+     "enum arm_sort_dir: enumerator ARM_SORT_ASCENDING is named twice"),
+    (lambda d: d["enums"].append({"name": "arm_ghost_e", "header": "Include/dsp.h",
+                                  "enumerators": [{"name": "ARM_GHOST", "value": 0}]}),
+     "enums arm_ghost_e are not defined in Include/dsp.h"),
+    (lambda d: d["enums"].append({"name": "arm_far_e", "header": "../outside.h",
+                                  "enumerators": [{"name": "ARM_FAR", "value": 0}]}), "enums/3/header"),
+    (lambda d: _enum_at("arm_sort_dir")(d)["enumerators"][0].update(value=1.0), "ARM_SORT_DESCENDING = 1.0 is not an integer"),
+    (lambda d: _enum_at("arm_sort_dir")(d)["enumerators"][0].update(value=1.5), "1.5 is not of type 'integer'"),
+    (lambda d: _enum_at("arm_sort_dir")(d)["enumerators"][0].update(value=2 ** 31), "is greater than the maximum"),
+    (lambda d: _enum_at("arm_sort_dir")(d)["enumerators"][0].update(value=-2 ** 31 - 1), "is less than the minimum"),
+    (lambda d: _enum_at("arm_sort_dir")(d)["enumerators"][0].update(value="0"), "'0' is not of type 'integer'"),
+    (lambda d: _enum_at("arm_sort_dir")(d).update(enumerators=[]), "should be non-empty"),
+    (lambda d: _enum_at("arm_sort_dir")(d).update(extra=1), "Additional properties are not allowed"),
+])
+def test_a_bad_enum_in_the_contract_is_refused(monkeypatch, tmp_path, edit, said) -> None:
+    profile = _library(tmp_path)
+    contract = profile.parent / "kernel_contracts.json"
+    data = json.loads(contract.read_text())
+    edit(data)
+    contract.write_text(json.dumps(data))
+    _use(monkeypatch, profile)
+    from helia_core_tester.contract.render import load_current_contracts
+
+    with pytest.raises(contract_ir.ContractError, match=said):
+        load_current_contracts()
+
+
+def test_the_contract_exposes_its_enums(monkeypatch, tmp_path) -> None:
+    _use(monkeypatch, _library(tmp_path))
+    from helia_core_tester.contract.render import load_current_contracts
+
+    enum = load_current_contracts().enums["arm_sort_dir"]
+    assert enum.header == "Include/dsp.h" and enum.value_of("ARM_SORT_ASCENDING") == 1
+    assert enum.name_of(0) == "ARM_SORT_DESCENDING" and enum.name_of(7) is None and enum.value_of("ARM_X") is None

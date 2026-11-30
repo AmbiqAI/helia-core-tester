@@ -112,6 +112,22 @@ class StructDecl:
 
 
 @dataclass(frozen=True)
+class EnumDecl:
+    """An enum type the library's functions take by value, with its enumerators in declaration order."""
+
+    name: str
+    header: str
+    enumerators: tuple[tuple[str, int], ...]
+
+    def value_of(self, name: str) -> Optional[int]:
+        return next((value for enumerator, value in self.enumerators if enumerator == name), None)
+
+    def name_of(self, value: int) -> Optional[str]:
+        """The first enumerator with `value`, or None."""
+        return next((enumerator for enumerator, held in self.enumerators if held == value), None)
+
+
+@dataclass(frozen=True)
 class BufferDecl:
     """A buffer of a manifest record: the parameter it binds to (None for one the call never
     sees), its size query, and whether it lives for the call, for the prepared data or only
@@ -177,6 +193,7 @@ class ContractSet:
     library: Optional[str] = None
     schema: Optional[str] = None
     types: Mapping[str, StructDecl] = field(default_factory=dict)
+    enums: Mapping[str, EnumDecl] = field(default_factory=dict)
 
     @property
     def present(self) -> bool:
@@ -259,7 +276,8 @@ def clear_contract_cache() -> None:
 
 
 def _headers_of(contracts: ContractSet) -> list[Path]:
-    return sorted({contracts.root / decl.header for decl in [*contracts.functions.values(), *contracts.types.values()]})
+    return sorted({contracts.root / decl.header for decl in [*contracts.functions.values(), *contracts.types.values(),
+                                                                   *contracts.enums.values()]})
 
 
 def load_contract_set(cmsis_nn_root: Optional[Path], *, signatures: Optional[Path] = None,
@@ -322,4 +340,7 @@ def _load_contract_set(root: Path, path: Path, manifest: Optional[Path]) -> Cont
                                           fields=tuple(FieldDecl(f["name"], f["type"], f.get("extent", ""))
                                                        for f in record["fields"]))
                for record in signature_document.types},
+        enums={record["name"]: EnumDecl(name=record["name"], header=record["header"],
+                                        enumerators=tuple((e["name"], e["value"]) for e in record["enumerators"]))
+               for record in signature_document.enums},
     )

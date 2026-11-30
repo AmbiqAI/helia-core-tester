@@ -56,6 +56,7 @@ class SignatureDocument:
     functions: tuple[Mapping[str, Any], ...]
     sha256: str
     types: tuple[Mapping[str, Any], ...] = ()
+    enums: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -193,10 +194,13 @@ def load_signature_document(path: Path, root: Path) -> SignatureDocument:
     _check_functions(path, Path(root), functions)
     types = document.get("types", [])
     _check_types(path, Path(root), types)
+    enums = document.get("enums", [])
+    _check_enums(path, Path(root), enums, types)
     return SignatureDocument(path=path, schema=schema, library=document.get("library", legacy_nn.LIBRARY if
                                                                              schema == legacy_nn.SIGNATURES_SCHEMA
                                                                              else None),
-                             functions=tuple(functions), sha256=hashlib.sha256(raw).hexdigest(), types=tuple(types))
+                             functions=tuple(functions), sha256=hashlib.sha256(raw).hexdigest(), types=tuple(types),
+                             enums=tuple(enums))
 
 
 def _check_types(path: Path, root: Path, types: list[Mapping[str, Any]]) -> None:
@@ -213,12 +217,42 @@ def _check_types(path: Path, root: Path, types: list[Mapping[str, Any]]) -> None
         for field in record["fields"]:
             if not type_is_well_formed(field["type"]):
                 raise _fail(path, f"type {name}.{field['name']}: type {field['type']!r} is not a C type hct reads")
+    _check_defined(path, root, types, "types")
+
+
+def _check_enums(path: Path, root: Path, enums: list[Mapping[str, Any]], types: list[Mapping[str, Any]]) -> None:
+    """Enum types: unique names, none also a struct, enumerator names unique across every enum, each defined in
+    the header it names."""
+    structs = {record["name"] for record in types}
+    seen: set[str] = set()
+    owners: dict[str, str] = {}
+    for record in enums:
+        name = record["name"]
+        if name in seen:
+            raise _fail(path, f"enum {name} appears twice")
+        if name in structs:
+            raise _fail(path, f"{name} is both a struct type and an enum")
+        seen.add(name)
+        for enumerator in record["enumerators"]:
+            if type(enumerator["value"]) is not int:
+                raise _fail(path, f"enum {name}: {enumerator['name']} = {enumerator['value']!r} is not an integer")
+            if owners.get(enumerator["name"]) == name:
+                raise _fail(path, f"enum {name}: enumerator {enumerator['name']} is named twice")
+            if enumerator["name"] in owners:
+                raise _fail(path, f"enum {name}: enumerator {enumerator['name']} is also in enum "
+                                  f"{owners[enumerator['name']]}")
+            owners[enumerator["name"]] = name
+    _check_defined(path, root, enums, "enums")
+
+
+def _check_defined(path: Path, root: Path, records: list[Mapping[str, Any]], kind: str) -> None:
+    """Each type is a typedef its named header closes with `} name;`, or the export is stale."""
     try:
         resolved_root = root.resolve()
     except (OSError, RuntimeError, ValueError) as error:
         raise _fail(path, f"its checkout {root} cannot be resolved ({error})") from None
     by_header: dict[str, list[str]] = {}
-    for record in types:
+    for record in records:
         by_header.setdefault(record["header"], []).append(record["name"])
     for header, names in sorted(by_header.items()):
         try:
@@ -233,7 +267,7 @@ def _check_types(path: Path, root: Path, types: list[Mapping[str, Any]]) -> None
             raise _fail(path, f"names {header}, which cannot be read in {root} ({error})") from None
         missing = [n for n in names if not re.search(rf"\}}\s*{re.escape(n)}\s*;", text)]
         if missing:
-            raise _fail(path, f"types {', '.join(missing)} are not defined in {header}; the export is stale")
+            raise _fail(path, f"{kind} {', '.join(missing)} are not defined in {header}; the export is stale")
 
 
 def _symbol(path: Path, where: str, known: Mapping[str, Mapping[str, Any]], symbol: Optional[str]) -> None:
