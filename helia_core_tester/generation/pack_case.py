@@ -180,6 +180,7 @@ class PackCaseGenerator(OperationBase):
 
     def generate_c_files(self, output_dir: Path) -> None:
         from helia_core_tester.contract.render import load_current_contracts
+        from helia_core_tester.core.harness import current_harness
         from helia_core_tester.generation.harness import ArgumentPool, ArrayLiteral, Declaration, HarnessInput
         from helia_core_tester.generation.utils.template_context import TemplateContextBuilder
 
@@ -213,6 +214,9 @@ class PackCaseGenerator(OperationBase):
                             f"({', '.join(p.name for p in outputs) or 'none'}), and may add its in,out pointers "
                             f"({', '.join(p.name for p in inouts) or 'none'})")
         outputs += [p for p in inouts if p.name in counts]
+        compared_under_status = self.desc.get("status_outputs") == "compared"
+        if compared_under_status and self.desc.get("expected_status") in (None, current_harness().status.success):
+            raise PackError(f"{name}: status_outputs compared needs an error expected_status")
         for output in outputs:
             if ELEMENT_NUMPY.get(output.element) is None:
                 raise PackError(f"{name}: {output.name} is {output.c_type}, which pack outputs do not support yet")
@@ -222,6 +226,9 @@ class PackCaseGenerator(OperationBase):
             if output.name == RETURN_OUTPUT and int(value) != 1:
                 raise PackError(f"{name}: {entry} returns one {output.element}, so output_count of "
                                 f"{RETURN_OUTPUT} is 1, not {value}")
+            if compared_under_status and int(value) == 0:
+                raise PackError(f"{name}: {output.name} has output_count 0, so it must stay untouched, but "
+                                f"status_outputs compared compares it under {self.desc['expected_status']}")
         scalars = {p.name: p for p in params if not p.pointer}
         if set(spec.scalars) != set(scalars):
             raise PackError(f"{name}: scalars {sorted(spec.scalars)} must be exactly {entry}'s value parameters "
@@ -250,7 +257,7 @@ class PackCaseGenerator(OperationBase):
             goldens[output.name] = golden
         if self.golden_pending:
             (output_dir / f"{name}{PLACEHOLDER_SUFFIX}").write_text("", encoding="utf-8")
-        if len(outputs) > 1 or returned is not None or inouts or structs:
+        if len(outputs) > 1 or returned is not None or inouts or structs or compared_under_status:
             self._render_slots(output_dir, function, params, arrays, outputs, counts, goldens, values,
                                dict(spec.instances))
             return
@@ -375,6 +382,8 @@ class PackCaseGenerator(OperationBase):
             "entry_scratch_bytes": 0,
             "validation_label": entry,
         }
+        if self.desc.get("status_outputs") == "compared":
+            context.update(expected_status=self.desc["expected_status"], status_outputs="compared")
         self.render_harness_case(
             output_dir, stem=STEM, context=context, pool=pool, validation_key=f"pack/{self.desc['operator']}",
             label=entry, operator=str(self.desc["operator"]), sidecar=False,

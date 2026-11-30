@@ -24,6 +24,17 @@ A by-value ``int`` (API 1.3) takes an integer in the 32-bit int range. A by-valu
 ``enums``) takes one of that type's enumerators, by name (``"ARM_SORT_ASCENDING"``) or by integer value; the call is
 written with the enumerator's name. A name or value that is not an enumerator of the parameter's own enum is refused.
 
+A case that calls an entry returning the profile's status type may expect another status (API 1.4): its descriptor's
+``expected_status`` names the enumerator (one of the profile's codes and, when the contract exports the status enum,
+one of its enumerators). By default a call returning that error must leave its outputs untouched: they are poisoned and
+checked unwritten. ``status_outputs: compared`` states that the call writes them anyway (``arm_sqrt_q15`` writes 0 for
+a negative input and returns ``ARM_MATH_ARGUMENT_ERROR``): each output, several included, is poisoned, the status is
+checked, and every output is compared with its golden, which ``generate --golden record`` freezes as usual. The call
+runs twice, over two poisons, and a byte that is not the same after both calls fails the case, so a kernel that does
+not write an output cannot record the poison as its golden.
+``status_outputs`` is refused on an entry that does not return the status type, under a success status, and with an
+output whose ``output_count`` is 0, which stays untouched.
+
 The version is MAJOR.MINOR. hct runs a pack whose major is its own and whose minor is not newer; a
 breaking change bumps the major.
 """
@@ -39,7 +50,7 @@ import numpy as np
 
 from helia_core_tester.core.errors import ConfigurationError
 
-API_VERSION: Tuple[int, int] = (1, 3)
+API_VERSION: Tuple[int, int] = (1, 4)
 DESCRIPTOR_SCHEMA = "hct/descriptor/1"
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")

@@ -75,6 +75,10 @@
       "$ref": "#/$defs/identifier",
       "description": "The status the entry must return; one of the profile's harness codes."
     },
+    "status_outputs": {
+      "enum": ["compared", "untouched"],
+      "description": "Under a non-success expected_status: whether the call writes its outputs, which are then compared with the golden, or leaves them untouched (the default)."
+    },
     "required_capabilities": {
       "type": "array",
       "maxItems": 16,

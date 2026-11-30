@@ -278,6 +278,37 @@ void helia_guard_check_untouched(const char *label, const void *body, size_t bod
     }
 }
 
+void helia_guard_repoison(void *first, void *body, size_t body_bytes)
+{
+    if (first == NULL || body == NULL || body_bytes == 0) {
+        return;
+    }
+    memcpy(first, body, body_bytes);
+    memset(body, HELIA_GUARD_SECOND_POISON_BYTE, body_bytes);
+}
+
+void helia_guard_check_same(const char *label, const void *first, const void *body, size_t body_bytes,
+                            int *failures)
+{
+    const uint8_t *before = (const uint8_t *)first;
+    const uint8_t *after = (const uint8_t *)body;
+    size_t i;
+    if (first == NULL || body == NULL) {
+        ++(*failures);
+        printf("GuardBreach[%s]: no buffer to compare between calls\r\n", label);
+        return;
+    }
+    for (i = 0; i < body_bytes; ++i) {
+        if (before[i] != after[i]) {
+            ++(*failures);
+            printf("GuardBreach[%s]: byte %u is 0x%02x after the first call and 0x%02x after the second "
+                   "(unwritten, or not the same result)\r\n",
+                   label, (unsigned int)i, (unsigned int)before[i], (unsigned int)after[i]);
+            return;
+        }
+    }
+}
+
 static size_t helia_guard_slack_bytes(size_t body_bytes, size_t used_bytes)
 {
     size_t slack;

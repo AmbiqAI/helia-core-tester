@@ -953,9 +953,9 @@ class OperationBase(ABC):
                              ("nonfinite_mask_array_str", "a nonfinite mask")):
                 if context.get(key):
                     raise HarnessError(f"{context['name']}: output slots do not support {why}")
-            if expected != success:
+            if expected != success and context.get("status_outputs") != "compared":
                 raise HarnessError(f"{context['name']}: output slots validate every slice, so expected_status "
-                                   f"{expected} is not supported")
+                                   f"{expected} is not supported unless status_outputs is compared")
         render_context = TemplateContextBuilder.build_validation_context(validation_key, dict(context), self.desc)
         TemplateContextBuilder.check_output_slot_modes(validation_key, pool, render_context)
         # The build condition under which an `autovectorize_declines` entry declines (by precision).

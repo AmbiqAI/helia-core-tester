@@ -207,7 +207,8 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
         "resolved_tensor_dtypes": _signature_dtypes(function, input_dtype, output_dtype, types),
         "resolved_comparison": _comparison(doc, output_dtype, where),
     }
-    for key in ("description", "expected_status", "required_capabilities", "degenerate_golden_reason"):
+    for key in ("description", "expected_status", "status_outputs", "required_capabilities",
+                "degenerate_golden_reason"):
         if key in doc:
             case[key] = doc[key]
     case.update({
@@ -301,18 +302,30 @@ def _generation_problems(doc: Mapping[str, Any], where: str, function: Any, cont
         raise PackError(f"{where}: {function.name} returns {returned}; a pack case calls only entries that return void, "
                         f"the profile's status type {status.type}, or a value of an element type it compares")
     expected = str(doc.get("expected_status", success))
-    if expected != success and status.type != " ".join(str(function.returns).split()):
-        raise PackError(f"{where}: {function.name} returns {' '.join(str(function.returns).split())}, so "
+    returns = " ".join(str(function.returns).split())
+    written = doc.get("status_outputs")
+    if written is not None and returns != status.type:
+        raise PackError(f"{where}: {function.name} returns {returns}, not the status type {status.type}, so "
+                        f"status_outputs {written} has no status to apply to")
+    if expected != success and status.type != returns:
+        raise PackError(f"{where}: {function.name} returns {returns}, so "
                         f"expected_status {expected} can never be observed")
+    if written is not None and expected == success:
+        raise PackError(f"{where}: status_outputs {written} states what a call returning an error status does to "
+                        f"its outputs; this case expects {success}, whose outputs are always compared")
+    status_enum = (getattr(contracts, "enums", {}) or {}).get(status.type)
+    if status_enum is not None and "expected_status" in doc and status_enum.value_of(expected) is None:
+        raise PackError(f"{where}: expected_status {expected} is not an enumerator of {status.type} in the kernel "
+                        f"contract ({', '.join(name for name, _ in status_enum.enumerators)})")
     types = getattr(contracts, "types", {}) or {}
     outputs = case_outputs(function, types)
     structs = [p.name for p in function.params if struct_type(p.c_type, types) is not None]
     if expected != success and structs:
         raise PackError(f"{where}: {function.name} takes struct operands ({', '.join(structs)}), and a case with "
                         f"struct operands checks success only, not expected_status {expected}")
-    if expected != success and len(outputs) > 1:
+    if expected != success and len(outputs) > 1 and written != "compared":
         raise PackError(f"{where}: {function.name} has {len(outputs)} outputs, and a case with several outputs "
-                        f"checks success only, not expected_status {expected}")
+                        f"checks success only, not expected_status {expected}, unless status_outputs is compared")
     if expected != success and inout_pointers(function):
         raise PackError(f"{where}: {function.name} has in,out pointers, and a case with in,out pointers checks "
                         f"success only, not expected_status {expected}")

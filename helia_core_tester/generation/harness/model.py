@@ -303,8 +303,11 @@ class ArgumentPool:
             if len(set(slots)) != len(slots) or not all(_IDENT_RE.match(n) for n in slots):
                 raise HarnessError(f"{self.name}: output slots {slots} must be distinct C identifiers")
             for slot in slots:
-                if f"{slot}_output" in names:
-                    raise HarnessError(f"{self.name}: output slot {slot} collides with the declaration {slot}_output")
+                # <slot>_first_call is reserved: a case compared under an error status keeps the first call's
+                # output there.
+                for reserved in (f"{slot}_output", f"{slot}_first_call"):
+                    if reserved in names:
+                        raise HarnessError(f"{self.name}: output slot {slot} collides with the declaration {reserved}")
             if any(slot.count < 0 for slot in self.outputs):
                 raise HarnessError(f"{self.name}: an output slot cannot hold a negative element count")
             for slot in self.outputs:
