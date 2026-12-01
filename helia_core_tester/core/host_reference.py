@@ -180,13 +180,14 @@ def _parse_definitions(data: Any, option: str, where: str) -> Definitions:
         raise HostReferenceError(f"{where} must map 1 to {_MAX_VARIANT_DEFINITIONS} cache names to values")
     out = []
     for name, value in data.items():
-        if not isinstance(name, str) or not _OPTION_RE.match(name) or len(name) > 128:
+        # fullmatch: '$' alone would let a trailing newline through to the configure command.
+        if not isinstance(name, str) or not _OPTION_RE.fullmatch(name) or len(name) > 128:
             raise HostReferenceError(f"{where}: {name!r} is not a CMake cache name")
         if name == option:
             raise HostReferenceError(f"{where}: {name} is the recipe's own option")
         if name.startswith(_RESERVED_DEFINITION_PREFIXES):
             raise HostReferenceError(f"{where}: {name} is CMake's own; a variant sets the project's options only")
-        if not isinstance(value, str) or not _DEFINITION_VALUE_RE.match(value):
+        if not isinstance(value, str) or not _DEFINITION_VALUE_RE.fullmatch(value):
             raise HostReferenceError(
                 f"{where}: {name} = {value!r} must be a string of 1 to 64 letters, digits and '_.+-'")
         out.append((name, value))
@@ -205,7 +206,7 @@ def _parse_variants(data: Any, option: str, where: str) -> Tuple[ReferenceVarian
     owner: Dict[str, str] = {}
     builds: Dict[Definitions, str] = {}
     for name, body in data.items():
-        if not isinstance(name, str) or not _VARIANT_RE.match(name):
+        if not isinstance(name, str) or not _VARIANT_RE.fullmatch(name):
             raise HostReferenceError(
                 f"{where}: {name!r} is not a variant name (a lower-case letter, then up to 31 of a-z, 0-9, _)")
         here = f"{where}.{name}"
