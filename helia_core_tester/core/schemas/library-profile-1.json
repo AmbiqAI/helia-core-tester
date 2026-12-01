@@ -188,6 +188,51 @@
             "pattern": "^[^\\x00\\\\]+$"
           },
           "description": "What decides the build: a change to any of them rebuilds the reference."
+        },
+        "variants": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 8,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,31}$"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "definitions",
+              "cpus"
+            ],
+            "properties": {
+              "definitions": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 16,
+                "propertyNames": {
+                  "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+                  "maxLength": 128
+                },
+                "additionalProperties": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_.+-]{1,64}$"
+                },
+                "description": "Cache values the variant adds to the build; the manifest must repeat them in reference_definitions."
+              },
+              "cpus": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_.+-]+$",
+                  "maxLength": 64
+                },
+                "description": "The CPUs whose goldens are recorded from this variant; a CPU is in one variant at most."
+              }
+            }
+          },
+          "description": "Builds of the same project with extra cache values, by name; a CPU no variant lists takes the plain build."
         }
       }
     },

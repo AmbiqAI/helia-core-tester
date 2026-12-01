@@ -76,6 +76,8 @@ class HostKernelLibrary:
     kernel_flags: Optional[Tuple[str, ...]] = None
     link_inputs: Optional[Tuple[str, ...]] = None
     float16_type: str = ""
+    # The host reference variant the library is (core/host_reference.py); "" is the plain build.
+    reference_variant: str = ""
 
 
 @dataclass
@@ -89,6 +91,7 @@ class HostCheckReport:
     seed: Optional[int]
     provider: str = PROVIDER_SOURCE_SCAN
     float16_type: str = ""
+    reference_variant: str = ""
     total: int = 0
     passed: int = 0
     failures: List[Dict[str, str]] = field(default_factory=list)
@@ -194,8 +197,10 @@ def ensure_host_kernels(
     cache_root: Optional[Path] = None,
     cc: Optional[str] = None,
     jobs: Optional[int] = None,
+    variant: str = "",
 ) -> HostKernelLibrary:
-    """Build (or reuse) the host kernel library and test runtime for `tree`."""
+    """Build (or reuse) the host kernel library and test runtime for `tree`. `variant` names one of
+    the profile's host reference variants; "" is the plain build."""
     if mode not in HOST_KERNEL_MODES:
         raise HostCheckError(f"unknown host kernel mode {mode!r} (expected one of {', '.join(HOST_KERNEL_MODES)})")
     tree = Path(tree).resolve()
@@ -204,6 +209,15 @@ def ensure_host_kernels(
     profile = _profile_of(tree)
     root = Path(cache_root) if cache_root is not None else default_cache_root()
     recipe = profile.host_reference if mode == "m0" else None
+    if variant:
+        if recipe is None:
+            raise HostCheckError(
+                f"{tree} ({profile.library}): host reference variant {variant!r} asked of a {mode} build "
+                "without a host reference recipe")
+        try:
+            recipe = recipe.select(variant)
+        except host_reference.HostReferenceError as exc:
+            raise HostCheckError(str(exc)) from exc
     # A recipe the profile names must build; ns-cmsis-nn's built-in one applies only where the
     # checkout's CMake offers it, and older checkouts fall back to the source scan.
     if recipe is not None and (recipe.declared or host_reference.supports(tree, recipe)):
@@ -316,6 +330,7 @@ def _ensure_from_host_reference(
             kernel_flags=kernel_flags,
             link_inputs=tuple(ref.link_inputs()),
             float16_type=ref.float16_type,
+            reference_variant=recipe.variant,
         )
 
     if (final / runtime_name).is_file():
@@ -403,6 +418,25 @@ def int_case_dirs(cases_roots: Iterable[Path]) -> tuple[List[tuple[Path, Optiona
 class CaseClass:
     status: str
     reason: str = ""
+
+
+def reference_variant_of(tree: Path, cpus: Iterable[Optional[str]], mode: str = "m0") -> str:
+    """The host reference variant the cases of `cpus` are recorded from and checked against; ""
+    for the plain build. One run takes one build, so CPUs of different variants are refused."""
+    if mode != "m0":
+        return ""
+    recipe = _profile_of(Path(tree).resolve()).host_reference
+    if recipe is None or not recipe.variants:
+        return ""
+    by_variant: Dict[str, set] = {}
+    for cpu in cpus:
+        by_variant.setdefault(recipe.variant_for(cpu), set()).add(cpu or "an unnamed CPU")
+    if len(by_variant) > 1:
+        said = "; ".join(
+            f"{name or 'the plain build'}: {', '.join(sorted(members))}" for name, members in sorted(by_variant.items()))
+        raise HostCheckError(
+            f"the cases take different host reference variants ({said}); run one CPU's cases at a time")
+    return next(iter(by_variant), "")
 
 
 def classify_case(case_dir: Path, target_cpu: Optional[str], mode: str) -> CaseClass:
@@ -495,7 +529,9 @@ def run_host_check(
     seed = seed if seed is not None else recorded_seed
     classes = {case: classify_case(case, cpu, mode) for case, cpu in listed}
     cases = [case for case, cls in classes.items() if cls.status != STATUS_NOT_APPLICABLE]
-    library = ensure_host_kernels(tree, mode, cache_root=cache_root, cc=cc, jobs=jobs)
+    runnable = set(cases)
+    variant = reference_variant_of(tree, (cpu for case, cpu in listed if case in runnable), mode)
+    library = ensure_host_kernels(tree, mode, cache_root=cache_root, cc=cc, jobs=jobs, variant=variant)
     report = HostCheckReport(
         mode=mode,
         cases_roots=[str(Path(r)) for r in cases_roots],
@@ -506,6 +542,7 @@ def run_host_check(
         seed=seed,
         provider=library.provider,
         float16_type=library.float16_type,
+        reference_variant=library.reference_variant,
     )
     report.not_applicable = [
         {"family": case.parent.name, "name": case.name, "reason": cls.reason}

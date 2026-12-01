@@ -268,6 +268,7 @@ class FreezeReport:
                 "library_key": self.record.library_key,
                 "compiler": self.record.compiler,
                 "float16_type": self.record.float16_type,
+                "reference_variant": self.record.reference_variant,
             },
             "counts": self.counts(),
             "cases": [case.to_json() for case in self.cases],
@@ -281,6 +282,8 @@ def _sidecar(case_dir: Path, frozen: FrozenCase, record: runner.RecordReport, te
         "reason": frozen.reason,
         "library_tree_identity": record.tree_identity,
         "float16_type": record.float16_type,
+        # Named only when the golden comes from a variant, so the plain build's sidecars stay as they were.
+        **({"reference_variant": record.reference_variant} if record.reference_variant else {}),
         "runtime_goldens": frozen.runtime,
         "goldens": {
             golden_symbol(t.symbol): {

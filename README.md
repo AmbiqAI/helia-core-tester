@@ -1240,6 +1240,15 @@ uv run helia_core_tester full --cpu cortex-m55 --skip-host-check         # bypas
 - `m0` kernels come from the library's own host reference build, which the profile's
   `host_reference` block names. The block has four fields: `project` (default `.`), `option`,
   `manifest` and `build_inputs`. `project` and `build_inputs` are relative to `source_root`.
+  A fifth, `variants`, is optional: `variants: {<name>: {definitions: {<NAME>: <value>}, cpus: [<cpu>]}}`
+  names builds of the same project with extra cache definitions. The goldens of a CPU a variant lists
+  are recorded from that variant, and `host-check` checks its cases against it; every other CPU takes
+  the plain build. It is for a target path whose results the plain C build cannot give within the
+  tolerance (a vector path that sums floats in another order, say): the library supplies a host build
+  that computes in that order, and no tolerance changes. A variant build must repeat its definitions
+  in the manifest's `reference_definitions` object, or it is refused; a CPU may be in one variant
+  only; one `record` or `host-check` run takes cases of one build. The reports and the golden sidecar
+  (`reference_variant`) say which build a golden came from.
   ns-cmsis-nn's block is built in (`NS_CMSIS_NN_HOST_REFERENCE=ON` on the checkout: the library's CMake,
   every float width, `-O2 -ffp-contract=off -fno-fast-math`, no DSP/MVE path). hct configures
   and builds the project with the host compiler and compiles each case with the definitions and
