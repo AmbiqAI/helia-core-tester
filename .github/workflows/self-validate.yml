@@ -110,7 +110,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: AmbiqAI/ns-cmsis-nn
-          ref: ${{ github.event.inputs.ns_cmsis_nn_ref || 'dev/kernel-contracts' }}
+          ref: ${{ github.event.inputs.ns_cmsis_nn_ref || 'main' }}
           path: ns-cmsis-nn-scratch
 
       - name: Install uv
@@ -131,7 +131,7 @@ jobs:
 
       # A fresh run seed per workflow run, so every run draws new data; the log
       # and the generation report record it for reproduction (--seed <run id>).
-      - name: Generate + compile (no FVP run) against ns-cmsis-nn ${{ github.event.inputs.ns_cmsis_nn_ref || 'dev/kernel-contracts' }}
+      - name: Generate + compile (no FVP run) against ns-cmsis-nn ${{ github.event.inputs.ns_cmsis_nn_ref || 'main' }}
         run: |
           uv run helia_core_tester full \
             --cpu cortex-m55 \
@@ -158,8 +158,8 @@ jobs:
       matrix:
         include:
           - leg: present
-            # ns-cmsis-nn dev/kernel-contracts carries the export until it merges to main.
-            ns_cmsis_nn_ref: ${{ github.event.inputs.ns_cmsis_nn_ref || 'dev/kernel-contracts' }}
+            # ns-cmsis-nn main carries the export since AmbiqAI/ns-cmsis-nn#899.
+            ns_cmsis_nn_ref: ${{ github.event.inputs.ns_cmsis_nn_ref || 'main' }}
           - leg: absent
             ns_cmsis_nn_ref: v7.35.1
 
@@ -296,8 +296,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: AmbiqAI/ns-cmsis-nn
-          # The export, the manifest and ns_cmsis_nn_contracts live on dev/kernel-contracts until it merges to main.
-          ref: ${{ matrix.leg == 'absent' && 'v7.35.1' || github.event.inputs.ns_cmsis_nn_ref || 'dev/kernel-contracts' }}
+          # ns-cmsis-nn main carries the export, the manifest and ns_cmsis_nn_contracts since AmbiqAI/ns-cmsis-nn#899.
+          ref: ${{ matrix.leg == 'absent' && 'v7.35.1' || github.event.inputs.ns_cmsis_nn_ref || 'main' }}
           path: ns-cmsis-nn-scratch
 
       - name: Install uv
