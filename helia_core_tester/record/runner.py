@@ -92,6 +92,8 @@ class RecordReport:
     cases_roots: List[str]
     cases: List[CaseRecord] = field(default_factory=list)
     schema: str = REPORT_SCHEMA
+    # The host reference variant the goldens come from; "" is the plain build.
+    reference_variant: str = ""
 
     def families(self) -> Dict[str, Dict[str, int]]:
         summary: Dict[str, Counter] = defaultdict(Counter)
@@ -125,6 +127,7 @@ class RecordReport:
             "library_key": self.library_key,
             "compiler": self.compiler,
             "float16_type": self.float16_type,
+            "reference_variant": self.reference_variant,
             "cases_roots": self.cases_roots,
             "ok": self.ok,
             "totals": self.totals(),
@@ -195,7 +198,10 @@ def run_record(
     timeout_s: int = 60,
 ) -> RecordReport:
     listed, _seed = host_kernels.int_case_dirs(cases_roots)
-    library = host_kernels.ensure_host_kernels(tree, "m0", cache_root=cache_root, cc=cc, jobs=jobs)
+    classes = {case: host_kernels.classify_case(case, cpu, "m0") for case, cpu in listed}
+    variant = host_kernels.reference_variant_of(
+        tree, (cpu for case, cpu in listed if classes[case].status != host_kernels.STATUS_NOT_APPLICABLE))
+    library = host_kernels.ensure_host_kernels(tree, "m0", cache_root=cache_root, cc=cc, jobs=jobs, variant=variant)
     if library.provider != host_kernels.PROVIDER_HOST_REFERENCE:
         raise RecordError(
             f"{library.tree} has no host reference build; record mode takes goldens only from the "
@@ -209,8 +215,8 @@ def run_record(
         compiler=library.compiler,
         float16_type=library.float16_type,
         cases_roots=[str(Path(r)) for r in cases_roots],
+        reference_variant=library.reference_variant,
     )
-    classes = {case: host_kernels.classify_case(case, cpu, "m0") for case, cpu in listed}
     runnable = [case for case, cls in classes.items() if cls.status != host_kernels.STATUS_NOT_APPLICABLE]
     for case, cls in sorted(classes.items()):
         if cls.status == host_kernels.STATUS_NOT_APPLICABLE:

@@ -69,7 +69,8 @@ class RecordStep(StepBase):
                 path = write_report(report, self._report_path(cpu, suite))
                 outputs[f"record_{cpu}_{suite}"] = str(path)
                 level = self.logger.info if report.ok else self.logger.error
-                level(f"record {cpu}/{suite} [{report.float16_type}]: {report.totals()} ({path})")
+                variant = f", reference variant {report.reference_variant}" if report.reference_variant else ""
+                level(f"record {cpu}/{suite} [{report.float16_type}{variant}]: {report.totals()} ({path})")
                 for family, counts in report.families().items():
                     self.logger.info(f"  {family}: {counts}")
                 if not report.ok:

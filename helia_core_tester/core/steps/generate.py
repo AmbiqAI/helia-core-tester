@@ -102,7 +102,8 @@ class GenerateStep(StepBase):
             raise
         path = freeze.write_report(report, report_dir / freeze.REPORT_NAME)
         shutil.rmtree(work, ignore_errors=True)
-        self.logger.info(f"golden freeze {cpu}/{suite} [{record.float16_type}]: {report.counts()} ({path})")
+        variant = f", reference variant {record.reference_variant}" if record.reference_variant else ""
+        self.logger.info(f"golden freeze {cpu}/{suite} [{record.float16_type}{variant}]: {report.counts()} ({path})")
         from helia_core_tester.generation.pack_case import PLACEHOLDER_SUFFIX
 
         mismatched = [c for c in report.cases if c.verdict == parity.MISMATCH and c.source == freeze.SOURCE_RECORD

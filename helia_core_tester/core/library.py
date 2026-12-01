@@ -19,8 +19,10 @@ Fields (schema ``hct/library-profile/1``):
 - ``host_reference``: the library's host reference build (``core/host_reference.py``): ``project``, the
   CMake project that builds it (default ``.``); ``option``, the cache option that turns it on;
   ``manifest``, the file name it writes in the build directory; ``build_inputs``, what decides the build.
-  ``project`` and ``build_inputs`` are relative to ``source_root`` and must exist inside it. Without it,
-  an ns-cmsis-nn profile takes ns-cmsis-nn's; any other library has none and cannot record goldens.
+  ``project`` and ``build_inputs`` are relative to ``source_root`` and must exist inside it. ``variants``
+  (optional) names builds of the same project with extra cache ``definitions``, each for the ``cpus`` it
+  lists: those CPUs' goldens are recorded from, and host-checked against, their variant. Without the
+  block, an ns-cmsis-nn profile takes ns-cmsis-nn's; any other library has none and cannot record goldens.
 - ``pack``: the library's tests (``helia_core_tester.pack``): ``api``, the pack API version it is written
   for; ``path``, the pack root (default ``.``); ``descriptors``, the directory of committed descriptors,
   relative to the pack root; ``modules``, the Python modules under the pack root that generate them.

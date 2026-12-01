@@ -9,6 +9,12 @@ Builds are cached under ``<cache_root>/<key>/``, keyed by the library's build in
 recipe and the compiler identity, built under a lock and marked complete by a stamp written
 last. A CMake build directory cannot be moved after configure (the manifest holds absolute
 paths), so an incomplete directory is wiped and rebuilt rather than renamed into place.
+
+A recipe may name ``variants``: builds of the same project with extra cache definitions, each for the
+CPUs it lists. The goldens of such a CPU are recorded from its variant (for a target path that sums
+floats in another order than the plain C one, say). A variant build must say in its manifest
+(``reference_definitions``) which definitions it took, so a project that ignores one is refused
+rather than recorded from.
 """
 
 from __future__ import annotations
@@ -19,7 +25,7 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -40,6 +46,18 @@ class HostReferenceError(RuntimeError):
     """The host reference could not be built, or its manifest is unusable."""
 
 
+Definitions = Tuple[Tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class ReferenceVariant:
+    """A build of the recipe's project with extra cache definitions, for the CPUs it lists."""
+
+    name: str
+    definitions: Definitions
+    cpus: Tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class HostReferenceRecipe:
     """How a library turns on its host reference build and names its manifest."""
@@ -54,11 +72,48 @@ class HostReferenceRecipe:
     # True when a profile names the recipe: the build must then exist, rather than being skipped
     # when the project does not offer the option.
     declared: bool = False
+    variants: Tuple[ReferenceVariant, ...] = ()
+    # Set by select(): the variant this recipe builds and the definitions it adds. "" is the plain build.
+    variant: str = ""
+    definitions: Definitions = ()
+
+    def variant_for(self, cpu: Optional[str]) -> str:
+        """The variant that records `cpu`'s goldens; "" for the plain reference."""
+        if cpu is None or not self.variants:
+            return ""
+        from helia_core_tester.core.cpu_targets import normalize_cpu
+
+        try:
+            canon = normalize_cpu(cpu)
+        except ValueError:
+            return ""
+        for variant in self.variants:
+            if canon in variant.cpus:
+                return variant.name
+        return ""
+
+    def select(self, variant: str) -> "HostReferenceRecipe":
+        """The recipe that builds `variant`; "" is the plain build."""
+        if not variant:
+            return replace(self, variant="", definitions=())
+        for known in self.variants:
+            if known.name == variant:
+                return replace(self, variant=known.name, definitions=known.definitions)
+        names = ", ".join(v.name for v in self.variants) or "none"
+        raise HostReferenceError(
+            f"{self.library}: no host reference variant {variant!r} (the profile names: {names})")
 
 
 _OPTION_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MANIFEST_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.json$")
+_VARIANT_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_DEFINITION_VALUE_RE = re.compile(r"^[A-Za-z0-9_.+-]{1,64}$")
 _MAX_BUILD_INPUTS = 64
+_MAX_VARIANTS = 8
+_MAX_VARIANT_DEFINITIONS = 16
+# Names a variant may not set: hct sets the compiler, and CMake's own variables change the build
+# in ways the manifest does not state.
+_RESERVED_DEFINITION_PREFIXES = ("CMAKE_",)
 
 
 def _relative(where: str, field: str, value: Any, root: Optional[Path]) -> str:
@@ -84,7 +139,7 @@ def parse_recipe(library: str, data: Any, where: str, root: Optional[Path] = Non
     project's CMakeLists.txt must lie in a build input, so an edit to it rebuilds the reference."""
     if not isinstance(data, dict):
         raise HostReferenceError(f"{where}: must be a mapping")
-    unknown = sorted(set(data) - {"project", "option", "manifest", "build_inputs"})
+    unknown = sorted(set(data) - {"project", "option", "manifest", "build_inputs", "variants"})
     if unknown:
         raise HostReferenceError(f"{where}: unknown field(s) {', '.join(map(repr, unknown))}")
     option = data.get("option")
@@ -114,8 +169,75 @@ def parse_recipe(library: str, data: Any, where: str, root: Optional[Path] = Non
         if not covered:
             raise HostReferenceError(
                 f"{where}: no build input covers {listed}; an edit to it would reuse a stale reference")
+    variants = _parse_variants(data.get("variants"), option, f"{where}: 'variants'")
     return HostReferenceRecipe(library=library, option=option, manifest=manifest,
-                               build_inputs=build_inputs, project=project, declared=root is not None)
+                               build_inputs=build_inputs, project=project, declared=root is not None,
+                               variants=variants)
+
+
+def _parse_definitions(data: Any, option: str, where: str) -> Definitions:
+    if not isinstance(data, dict) or not data or len(data) > _MAX_VARIANT_DEFINITIONS:
+        raise HostReferenceError(f"{where} must map 1 to {_MAX_VARIANT_DEFINITIONS} cache names to values")
+    out = []
+    for name, value in data.items():
+        # fullmatch: '$' alone would let a trailing newline through to the configure command.
+        if not isinstance(name, str) or not _OPTION_RE.fullmatch(name) or len(name) > 128:
+            raise HostReferenceError(f"{where}: {name!r} is not a CMake cache name")
+        if name == option:
+            raise HostReferenceError(f"{where}: {name} is the recipe's own option")
+        if name.startswith(_RESERVED_DEFINITION_PREFIXES):
+            raise HostReferenceError(f"{where}: {name} is CMake's own; a variant sets the project's options only")
+        if not isinstance(value, str) or not _DEFINITION_VALUE_RE.fullmatch(value):
+            raise HostReferenceError(
+                f"{where}: {name} = {value!r} must be a string of 1 to 64 letters, digits and '_.+-'")
+        out.append((name, value))
+    return tuple(sorted(out))
+
+
+def _parse_variants(data: Any, option: str, where: str) -> Tuple[ReferenceVariant, ...]:
+    """The recipe's ``variants`` block: no CPU in two variants, no two variants with one build."""
+    if data is None:
+        return ()
+    if not isinstance(data, dict) or not data or len(data) > _MAX_VARIANTS:
+        raise HostReferenceError(f"{where} must map 1 to {_MAX_VARIANTS} variant names to their builds")
+    from helia_core_tester.core.cpu_targets import normalize_cpu
+
+    variants = []
+    owner: Dict[str, str] = {}
+    builds: Dict[Definitions, str] = {}
+    for name, body in data.items():
+        if not isinstance(name, str) or not _VARIANT_RE.fullmatch(name):
+            raise HostReferenceError(
+                f"{where}: {name!r} is not a variant name (a lower-case letter, then up to 31 of a-z, 0-9, _)")
+        here = f"{where}.{name}"
+        if not isinstance(body, dict):
+            raise HostReferenceError(f"{here} must be a mapping with 'definitions' and 'cpus'")
+        unknown = sorted(set(body) - {"definitions", "cpus"})
+        if unknown:
+            raise HostReferenceError(f"{here}: unknown field(s) {', '.join(map(repr, unknown))}")
+        definitions = _parse_definitions(body.get("definitions"), option, f"{here}.definitions")
+        if definitions in builds:
+            raise HostReferenceError(f"{here}: the same definitions as {builds[definitions]!r}; name the build once")
+        builds[definitions] = name
+        cpus = body.get("cpus")
+        if not isinstance(cpus, list) or not cpus:
+            raise HostReferenceError(f"{here}.cpus must list at least one CPU")
+        canon_cpus = []
+        for cpu in cpus:
+            try:
+                canon = normalize_cpu(cpu) if isinstance(cpu, str) else None
+            except ValueError:
+                canon = None
+            if canon is None:
+                raise HostReferenceError(f"{here}.cpus: {cpu!r} is not a CPU hct builds for")
+            if canon in owner:
+                raise HostReferenceError(
+                    f"{here}.cpus: {canon} is already recorded from "
+                    f"{'this variant' if owner[canon] == name else repr(owner[canon])}")
+            owner[canon] = name
+            canon_cpus.append(canon)
+        variants.append(ReferenceVariant(name=name, definitions=definitions, cpus=tuple(sorted(canon_cpus))))
+    return tuple(sorted(variants, key=lambda v: v.name))
 
 
 @dataclass(frozen=True)
@@ -133,6 +255,8 @@ class HostReference:
     compiler_id: str
     compiler_version: str
     key: str = ""
+    # The variant definitions the build says it took (the manifest's reference_definitions).
+    reference_definitions: Definitions = ()
 
     def compile_flags(self) -> List[str]:
         """What a translation unit compiled against the library needs."""
@@ -211,6 +335,10 @@ def load_manifest(path: Path, library: Optional[str] = None) -> HostReference:
     _require(all(not d.startswith("-") for d in definitions), path, "'compile_definitions' must not carry flags")
     link_libraries = _string_list(data, "link_libraries", path, allow_empty=True)
     _require(all(not l.startswith("-") and "/" not in l for l in link_libraries), path, "'link_libraries' must be bare library names")
+    taken = data.get("reference_definitions", {})
+    _require(isinstance(taken, dict), path, "'reference_definitions' must be an object")
+    _require(all(isinstance(k, str) and k and isinstance(v, str) for k, v in taken.items()), path,
+             "'reference_definitions' must map names to strings")
     return HostReference(
         manifest_path=path,
         library=name,
@@ -224,6 +352,7 @@ def load_manifest(path: Path, library: Optional[str] = None) -> HostReference:
         compiler=Path(compiler["path"]),
         compiler_id=compiler["id"],
         compiler_version=compiler["version"],
+        reference_definitions=tuple(sorted(taken.items())),
     )
 
 
@@ -257,6 +386,9 @@ def host_reference_key(tree: Path, recipe: HostReferenceRecipe, cc: str, cmake: 
         "compiler": compiler_identity(cc),
         "cmake": _tool_version(cmake),
     }
+    # Only a variant adds to the payload, so the plain build keeps the key it had.
+    if recipe.definitions:
+        payload["definitions"] = [list(pair) for pair in recipe.definitions]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -296,6 +428,13 @@ def _validated(manifest: Path, tree: Path, recipe: HostReferenceRecipe, cc: str,
         raise HostReferenceError(f"host reference manifest {manifest} describes {ref.source_dir}, not {tree}")
     if not _same_file(ref.compiler, Path(cc)):
         raise HostReferenceError(f"host reference manifest {manifest} was built by {ref.compiler}, not {cc}")
+    if ref.reference_definitions != recipe.definitions:
+        said = ", ".join(f"{k}={v}" for k, v in ref.reference_definitions) or "none"
+        asked = ", ".join(f"{k}={v}" for k, v in recipe.definitions) or "none"
+        raise HostReferenceError(
+            f"host reference manifest {manifest}: the build was configured with variant definitions ({asked}) "
+            f"but its 'reference_definitions' says {said}; a project that ignores a definition would record "
+            "the plain goldens under the variant's name")
     return HostReference(**{**ref.__dict__, "key": key})
 
 
@@ -337,7 +476,8 @@ def ensure_host_reference(
         build_dir.mkdir(parents=True)
         try:
             _run(
-                [cmake, "-S", str(tree / recipe.project), "-B", str(build_dir), f"-D{recipe.option}=ON", f"-DCMAKE_C_COMPILER={cc}"],
+                [cmake, "-S", str(tree / recipe.project), "-B", str(build_dir), f"-D{recipe.option}=ON",
+                 f"-DCMAKE_C_COMPILER={cc}", *[f"-D{name}={value}" for name, value in recipe.definitions]],
                 "configure",
                 _CONFIGURE_TIMEOUT_S,
             )
