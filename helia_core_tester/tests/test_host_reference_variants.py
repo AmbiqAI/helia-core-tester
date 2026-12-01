@@ -263,13 +263,16 @@ def test_goldens_are_recorded_from_the_variant_of_the_cases_cpu(tmp_path) -> Non
     m4 = tmp_path / "generated" / "cortex-m4"
     _record_case(m55, "case_lanes", 43)
     _record_case(m55, "case_plain", 42)
+    # Checked per element, so it cannot be recorded and keeps its generated golden.
+    _record_case(m55, "case_kept", 42, "    HELIA_VALIDATE_FLOAT_BITS(bits[0], bits[0], 0x7f800000u, 0, 0, 20, failures);\n")
     _record_case(m4, "case_lanes", 43)
     _record_case(m4, "case_plain", 42)
 
     on_m55 = runner.run_record([m55], tree, cache_root=tmp_path / "hk", work_dir=tmp_path / "work55", jobs=2)
-    verdicts = {c.name: c.verdict for c in on_m55.cases}
+    verdicts = {c.name: c.verdict for c in on_m55.cases if c.outcome == runner.RECORDED}
     assert on_m55.reference_variant == "lane_order" and on_m55.to_json()["reference_variant"] == "lane_order"
     assert verdicts == {"case_lanes": parity.IDENTICAL, "case_plain": parity.MISMATCH}
+    assert {c.name: c.outcome for c in on_m55.cases}["case_kept"] == runner.NOT_RECORDABLE
 
     on_m4 = runner.run_record([m4], tree, cache_root=tmp_path / "hk", work_dir=tmp_path / "work4", jobs=2)
     verdicts = {c.name: c.verdict for c in on_m4.cases}
@@ -285,13 +288,17 @@ def test_goldens_are_recorded_from_the_variant_of_the_cases_cpu(tmp_path) -> Non
     frozen4 = freeze.freeze_tree(on_m4)
     side55 = json.loads((m55 / "Fam" / "case_plain" / "case_plain.golden.json").read_text())
     side4 = json.loads((m4 / "Fam" / "case_lanes" / "case_lanes.golden.json").read_text())
-    assert side55["reference_variant"] == "lane_order"
+    assert (side55["source"], side55["reference_variant"]) == (freeze.SOURCE_RECORD, "lane_order")
     assert "reference_variant" not in side4
+    # A case that kept its generated golden did not take it from the variant, and its sidecar does not say so.
+    kept = json.loads((m55 / "Fam" / "case_kept" / "case_kept.golden.json").read_text())
+    assert kept["source"] == freeze.SOURCE_GENERATED and "reference_variant" not in kept
     assert frozen55.to_json()["library"]["reference_variant"] == "lane_order"
     assert frozen4.to_json()["library"]["reference_variant"] == ""
     # The rewritten golden is the variant's value, and a second record of it is identical.
     again = runner.run_record([m55], tree, cache_root=tmp_path / "hk", work_dir=tmp_path / "work55b", jobs=2)
-    assert {c.name: c.verdict for c in again.cases} == {"case_lanes": parity.IDENTICAL, "case_plain": parity.IDENTICAL}
+    assert {c.name: c.verdict for c in again.cases if c.outcome == runner.RECORDED} == {
+        "case_lanes": parity.IDENTICAL, "case_plain": parity.IDENTICAL}
 
 
 @needs_cmake
