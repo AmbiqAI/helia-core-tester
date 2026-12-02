@@ -416,3 +416,173 @@ int32_t hct_ref_resize_bilinear_s8(const HctResizeParams *params, const HctTenso
     }
     return HCT_OK;
 }
+
+/* ------------------------------------------------------------ ResizeBilinear (float) */
+
+/* arm_nn_bilinear_resize's sampling: the reduced scale p/q puts output k*q exactly on input k*p (for half-pixel
+ * centres only when both reduced steps are odd), and every other position takes TFLite's binary32 coordinate. */
+typedef struct
+{
+    float scale;
+    int64_t output_step;
+    int64_t input_step;
+    int64_t first_output;
+    int64_t first_input;
+} HctBilinearGrid;
+
+static HctBilinearGrid bilinear_grid(int64_t in, int64_t out, int32_t align_corners, int32_t half_pixel)
+{
+    const int align = align_corners && out > 1;
+    const int64_t numerator = align ? in - 1 : in;
+    const int64_t denominator = align ? out - 1 : out;
+    int64_t a = numerator;
+    int64_t b = denominator;
+    while (b != 0)
+    {
+        const int64_t r = a % b;
+        a = b;
+        b = r;
+    }
+    HctBilinearGrid g = {(float)numerator / (float)denominator, denominator / a, numerator / a, 0, 0};
+    if (half_pixel)
+    {
+        if ((g.input_step & g.output_step & 1) != 0)
+        {
+            g.first_output = g.output_step / 2;
+            g.first_input = g.input_step / 2;
+        }
+        else
+        {
+            g.first_output = -1;
+        }
+    }
+    return g;
+}
+
+static void bilinear_coordinate(int64_t pos, int64_t extent, int32_t half_pixel, const HctBilinearGrid *g,
+                                int64_t *lo, int64_t *hi, float *fraction)
+{
+    *fraction = 0.0f;
+    if (g->first_output >= 0 && pos >= g->first_output && (pos - g->first_output) % g->output_step == 0)
+    {
+        *lo = *hi = g->first_input + (pos - g->first_output) / g->output_step * g->input_step;
+        return;
+    }
+    const float x = half_pixel ? ((float)pos + 0.5f) * g->scale - 0.5f : (float)pos * g->scale;
+    if (x <= 0.0f)
+    {
+        *lo = *hi = 0;
+        return;
+    }
+    const int64_t l = (int64_t)x;
+    if (l >= extent - 1)
+    {
+        *lo = *hi = extent - 1;
+        return;
+    }
+    *fraction = x - (float)l;
+    *lo = l;
+    *hi = l + (*fraction > 0.0f);
+}
+
+/* Each output is the four-tap sum with the kernel's binary32 weights, accumulated exactly and rounded once to the
+ * storage format: the exact golden the kernel's own multiply-add chain is compared against. */
+static int32_t resize_bilinear_float(const HctResizeParams *params, const HctTensor *inputs, int32_t num_inputs,
+                                     HctTensor *outputs, int32_t num_outputs, int32_t dtype)
+{
+    if (params == NULL)
+    {
+        return HCT_E_NULL;
+    }
+    HCT_TRY(hct_check_io(inputs, num_inputs, 1, outputs, num_outputs, 1));
+    const HctTensor *in = &inputs[0];
+    HctTensor *out = &outputs[0];
+    if (in->dtype != dtype || out->dtype != dtype)
+    {
+        return HCT_E_DTYPE;
+    }
+    int64_t n_in = 0;
+    int64_t n_out = 0;
+    HCT_TRY(check_4d(in, &n_in, out, &n_out));
+    const int32_t ac = params->align_corners;
+    const int32_t hp = params->half_pixel_centers;
+    if ((ac != 0 && ac != 1) || (hp != 0 && hp != 1) || (ac && hp))
+    {
+        return HCT_E_PARAM;
+    }
+    if (out->dims[0] != in->dims[0] || out->dims[3] != in->dims[3] || in->dims[1] < 1 || in->dims[2] < 1 ||
+        out->dims[1] < 1 || out->dims[2] < 1)
+    {
+        return HCT_E_SHAPE;
+    }
+    const int64_t ih = in->dims[1];
+    const int64_t iw = in->dims[2];
+    const HctBilinearGrid rows = bilinear_grid(ih, out->dims[1], ac, hp);
+    const HctBilinearGrid cols = bilinear_grid(iw, out->dims[2], ac, hp);
+    for (int64_t b = 0; b < out->dims[0]; ++b)
+    {
+        for (int64_t oy = 0; oy < out->dims[1]; ++oy)
+        {
+            int64_t y0 = 0;
+            int64_t y1 = 0;
+            float fy = 0.0f;
+            if (ih == out->dims[1] && iw == out->dims[2])
+            {
+                y0 = y1 = oy;
+            }
+            else if (ih == 1 && iw == 1)
+            {
+                y0 = y1 = 0;
+            }
+            else
+            {
+                bilinear_coordinate(oy, ih, hp, &rows, &y0, &y1, &fy);
+            }
+            for (int64_t ox = 0; ox < out->dims[2]; ++ox)
+            {
+                int64_t x0 = 0;
+                int64_t x1 = 0;
+                float fx = 0.0f;
+                if (ih == out->dims[1] && iw == out->dims[2])
+                {
+                    x0 = x1 = ox;
+                }
+                else if (!(ih == 1 && iw == 1))
+                {
+                    bilinear_coordinate(ox, iw, hp, &cols, &x0, &x1, &fx);
+                }
+                const float w_tl = (1.0f - fy) * (1.0f - fx);
+                const float w_bl = fy * (1.0f - fx);
+                const float w_tr = (1.0f - fy) * fx;
+                const float w_br = fy * fx;
+                for (int64_t c = 0; c < out->dims[3]; ++c)
+                {
+                    const int64_t o = at4(out, b, oy, ox, c);
+                    if (x0 == x1 && y0 == y1)
+                    {
+                        hct_store_f32(out, o, hct_load_f32(in, at4(in, b, y0, x0, c)));
+                        continue;
+                    }
+                    const double sum = (double)hct_load_f32(in, at4(in, b, y0, x0, c)) * w_tl +
+                                       (double)hct_load_f32(in, at4(in, b, y1, x0, c)) * w_bl +
+                                       (double)hct_load_f32(in, at4(in, b, y0, x1, c)) * w_tr +
+                                       (double)hct_load_f32(in, at4(in, b, y1, x1, c)) * w_br;
+                    hct_store_f32(out, o, (float)sum);
+                }
+            }
+        }
+    }
+    return HCT_OK;
+}
+
+int32_t hct_ref_resize_bilinear_f32(const HctResizeParams *params, const HctTensor *inputs, int32_t num_inputs,
+                                    HctTensor *outputs, int32_t num_outputs)
+{
+    return resize_bilinear_float(params, inputs, num_inputs, outputs, num_outputs, HCT_FLOAT32);
+}
+
+int32_t hct_ref_resize_bilinear_f16(const HctResizeParams *params, const HctTensor *inputs, int32_t num_inputs,
+                                    HctTensor *outputs, int32_t num_outputs)
+{
+    return resize_bilinear_float(params, inputs, num_inputs, outputs, num_outputs, HCT_FLOAT16);
+}

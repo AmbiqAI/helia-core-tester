@@ -235,11 +235,15 @@ class OpLSTMUnidirectional(OperationBase):
         if not self.desc.get("hint", {}).get("force_cmsis", False):
             return
 
-        from helia_core_tester.generation.ops._shared.lstm_reference import lstm_int_case
+        from helia_core_tester.generation.ops._shared.lstm_reference import (
+            LstmQuant, lstm_explicit_s8_case, lstm_int_case,
+        )
         from helia_core_tester.generation.utils.template_context import TemplateContextBuilder
 
         name = self.desc['name']
-        dataset = self.desc.get("dataset")
+        explicit = self.desc.get("lstm_quant")
+        # Drawn cases name their own data.
+        dataset = self.desc.get("dataset") or (name if explicit else None)
         if not dataset:
             raise ValueError("LSTM CMSIS test requires 'dataset' in descriptor.")
 
@@ -252,10 +256,20 @@ class OpLSTMUnidirectional(OperationBase):
         extras = self.desc.get("hint", {}).get("extras", {})
         kind = "s16" if activation_dtype == "S16" else "s8"
 
-        case = lstm_int_case(np.random.default_rng(self.seed), kind=kind, batch=batch_size, steps=time_steps,
-                             input_size=input_size, hidden=hidden_size, time_major=time_major, extras=extras,
-                             cell_scale_power=self.desc.get("cell_scale_power"))
-        output = self.reference_golden(ReferenceCall(f"lstm_{kind}", case.params, case.inputs,
+        stateful = bool(self.desc.get("stateful", False))
+        if explicit:
+            if kind != "s8":
+                raise ValueError("lstm_quant cases must be S8.")
+            case = lstm_explicit_s8_case(np.random.default_rng(self.seed), batch=batch_size, steps=time_steps,
+                                         input_size=input_size, hidden=hidden_size, time_major=time_major,
+                                         quant=LstmQuant.from_desc(explicit), stateful=stateful)
+        elif stateful:
+            raise ValueError("stateful LSTM cases need lstm_quant.")
+        else:
+            case = lstm_int_case(np.random.default_rng(self.seed), kind=kind, batch=batch_size, steps=time_steps,
+                                 input_size=input_size, hidden=hidden_size, time_major=time_major, extras=extras,
+                                 cell_scale_power=self.desc.get("cell_scale_power"))
+        output = self.reference_golden(ReferenceCall(case.context["entry"], case.params, case.inputs,
                                                      {"output": case.output_shape}, quant=case.context["scales"]))
         data_tensors = dict(case.context["tensors"], output=output)
         context = {
@@ -317,6 +331,10 @@ class OpLSTMUnidirectional(OperationBase):
             "cell_gate_bias_array": fmt(data.tensors["cell_gate_bias"], dtype=bias_cast),
             "output_gate_bias_array": fmt(data.tensors["output_gate_bias"], dtype=bias_cast),
         })
+        if "hidden_state" in data.tensors:
+            # Start state for a stateful call.
+            context["hidden_state_array"] = fmt(data.tensors["hidden_state"])
+            context["cell_state_array"] = fmt(data.tensors["cell_state"])
 
         # ns-cmsis-nn#377 / tester#71: generation-time feature probe for the
         # integer LSTM temp-buffer sizers added by ns-cmsis-nn#381. Detected

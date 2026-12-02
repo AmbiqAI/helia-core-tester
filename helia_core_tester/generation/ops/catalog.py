@@ -232,9 +232,21 @@ OPERATOR_SPECS: Dict[str, OperatorSpec] = {
         descriptor_relpaths=("BasicMathFunctions/argmin.yaml", "BasicMathFunctions/argmin_float.yaml"),
         template_relpath=None,
     ),
+    "CastBool": _spec(
+        "CastBool", "ComparisonFunctions", "bool_mask", "OpBoolMask", template_relpath=None,
+        descriptor_relpaths=("ComparisonFunctions/cast_bool.yaml", "ComparisonFunctions/cast_bool_float.yaml"),
+    ),
+    "CountTrue": _spec(
+        "CountTrue", "ComparisonFunctions", "bool_mask", "OpBoolMask", template_relpath=None,
+        descriptor_relpaths=("ComparisonFunctions/count_true.yaml",),
+    ),
+    "SinCos": _spec("SinCos", "BasicMathFunctions", "sincos", "OpSinCos", template_relpath=None,
+                    descriptor_relpaths=("BasicMathFunctions/sincos_float.yaml",)),
+    "L2Normalization": _spec("L2Normalization", "BasicMathFunctions", "l2_normalization", "OpL2Normalization",
+                             template_relpath=None, descriptor_relpaths=("BasicMathFunctions/l2_norm_float.yaml",)),
     "Sqrt": _spec("Sqrt", "BasicMathFunctions", "sqrt", "OpSqrt", template_relpath=None, descriptor_relpaths=("BasicMathFunctions/sqrt.yaml", "BasicMathFunctions/sqrt_float.yaml")),
     "Rsqrt": _spec("Rsqrt", "BasicMathFunctions", "rsqrt", "OpRsqrt", template_relpath=None, descriptor_relpaths=("BasicMathFunctions/rsqrt.yaml", "BasicMathFunctions/rsqrt_float.yaml")),
-    "Comparison": _spec("Comparison", "ComparisonFunctions", "comparison", "OpComparison", "ComparisonFunctions/comparison.yaml", None),
+    "Comparison": _spec("Comparison", "ComparisonFunctions", "comparison", "OpComparison", template_relpath=None, descriptor_relpaths=("ComparisonFunctions/comparison.yaml", "ComparisonFunctions/comparison_float.yaml")),
     "Concatenation": _spec(
         "Concatenation",
         "ConcatenationFunctions",
@@ -404,7 +416,8 @@ OPERATOR_SPECS: Dict[str, OperatorSpec] = {
     ),
     "ResizeBilinear": _spec(
         "ResizeBilinear", "ReshapeFunctions", "resize_bilinear", "OpResizeBilinear",
-        "ReshapeFunctions/resize_bilinear.yaml", None,
+        descriptor_relpaths=("ReshapeFunctions/resize_bilinear.yaml", "ReshapeFunctions/resize_bilinear_float.yaml"),
+        template_relpath=None,
     ),
     "ResizeNearestNeighbor": _spec(
         "ResizeNearestNeighbor",
@@ -422,6 +435,7 @@ OPERATOR_SPECS: Dict[str, OperatorSpec] = {
         descriptor_relpaths=(
             "BasicMathFunctions/squared_difference.yaml",
             "BasicMathFunctions/squared_difference_float.yaml",
+            "BasicMathFunctions/squared_difference_broadcast_float.yaml",
         ),
         template_relpath=None,
     ),
@@ -483,7 +497,7 @@ OPERATOR_SPECS: Dict[str, OperatorSpec] = {
     "BroadcastTo": _spec("BroadcastTo", "BroadcastFunctions", "broadcast_to", "OpBroadcastTo", "BroadcastFunctions/broadcast_to.yaml", None),
     "ScatterNd": _spec("ScatterNd", "ScatterFunctions", "scatter_nd", "OpScatterNd", "ScatterFunctions/scatter_nd.yaml", None),
     "MirrorPad": _spec("MirrorPad", "PadFunctions", "mirror_pad", "OpMirrorPad", "PadFunctions/mirror_pad.yaml", None),
-    "SelectV2": _spec("SelectV2", "SelectFunctions", "select_v2", "OpSelectV2", "SelectFunctions/select_v2.yaml", None),
+    "SelectV2": _spec("SelectV2", "SelectFunctions", "select_v2", "OpSelectV2", template_relpath=None, descriptor_relpaths=("SelectFunctions/select_v2.yaml", "SelectFunctions/select_v2_float.yaml")),
     "Where": _spec("Where", "SelectFunctions", "where", "OpWhere", "SelectFunctions/where.yaml", None),
     "ReverseSequence": _spec("ReverseSequence", "ReverseSequenceFunctions", "reverse_sequence", "OpReverseSequence", "ReverseSequenceFunctions/reverse_sequence.yaml", None),
     "DynamicUpdateSlice": _spec("DynamicUpdateSlice", "DynamicUpdateSliceFunctions", "dynamic_update_slice", "OpDynamicUpdateSlice", "DynamicUpdateSliceFunctions/dynamic_update_slice.yaml", None),

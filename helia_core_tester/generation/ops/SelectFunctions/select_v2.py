@@ -15,6 +15,8 @@ class OpSelectV2(OperationBase):
 
     def _select_kernel(self) -> Dict[str, str]:
         activation_dtype = self.desc.get("activation_dtype", "S8")
+        if activation_dtype == "FP32":
+            return {"kernel_fn": "arm_select_v2_f32", "c_type": "float32_t", "np_dtype": "float32"}
         if activation_dtype == "S32":
             return {"kernel_fn": "arm_select_v2_s32", "c_type": "int32_t", "np_dtype": "int32", "qmin": -(2**31), "qmax": 2**31 - 1}
         if activation_dtype == "S16":
@@ -59,6 +61,10 @@ class OpSelectV2(OperationBase):
 
             x_data = sample_int32(rng, x_shape)
             y_data = sample_int32(rng, y_shape, phase=1)
+        elif np_dtype == np.float32:
+            x_data = rng.standard_normal(x_shape).astype(np.float32)
+            y_data = rng.standard_normal(y_shape).astype(np.float32)
+            x_data.flat[0], y_data.flat[0] = -0.0, 0.0
         else:
             x_data = rng.integers(ki["qmin"], ki["qmax"] + 1, size=x_shape, dtype=np_dtype)
             y_data = rng.integers(ki["qmin"], ki["qmax"] + 1, size=y_shape, dtype=np_dtype)
@@ -93,6 +99,7 @@ class OpSelectV2(OperationBase):
             "c_type": ki["c_type"],
             "condition_c_type": "bool",
             "kernel_fn": ki["kernel_fn"],
+            "bit_exact": np_dtype == np.float32,
         }
 
         self.render_harness_case(
@@ -104,8 +111,15 @@ class OpSelectV2(OperationBase):
 from helia_core_tester.generation.harness.simple import shaped_case_pool  # noqa: E402
 
 
+# A float select copies its operands: compare storage bytes, so -0.0 and 0.0 differ.
+_BIT_EXACT_VALIDATION = """    if (memcmp({{ name }}_output, {{ name }}_expected_output, sizeof({{ name }}_expected_output)) != 0) {
+        failures++;
+    }"""
+
+
 def select_v2_argument_pool(context):
     n = context["name"]
+    exact = {"validation": _BIT_EXACT_VALIDATION, "includes": ("<string.h>",)} if context.get("bit_exact") else {}
     return shaped_case_pool(
         context, shapes=(("output_shape", "output_shape"), ("cond_strides", "cond_strides"), ("x_strides", "x_strides"),
                          ("y_strides", "y_strides")),
@@ -113,4 +127,4 @@ def select_v2_argument_pool(context):
         params={"rank": context["rank"], "output_shape": f"{n}_output_shape", "cond_strides": f"{n}_cond_strides",
                 "x_strides": f"{n}_x_strides", "y_strides": f"{n}_y_strides"},
         inputs=(("condition", "condition", "condition_array"), ("x", "x", "x_data_array"), ("y", "y", "y_data_array")),
-        condition_ctype=context["condition_c_type"], output_count=str(context["output_size"]))
+        condition_ctype=context["condition_c_type"], output_count=str(context["output_size"]), **exact)

@@ -351,6 +351,27 @@ int32_t hct_ref_squared_difference_f16(const HctNoParams *params, const HctTenso
     return HCT_OK;
 }
 
+/* (a - b) * (a - b) in binary32 arithmetic, one rounding per operation. */
+int32_t hct_ref_squared_difference_f32(const HctNoParams *params, const HctTensor *inputs, int32_t num_inputs,
+                                       HctTensor *outputs, int32_t num_outputs)
+{
+    if (params == NULL)
+    {
+        return HCT_E_NULL;
+    }
+    HctBroadcast2 bc;
+    HCT_TRY(hct_binary_setup(inputs, num_inputs, outputs, num_outputs, HCT_FLOAT32, HCT_FLOAT32, &bc));
+    for (int64_t i = 0; i < bc.count; ++i)
+    {
+        int64_t o1 = 0;
+        int64_t o2 = 0;
+        hct_broadcast2_offsets(&bc, i, &o1, &o2);
+        const float diff = hct_load_f32(&inputs[0], o1) - hct_load_f32(&inputs[1], o2);
+        hct_store_f32(&outputs[0], i, diff * diff);
+    }
+    return HCT_OK;
+}
+
 /* -------------------------------------------------------------- Comparison */
 
 int32_t hct_ref_comparison_prepare(const HctComparisonQuant *in, HctComparisonParams *out)
@@ -469,6 +490,50 @@ int32_t hct_ref_comparison_s32(const HctCompareOpParams *params, const HctTensor
         hct_broadcast2_offsets(&bc, i, &o1, &o2);
         hct_store_i32(&outputs[0], i,
                       compare_values(params->operation, hct_load_i32(&inputs[0], o1), hct_load_i32(&inputs[1], o2)));
+    }
+    return HCT_OK;
+}
+
+static int32_t compare_floats(int32_t operation, float a, float b)
+{
+    switch (operation)
+    {
+    case HCT_CMP_EQUAL:
+        return a == b;
+    case HCT_CMP_NOT_EQUAL:
+        return a != b;
+    case HCT_CMP_GREATER:
+        return a > b;
+    case HCT_CMP_GREATER_EQUAL:
+        return a >= b;
+    case HCT_CMP_LESS:
+        return a < b;
+    default:
+        return a <= b;
+    }
+}
+
+/* IEEE comparison of the raw values: any comparison with a NaN is false, except NOT_EQUAL. */
+int32_t hct_ref_comparison_f32(const HctCompareOpParams *params, const HctTensor *inputs, int32_t num_inputs,
+                               HctTensor *outputs, int32_t num_outputs)
+{
+    if (params == NULL)
+    {
+        return HCT_E_NULL;
+    }
+    HctBroadcast2 bc;
+    HCT_TRY(hct_binary_setup(inputs, num_inputs, outputs, num_outputs, HCT_FLOAT32, HCT_BOOL, &bc));
+    if (params->operation < HCT_CMP_EQUAL || params->operation > HCT_CMP_LESS_EQUAL)
+    {
+        return HCT_E_PARAM;
+    }
+    for (int64_t i = 0; i < bc.count; ++i)
+    {
+        int64_t o1 = 0;
+        int64_t o2 = 0;
+        hct_broadcast2_offsets(&bc, i, &o1, &o2);
+        hct_store_i32(&outputs[0], i,
+                      compare_floats(params->operation, hct_load_f32(&inputs[0], o1), hct_load_f32(&inputs[1], o2)));
     }
     return HCT_OK;
 }
