@@ -841,6 +841,27 @@ int32_t hct_ref_comparison_s8(const HctComparisonParams *params,
 /* inputs [input1:int32, input2:int32] -> outputs [output:bool] */
 int32_t hct_ref_comparison_s32(const HctCompareOpParams *params,
     const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input1:float32, input2:float32] -> outputs [output:bool] */
+int32_t hct_ref_comparison_f32(const HctCompareOpParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input:float32] -> outputs [sine:float32, cosine:float32] */
+int32_t hct_ref_sincos_f32(const HctNoParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input:float16] -> outputs [sine:float16, cosine:float16] */
+int32_t hct_ref_sincos_f16(const HctNoParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input:float32] -> outputs [output:float32] */
+int32_t hct_ref_l2_normalization_f32(const HctNoParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input:bool] -> outputs [output:int32] */
+int32_t hct_ref_cast_bool_s32(const HctNoParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input:bool] -> outputs [output:float32] */
+int32_t hct_ref_cast_bool_f32(const HctNoParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input:bool] -> outputs [output:int32] */
+int32_t hct_ref_count_true(const HctNoParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
 /* inputs [input:int8] -> outputs [output:int8] */
 int32_t hct_ref_abs_s8(const HctAbsParams *params,
     const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
@@ -861,6 +882,9 @@ int32_t hct_ref_clamp_s16(const HctClampParams *params,
     const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
 /* inputs [input1:float16, input2:float16] -> outputs [output:float16] */
 int32_t hct_ref_squared_difference_f16(const HctNoParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input1:float32, input2:float32] -> outputs [output:float32] */
+int32_t hct_ref_squared_difference_f32(const HctNoParams *params,
     const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
 /* inputs [input:float32] -> outputs [output:float32] */
 int32_t hct_ref_abs_f32(const HctNoParams *params,
@@ -1186,6 +1210,12 @@ int32_t hct_ref_resize_nearest_neighbor(const HctResizeParams *params,
 /* inputs [input:int8] -> outputs [output:int8] */
 int32_t hct_ref_resize_bilinear_s8(const HctResizeParams *params,
     const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input:float32] -> outputs [output:float32] */
+int32_t hct_ref_resize_bilinear_f32(const HctResizeParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input:float16] -> outputs [output:float16] */
+int32_t hct_ref_resize_bilinear_f16(const HctResizeParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
 /* inputs [input:any, perm:int32] -> outputs [output:any] */
 int32_t hct_ref_transpose(const HctNoParams *params,
     const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
@@ -1218,6 +1248,9 @@ int32_t hct_ref_fill(const HctNoParams *params,
     const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
 /* inputs [input:int8, input_weights:int8, recurrent_weights:int8, bias:int32] -> outputs [output:int8] */
 int32_t hct_ref_lstm_s8(const HctLstmParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input:int8, input_weights:int8, recurrent_weights:int8, bias:int32, hidden_state:int8, cell_state:int16] -> outputs [output:int8] */
+int32_t hct_ref_lstm_s8_state(const HctLstmParams *params,
     const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
 /* inputs [input:int16, input_weights:int8, recurrent_weights:int8, bias:int64] -> outputs [output:int16] */
 int32_t hct_ref_lstm_s16(const HctLstmParams *params,

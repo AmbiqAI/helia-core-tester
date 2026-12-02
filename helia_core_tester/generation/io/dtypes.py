@@ -108,7 +108,7 @@ def derive_legacy_activation_dtype(desc: Mapping[str, Any], resolved: Mapping[st
     if desc.get("activation_dtype") is not None:
         return normalize_dtype(str(desc["activation_dtype"]))
     operator = str(desc.get("operator", ""))
-    if operator == "Quantize":
+    if operator in {"Quantize", "CastBool", "CountTrue"}:
         return resolved.get("output")
     if operator == "Dequantize":
         return resolved.get("input")

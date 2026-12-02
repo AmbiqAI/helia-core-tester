@@ -1,15 +1,12 @@
 """SquaredDifference operation implementation."""
 
 from pathlib import Path
-from helia_core_tester.generation.ops._shared.binary_basic_math_base import BinaryBasicMathBase
+from helia_core_tester.generation.ops._shared.binary_basic_math_base import BinaryBasicMathBase, broadcast_cmsis_dims
 from typing import Any, Dict, Tuple
 import numpy as np
 
 
-# Storage dtype -> kernel suffix of the flat float entry point. ns-cmsis-nn#490
-# provides the f16 kernel only; FP32 is rejected rather than advertised as a
-# symbol nothing declares.
-FLOAT_KERNEL_SUFFIX = {"FP16": "f16"}
+FLOAT_DTYPES = {"FP16": np.float16, "FP32": np.float32}
 
 # The s8 inputs carry a moderate asymmetric zero point rather than the -128 the
 # output legitimately uses (squared difference being non-negative). -128 would
@@ -102,39 +99,34 @@ class OpSquaredDifference(BinaryBasicMathBase):
                 'output_c_type': 'int16_t',
                 'float_kernel': False,
             }
-        elif activation_dtype in FLOAT_KERNEL_SUFFIX:
-            # The float entry point is flat (no dims, no broadcast, no clamp):
-            # arm_elementwise_squared_difference_f16 (ns-cmsis-nn#490). It reads
-            # and writes the same storage format, so the output dtype must agree.
+        elif activation_dtype in FLOAT_DTYPES:
             output_dtype = self.tensor_dtype("output", default=activation_dtype)
             if output_dtype != activation_dtype:
                 raise ValueError(
                     f"Descriptor {self.desc.get('name')!r}: SquaredDifference float kernels take "
                     f"one storage dtype, got input {activation_dtype} and output {output_dtype}"
                 )
+            broadcast = self._float_broadcast_call(auto_on_shape_mismatch=True)
+            suffix = "f16" if activation_dtype == "FP16" else "f32"
+            c_type = self.tensor_c_type("input", default=activation_dtype)
             return {
-                'kernel_fn': f"arm_elementwise_squared_difference_{FLOAT_KERNEL_SUFFIX[activation_dtype]}",
-                'input_c_type': 'float16_t',
-                'output_c_type': 'float16_t',
+                'kernel_fn': f"arm_elementwise_squared_difference_{'broadcast_' if broadcast else ''}{suffix}",
+                'input_c_type': c_type,
+                'output_c_type': c_type,
                 'float_kernel': True,
+                'broadcast': broadcast,
             }
-        elif activation_dtype == 'FP32':
-            raise NotImplementedError(
-                "SquaredDifference FP32: ns-cmsis-nn declares no arm_elementwise_squared_difference_f32 "
-                "(ns-cmsis-nn#490 adds the f16 kernel only)"
-            )
         else:
             raise NotImplementedError(f"Unsupported SquaredDifference dtype: {activation_dtype}")
 
     def _check_fault_reachable(self, kind: str, kernel_info: Dict[str, Any]) -> None:
         """Reject fault kinds the selected kernel does not diagnose.
 
-        The fault edits target the flat float entry point, whose guard is the
-        one `if` in the kernel: any NULL pointer or a block_size below 1 returns
-        ARM_CMSIS_NN_ARG_ERROR. The int dims-taking kernels have their own guard
-        shape (dims pointers and broadcast validity) and no block_size, and the
-        int elementwise kernels have no guard at all, so neither is wired here.
+        Both float APIs diagnose null data pointers. Only the flat API accepts a block
+        size. The integer signatures use a different calling convention.
         """
+        if kernel_info.get("broadcast") and kind in {"zero_block", "negative_block"}:
+            raise self.fault_unreachable(kind, "broadcast squared difference takes shapes and has no block size")
         if not kernel_info["float_kernel"]:
             raise self.fault_unreachable(
                 kind, f"{kernel_info['kernel_fn']} is not covered by the float fault edits"
@@ -160,6 +152,7 @@ class OpSquaredDifference(BinaryBasicMathBase):
                 "input_mode 'nonfinite_sweep'; the sweep overwrites the left operand, so "
                 "pin the tokens in the values instead of combining the two"
             )
+        dtype = FLOAT_DTYPES[self.tensor_dtype("input", default="FP16")]
         operands = [drawn_1, drawn_2]
         for index, (key, shape) in enumerate(pinned.items()):
             if key not in extras:
@@ -172,17 +165,17 @@ class OpSquaredDifference(BinaryBasicMathBase):
                     f"expected {expected} to match shape {list(shape)}"
                 )
             with np.errstate(over="ignore"):
-                pinned_values = values.astype(np.float16)
+                pinned_values = values.astype(dtype)
             widened = pinned_values.astype(np.float64)
             finite = np.isfinite(values)
             if not np.array_equal(widened[finite], values[finite]):
                 raise ValueError(
                     f"Descriptor {self.desc.get('name')!r}: {key} holds values that are not "
-                    "exactly representable in float16; write the rounded value so the emitted "
+                    f"exactly representable in {np.dtype(dtype).name}; write the rounded value so the emitted "
                     "operand is the one the golden was computed from"
                 )
             operands[index] = pinned_values.reshape(shape)
-        return operands[0].astype(np.float16), operands[1].astype(np.float16)
+        return operands[0].astype(dtype), operands[1].astype(dtype)
 
     def _bit_exact(self) -> bool:
         """`hint.extras.bit_exact: true` validates the output bit for bit.
@@ -206,24 +199,27 @@ class OpSquaredDifference(BinaryBasicMathBase):
     ) -> None:
         from helia_core_tester.generation.utils.template_context import TemplateContextBuilder
 
-        if input1_shape != input2_shape:
-            raise NotImplementedError(
-                f"Descriptor {self.desc.get('name')!r}: {kernel_info['kernel_fn']} is a flat "
-                f"kernel with no broadcast entry point; input_1_shape {list(input1_shape)} and "
-                f"input_2_shape {list(input2_shape)} must match"
-            )
+        broadcast = kernel_info["broadcast"]
         builder = TemplateContextBuilder()
-        input1_dims = builder.nhwc_to_cmsis_dims(input1_shape)
-        input2_dims = builder.nhwc_to_cmsis_dims(input2_shape)
-        output_dims = builder.nhwc_to_cmsis_dims(output_shape)
+        if broadcast:
+            input1_dims, input2_dims, output_dims = broadcast_cmsis_dims(
+                "SquaredDifference", input1_shape, input2_shape, output_shape
+            )
+        else:
+            if input1_shape != input2_shape or input1_shape != output_shape:
+                raise ValueError(f"{name}: flat squared difference requires equal input and output shapes")
+            input1_dims = builder.nhwc_to_cmsis_dims(input1_shape)
+            input2_dims = builder.nhwc_to_cmsis_dims(input2_shape)
+            output_dims = builder.nhwc_to_cmsis_dims(output_shape)
 
         from helia_core_tester.generation.reference.call import ReferenceCall
 
         input1_q, input2_q = self._float_operands(input1_shape, input2_shape)
-        # (a - b) then d * d in binary16 arithmetic, one IEEE rounding per operation, as
-        # both kernel legs compute it (MVE vsubq/vmulq; the scalar leg on _Float16).
+        # (a - b) then d * d in the storage format's arithmetic, one IEEE rounding per
+        # operation, as both kernel legs compute it (MVE vsubq/vmulq; the scalar leg in C).
+        suffix = "f16" if input1_q.dtype == np.float16 else "f32"
         output_data = self.reference_golden(ReferenceCall(
-            "squared_difference_f16", {"unused": 0},
+            f"squared_difference_{suffix}", {"unused": 0},
             {"input1": np.ascontiguousarray(input1_q), "input2": np.ascontiguousarray(input2_q)},
             {"output": output_shape},
         ))
@@ -233,7 +229,7 @@ class OpSquaredDifference(BinaryBasicMathBase):
                 f"Descriptor {self.desc.get('name')!r} combines bit_exact with a non-finite "
                 "sweep; the sweep's golden is policy-compared, not bit-compared"
             )
-        expected_bits = output_data.reshape(-1).view(np.uint16)
+        expected_bits = output_data.reshape(-1).view(np.uint16 if input1_q.dtype == np.float16 else np.uint32)
         output_data, nonfinite_context = self.apply_nonfinite_policy(
             output_data, reference=self.reference_probe, inputs=[input1_q, input2_q]
         )
@@ -254,6 +250,7 @@ class OpSquaredDifference(BinaryBasicMathBase):
             'float_kernel': True,
             'validation_mode': 'float',
             'bit_exact': bit_exact,
+            'broadcast': broadcast,
         }
         if bit_exact:
             context['expected_bits_array'] = builder.format_array_as_c_literal(expected_bits)
@@ -424,9 +421,9 @@ from helia_core_tester.generation.harness.simple import binary_case_pool  # noqa
 
 # Pinned boundary cases compare storage bits: the tolerance validator cannot tell -0 from +0.
 _BIT_EXACT_VALIDATION = """    for (int i = 0; i < {{ name|upper }}_OUTPUT_SIZE; ++i) {
-        uint16_t actual;
+        {{ 'uint16_t' if output_dtype == 'float16_t' else 'uint32_t' }} actual;
         memcpy(&actual, &{{ name }}_output[i], sizeof(actual));
-        HELIA_VALIDATE_FLOAT_BITS(actual, {{ name }}_expected_bits[i], 0x7c00u, 0, i,
+        HELIA_VALIDATE_FLOAT_BITS(actual, {{ name }}_expected_bits[i], {{ '0x7c00u' if output_dtype == 'float16_t' else '0x7f800000u' }}, 0, i,
                                   {{ validation_report_limit | default(20) }}, failures);
     }"""
 
@@ -442,7 +439,8 @@ _SQUARED_DIFFERENCE_FAULTS = {
 @harness_pool("BasicMathFunctions/squared_difference/squared_difference.c.j2", label="SquaredDifference")
 def squared_difference_argument_pool(context):
     if context.get("bit_exact"):
-        bits = _Declaration(f"{context['name']}_expected_bits", "uint16_t", _ArrayLiteral(context["expected_bits_array"]),
+        bits_ctype = "uint16_t" if context["output_dtype"] == "float16_t" else "uint32_t"
+        bits = _Declaration(f"{context['name']}_expected_bits", bits_ctype, _ArrayLiteral(context["expected_bits_array"]),
                             array=True)
         return binary_case_pool(context, validation=_BIT_EXACT_VALIDATION, extra_header=(bits,), includes=("<string.h>",))
     return binary_case_pool(context, includes=("<string.h>",))
