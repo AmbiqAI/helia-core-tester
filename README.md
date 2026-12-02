@@ -75,13 +75,18 @@ with `--suite int` or `float`, `--op`/`--dtype`/`--case-id` also narrow generati
 `--skip-generate`, `--skip-flash`, `--force-flash`.
 
 Held-out shapes: `generate --random-shapes N --shape-seed S` draws N cases per
-generator: s8 Convolve, s8 and s16 DepthwiseConv, s16, FP32 and FP16
-TransposeConv, and s8 Softmax (`rs<S>_conv_*`, `rs<S>_dw_*`, `rs<S>_dw16_*`,
-`rs<S>_tc16_*`, `rs<S>_tcf32_*`, `rs<S>_tcf16_*`, `rs<S>_sm8_*`) instead of the
-`assets/` descriptors. `--op`/`--dtype`
-limit the draw to matching generators (e.g. `--op Convolve` draws only
+generator: s8 and s16 Convolve, s8 and s16 DepthwiseConv, s16, FP32 and FP16
+TransposeConv, s8 Softmax and s8 LSTMUnidirectional (`rs<S>_conv_*`, `rs<S>_conv16_*`, `rs<S>_dw_*`,
+`rs<S>_dw16_*`, `rs<S>_tc16_*`, `rs<S>_tcf32_*`, `rs<S>_tcf16_*`, `rs<S>_sm8_*`, `rs<S>_lstm8_*`)
+instead of the `assets/` descriptors. `--op`/`--dtype`
+limit the draw to matching generators (e.g. `--op Convolve --dtype S8` draws only
 `rs<S>_conv_*`, the same cases as an unfiltered draw; `--op DepthwiseConv --dtype S16`
-draws only `rs<S>_dw16_*`). Every `--op` token must name a registered op by operator,
+draws only `rs<S>_dw16_*`). The s16 Convolve draw cycles the wrapper's three MVE
+callees (`arm_convolve_s16`, `_1x1_s16_ns_np_nd`, `_s16_fast_small_kernel`; only
+`arm_convolve_s16` off MVE), then spends the last third of the cases on edge
+categories: `requant` first, the rest in a seed-dependent order (`int64`, `clamp`,
+`heartkit`, `cin1`, `tail`, `stride`, `pad`, `large_k`, `pixel`). It has no batch-2
+edge: the conv bridge runs one image per case. Every `--op` token must name a registered op by operator,
 descriptor stem or path; case-name prefixes such as `rs7_conv` are refused,
 since drawn names (and hidden ids) cannot be filtered. Each op draws
 from its own seeded stream, cycling through every wrapper route and sized to fit
@@ -94,6 +99,13 @@ list and layer sampler in `GENERATORS` (`generation/random_shapes.py`), keyed by
 (op, dtype), with a new stream id and tag, and teach the op-specific helpers
 (`layer_route`, `footprint`, `layer_macs`, `_relu6_gain`, `_descriptor`) its layout.
 An op without layers sets `layerless` and draws whole case bodies (Softmax: `_sm_draw`).
+
+s8 LSTM cases with an `lstm_quant` block (the DTLN cases and every `lstm8`
+draw) take model-style scales, zero points, biases and cell clip, random
+int8 weights, TFLM Prepare's effective scales, and a golden from the C
+reference's TFLM integer LSTM (`lstm_s8`). `stateful: true` cases start from
+a random hidden and cell state (`lstm_s8_state`) and pass `hidden_state`, as
+helia-rt does with the model's state tensors.
 
 Hidden shapes: `generate --random-shapes N --hidden-dir DIR` draws the same
 kind of cases from a secret seed instead (env `HCT_HIDDEN_SEED`, or
@@ -190,6 +202,8 @@ in one workspace: DTCM on Apollo510 and Apollo330P, and SRAM (`RWMEM`) on
 Apollo3P, whose 64 KiB TCM can't hold it. Neither path touches a D-cache, so it
 measures kernel-only cost. `mram` (Apollo510, Apollo330P)
 programs each case's weights and bias into a reserved MRAM pool past the image
+(they arrive in a 512 KiB SSRAM stage, not the workspace, so layers with up to
+the pool's 512 KiB of weights fit)
 and evicts them from the D-cache before every timed call, as a large model's
 layer sees them; activations, scratch, multipliers and shifts stay in DTCM, as
 hpx places a TCM-sized arena. The packed fully-connected kernel reads a stream
@@ -204,7 +218,9 @@ case's used workspace from the D-cache, so a loop order that re-reads an activat
 after the cache has evicted it pays the refill. The extra cost shows only once the
 working set (weights plus activations plus scratch) outgrows the D-cache; below that,
 each line misses once whatever the loop order. Give each placement its own `--build-dir`. The
-bundle records it in `session_manifest.json` `target.placement`.
+bundle records it in `session_manifest.json` `target.placement`. `hardware run`
+skips a case whose workspace the placement cannot hold (the DTLN LSTM cases
+under `tcm`) and names the bytes it needs.
 
 On boards with `blob_store_bytes` in `assets/hardware_boards.yaml` (apollo510_evb),
 the firmware caches every streamed blob in MRAM and skips blobs it already holds,
@@ -302,7 +318,7 @@ cmake, ninja, the neuralspotx version, the J-Link library) as
 informational checks; missing hardware tools do not fail doctor.
 
 `.github/workflows/hardware-nightly.yml` runs `hardware run --suite both` over
-the full catalog every night at 05:00 UTC on the lab runners, one job per board
+the full catalog every night at 06:00 UTC on the lab runners, one job per board
 (default `apollo510_evb`, `apollo330mP_evb`, `apollo3p_evb`; `--pmu-counters all`
 on PMU boards), and uploads each board's result bundle with the `--json`
 document as `hardware-nightly-run.json` (schemas and version policy:
@@ -362,11 +378,11 @@ the agent's view.
   set, its seed file, result bundles or logs.
 - The evaluator runs `candidate eval` as the human user, outside the
   sandbox, and hands the agent only stdout and the exit code.
-  - On the bench host, wrap it in `bench-agent run`. The command runs in
+  - On the bench host, wrap it in `farm-agent run`. The command runs in
     `$HOME`, so use absolute paths:
 
     ```bash
-    bench-agent run apollo510_evb --reason <sha> -- timeout 30m \
+    farm-agent run apollo510_evb --reason <sha> -- timeout 30m \
       uv --directory /abs/helia-core-tester run helia_core_tester \
       candidate eval --kernels /abs/agent-tree --baseline /abs/baseline
     ```
@@ -495,19 +511,19 @@ and three wrapper scripts are its only way to build, disassemble and run
 on a board. Every eval runs `candidate eval` once per leg (`tcm`, `mram`,
 and `sram` when listed) and appends a row to the campaign ledger.
 
-Needs, on the bench host: `uv`, `git`, `patch`, `bench-agent`, the
+Needs, on the bench host: `uv`, `git`, `patch`, `farm-agent`, the
 `claude` CLI (logged in), the Arm toolchain (`arm-none-eabi-size`,
 `arm-none-eabi-objdump`), and a committed tester checkout.
 
 ### 1. Write a campaign file
 
-Start from `assets/campaigns/conv-s8.example.yaml`, `dw-s8.example.yaml`, `dw-s16.example.yaml`
-or `softmax-s8.example.yaml`:
+Start from `assets/campaigns/conv-s8.example.yaml`, `conv-s16.example.yaml`, `dw-s8.example.yaml`,
+`dw-s16.example.yaml` or `softmax-s8.example.yaml`:
 
 ```yaml
 name: conv-s8                  # lowercase, digits, dashes
 board: apollo510_evb           # tester board id
-bench_id: apollo510_evb        # bench-agent board id (default: board)
+bench_id: apollo510_evb        # farm-agent board id (default: board)
 legs: [tcm, mram]              # default: both when the board has MRAM; add sram to time activations in SRAM
 toolchains: [gcc]              # or [gcc, atfe]; atfe needs ATFE_ROOT
 target:
@@ -537,7 +553,7 @@ which go to cutting code size once something passed; default a third of
 `evals`, below `evals`, 0 for none). The hidden set holds only the
 target op and dtype. Hidden shapes exist for `Convolve` S8, `DepthwiseConv`
 S8 and S16, `TransposeConv` S16, FP32 and FP16, `NNActivationFloat` FP32 and
-FP16, and `Softmax` S8 only; set
+FP16, `Softmax` S8 and `LSTMUnidirectional` S8 only; set
 `hidden_shapes: 0` for other targets. Ops without MACs (Softmax) report and
 score cycles per op (one per element) instead of cycles per MAC.
 With `toolchains: [gcc, atfe]` every placement runs once per compiler:
@@ -567,7 +583,7 @@ uv run helia_core_tester agent-loop init conv-s8.yaml -w ~/campaigns/conv-s8
 3. Writes a fresh secret seed and hidden set in `secrets_dir` (mode 0700,
    seed 0600). The dir must be new or empty. The workspace records that
    it owns the dir, and only that workspace's rerun reuses its seed.
-4. Records one `candidate baseline` per leg under `bench-agent run`.
+4. Records one `candidate baseline` per leg under `farm-agent run`.
 5. Builds the base kernel library once per toolchain and saves per-object
    code sizes (`W/size-ref.json`, `W/size-ref-atfe.json`). It records each
    compiler's version; a baseline recorded with another version is
@@ -635,7 +651,7 @@ uv run helia_core_tester agent-loop stop -w ~/campaigns/conv-s8
   and runs check on it. A tree that fails, or a check that runs past the
   deadline, is rejected and costs no eval.
   Every leg then judges that frozen copy, so edits made during a submit
-  wait for the next one. Each leg runs under `bench-agent run --timeout`
+  wait for the next one. Each leg runs under `farm-agent run --timeout`
   and `timeout`, both cut to fit `submit_deadline_s`. Once a leg ends
   below stage `score` or with a verdict worse than `no_gain`, later legs
   are skipped. Each placement leg runs only after the previous one listed
@@ -645,7 +661,7 @@ uv run helia_core_tester agent-loop stop -w ~/campaigns/conv-s8
   overall verdict is the worst leg that ran, and `pass` needs every leg.
   - A submit that cannot take the submit lock in time (another submit is
     running) returns a free `error` and a ledger row without an id.
-  - No verdict at all (board busy past the lock wait, bench-agent or
+  - No verdict at all (board busy past the lock wait, farm-agent or
     tester failure, `refused` at stage `tester` or `baseline`) is retried,
     then recorded with `infra: true`. It costs no eval, and the view hides
     any earlier leg's scores. After `max_infra_errors` such submits in a
@@ -682,7 +698,7 @@ a few lines of `start_notes`.
 - The trusted side runs as you too. `candidate eval` copies the agent's
   trees into a fresh checkout and never runs git in them, but a compiled
   kernel still runs on the board.
-- `bench-agent` serializes board use by flock; it does not reserve a board
+- `farm-agent` serializes board use by flock; it does not reserve a board
   for the whole campaign.
 
 ## Suite-Based Runs
@@ -1447,7 +1463,7 @@ Contract conformance (T4a, `generation/conformance.py`): a descriptor with `conf
   - the wrapper's own selector (`arm_nn_*_wrapper_s8_select`, `Include/Internal/arm_nn_dispatch.h`) returns the planned route;
   - for the packed FC entry, the stream and kernel sums the manifest's prepare steps build equal the host packer's.
 - The grid at the end of `depthwise_conv.yaml`, `fully_connected.yaml`, `avg_pool.yaml` and `max_pool.yaml` crosses every route boundary of the s8 depthwise and FC wrappers, plus the packed entry (with a rejection) and both s8 pools. `test_conformance.py` checks that it reaches every T4a implementation of the manifest. The direct depthwise entries and `arm_depthwise_conv_s8_opt`'s planar/channelwise routes (T4b) wait for planner calls the package does not have yet.
-- CI: the `contract-conformance` job of `self-validate.yml` runs the grid on the FVP against ns-cmsis-nn `dev/kernel-contracts`, one leg per profile (m0, m4, m55, and m55 under `--coverage` for the autovectorize build), with `HELIA_CORE_TESTER_REQUIRE_CONTRACT=1` so a missing planner fails. Its `absent` leg runs against `v7.35.1`, where every conformance case is skipped (`skipped_conformance`, with a reason) instead of failing. `scripts/conformance_leg.py check` turns each leg's generation manifest into the verdict, so neither leg can pass by omission.
+- CI: the `contract-conformance` job of `self-validate.yml` runs the grid on the FVP against ns-cmsis-nn `main`, one leg per profile (m0, m4, m55, and m55 under `--coverage` for the autovectorize build), with `HELIA_CORE_TESTER_REQUIRE_CONTRACT=1` so a missing planner fails. Its `absent` leg runs against `v7.35.1`, where every conformance case is skipped (`skipped_conformance`, with a reason) instead of failing. `scripts/conformance_leg.py check` turns each leg's generation manifest into the verdict, so neither leg can pass by omission.
 
 Absent semantics: a checkout without the file (ns-cmsis-nn before the export landed) loads as `absent`, whether or not it has a `python/` directory; generation then does not gate, and every template refuses at render time. Everything that does not need the contract keeps working; `contract inventory` exits 2, the real-tree contract tests skip with a reason (`HELIA_CORE_TESTER_REQUIRE_CONTRACT=1` turns that skip into a failure, which is what CI's present leg sets), `doctor` says `kernel contract: absent`, and a migrated template refuses to render, naming the minimum ns-cmsis-nn (AmbiqAI/ns-cmsis-nn#549 or later) instead of falling back to a hand-written call. `self-validate.yml` runs a `present` leg against the ns-cmsis-nn ref under test and an `absent` leg against `v7.35.1`; `scripts/assert_contract_summary.py` asserts each leg observed exactly that.
 

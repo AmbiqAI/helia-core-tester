@@ -1,0 +1,39 @@
+# The two reference results come from separate LiteRT builtin SIN and COS nodes.
+# 1.6e-7 relative tolerance allows a one-ULP difference on normalized outputs.
+name: sincos_encoder_row_f32
+operator: SinCos
+suite: float
+tensor_dtypes: {input: FP32, output: FP32}
+input_shape: [50]
+required_kernel_symbols: [arm_nn_sincos_f32]
+comparison: {atol: 0.0, rtol: 1.6e-7}
+hint: {pattern: encoder}
+---
+name: sincos_mixed_tail_f32
+operator: SinCos
+suite: float
+tensor_dtypes: {input: FP32, output: FP32}
+input_shape: [17]
+required_kernel_symbols: [arm_nn_sincos_f32]
+comparison: {atol: 0.0, rtol: 1.6e-7}
+hint: {pattern: mixed}
+---
+# FP16 inputs are widened exactly for the FP32 LiteRT reference, then both outputs are rounded to half.
+# The generated FP16 harness checks both outputs in binary16 ULPs.
+name: sincos_encoder_row_f16
+operator: SinCos
+suite: float
+tensor_dtypes: {input: FP16, output: FP16}
+input_shape: [50]
+required_kernel_symbols: [arm_nn_sincos_f16]
+comparison: {atol: 0.0, rtol: 0.0}
+hint: {pattern: encoder}
+---
+name: sincos_mixed_tail_f16
+operator: SinCos
+suite: float
+tensor_dtypes: {input: FP16, output: FP16}
+input_shape: [17]
+required_kernel_symbols: [arm_nn_sincos_f16]
+comparison: {atol: 0.0, rtol: 0.0}
+hint: {pattern: mixed}
