@@ -18,6 +18,7 @@ _OP_MAP = {
 _DTYPE_INFO = {
     "S8": ("int8", "int8_t", np.int8, -128, 127, "s8"),
     "S16": ("int16", "int16_t", np.int16, -32768, 32767, "s16"),
+    "FP32": ("float32", "float32_t", np.float32, None, None, "f32"),
     "S32": ("int32", "int32_t", np.int32, -(2**31), 2**31 - 1, "s32"),
 }
 
@@ -110,29 +111,53 @@ class ComparisonFamilyBase(OperationBase):
         output_shape = output_shape_for("comparison", input_shape_1, input_shape_2)
 
         builder = TemplateContextBuilder()
-        input_1_dims = builder.nhwc_to_cmsis_dims(input_shape_1)
-        input_2_dims = builder.nhwc_to_cmsis_dims(input_shape_2)
-        output_dims = builder.nhwc_to_cmsis_dims(output_shape)
 
-        if activation_dtype == "S32":
-            from helia_core_tester.generation.ops._shared.int32_data import sample_int32
+        def operand_dims(shape):
+            # Broadcast axes align on the right, including rank-two feature tensors
+            # whose final dimension is the channel dimension.
+            if activation_dtype == "FP32":
+                if len(shape) > 4:
+                    raise ValueError("FP32 GREATER supports at most four dimensions")
+                shape = (1,) * (4 - len(shape)) + tuple(shape)
+            return builder.nhwc_to_cmsis_dims(shape)
+
+        input_1_dims = operand_dims(input_shape_1)
+        input_2_dims = operand_dims(input_shape_2)
+        output_dims = operand_dims(output_shape)
+
+        if activation_dtype in ("S32", "FP32"):
             from helia_core_tester.generation.reference.abi import comparison_code
 
             # Unquantized: the kernel compares the raw values.
             params = {}
             rng = self._seeded_rng()
-            input_1_q = sample_int32(rng, input_shape_1)
-            input_2_q = sample_int32(rng, input_shape_2, phase=1)
-            if input_1_q.size == 1:
-                input_1_q[...] = 0
-            elif input_2_q.size == 1:
-                input_2_q[...] = 0
-            elif input_2_q.size >= input_1_q.size:
-                _pin_near(rng, input_1_q, input_2_q, output_shape, qmin, qmax, 1)
+            if activation_dtype == "FP32":
+                if op != "greater":
+                    raise ValueError("FP32 comparison requires the direct GREATER entry")
+                input_1_q = rng.standard_normal(input_shape_1).astype(np.float32)
+                input_2_q = rng.standard_normal(input_shape_2).astype(np.float32)
+                # The first two broadcast positions must include a tie and a true
+                # predicate even when one side is a scalar, for every seed.
+                input_1_q.flat[0] = input_2_q.flat[0] = 0
+                if input_1_q.size > 1:
+                    input_1_q.flat[1] = 1
+                if input_2_q.size > 1:
+                    input_2_q.flat[1] = -1
             else:
-                _pin_near(rng, input_2_q, input_1_q, output_shape, qmin, qmax, 1)
+                from helia_core_tester.generation.ops._shared.int32_data import sample_int32
+
+                input_1_q = sample_int32(rng, input_shape_1)
+                input_2_q = sample_int32(rng, input_shape_2, phase=1)
+                if input_1_q.size == 1:
+                    input_1_q[...] = 0
+                elif input_2_q.size == 1:
+                    input_2_q[...] = 0
+                elif input_2_q.size >= input_1_q.size:
+                    _pin_near(rng, input_1_q, input_2_q, output_shape, qmin, qmax, 1)
+                else:
+                    _pin_near(rng, input_2_q, input_1_q, output_shape, qmin, qmax, 1)
             expected = self.reference_golden(ReferenceCall(
-                "comparison_s32", {"operation": comparison_code(op_enum)},
+                f"comparison_{kernel_suffix}", {"operation": comparison_code(op_enum)},
                 {"input1": np.ascontiguousarray(input_1_q), "input2": np.ascontiguousarray(input_2_q)},
                 {"output": output_shape},
             ))

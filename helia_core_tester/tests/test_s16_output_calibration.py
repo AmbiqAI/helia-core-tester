@@ -38,9 +38,16 @@ def desc() -> dict:
 
 
 def _within_contract(in_scale: float, out_scale: float, filter_scales: np.ndarray, unclamped: np.ndarray) -> None:
-    _, shift = per_channel_multipliers(in_scale, out_scale, filter_scales)
+    multiplier, shift = per_channel_multipliers(in_scale, out_scale, filter_scales)
     assert int(np.max(shift)) <= S16_MAX_SHIFT
-    assert float(np.max(np.abs(unclamped))) / out_scale < 2.0 ** 31
+    assert float(np.max(np.abs(unclamped))) / out_scale < 2.0 ** 30
+    # arm_nn_requantize_s64's int32 intermediate: (acc * reduced multiplier) >> (14 - shift).
+    for mult, sh, fs in zip(multiplier, shift, filter_scales):
+        if fs == 0:
+            continue
+        acc = int(np.ceil(float(np.max(np.abs(unclamped))) / (in_scale * float(fs))))
+        reduced = (int(mult) + (1 << 15)) >> 16 if int(mult) < 0x7FFF0000 else 0x7FFF
+        assert (acc * reduced) >> (14 - int(sh)) < 2 ** 31
 
 
 def test_pinned_seed_draws_a_layer_the_reference_accepts(desc) -> None:
@@ -128,3 +135,12 @@ def test_zero_filter_scales_still_bound_by_the_accumulator() -> None:
     zeros = np.zeros(4, dtype=np.float32)
     quant = output_quant(_Op(), "s16", _clamped(np.full(16, -3.0)), IN_SCALE, zeros)
     assert quant.scale > 0 and 3.0 / quant.scale < 2.0 ** 31
+
+
+@pytest.mark.parametrize("kind, codes", [("s16", (15094, 26250)), ("s16", (0, 3)), ("s8", (-128, -100))])
+def test_output_codes_do_not_narrow_the_calibrated_range(kind, codes) -> None:
+    # activation_min/max of an integer case are output codes: the converter calibrates on the fused RELU6 alone.
+    op = _Op("RELU6", activation_min=codes[0], activation_max=codes[1])
+    real_output = _clamped(np.linspace(-4.0, 9.0, 16))
+    expected = policy.activation_quant(kind, policy.data_range(real_output(0.0, 6.0)))
+    assert output_quant(op, kind, real_output, IN_SCALE, FILTER_SCALES) == expected

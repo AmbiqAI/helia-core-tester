@@ -80,16 +80,22 @@ def output_quant(op, kind: str, real_output, input_scale: float, filter_scales: 
 
     For s16 the range is widened just enough that the requantization stays inside TFLite's int16 contract. A
     clamp that zeroes (nearly) every output, RELU over negative-bias channels, otherwise calibrates a scale that
-    no shift <= 7 reaches. Non-degenerate draws calibrate exactly as before."""
-    from helia_core_tester.generation.reference import policy
+    no shift <= 7 reaches. Non-degenerate draws calibrate exactly as before.
 
-    f_lo, f_hi = float_bounds(op)
+    The clamp is the fused activation alone: an integer case's activation_min/activation_max are output codes
+    (quantized_bounds), which narrow the kernel's clamp after quantization, not the float range calibrated."""
+    from helia_core_tester.generation.reference import policy
+    from helia_core_tester.generation.reference.weighted import float_activation
+
+    f_lo, f_hi = float_activation(op.activation_name())
     lo, hi = policy.data_range(real_output(f_lo, f_hi))
     if kind == "s16":
         unclamped = float(np.max(np.abs(real_output(-FLOAT_UNBOUNDED, FLOAT_UNBOUNDED)), initial=0.0))
         acc_step = float(input_scale) * float(np.max(np.asarray(filter_scales, dtype=np.float64), initial=0.0))
         # Factor 2 covers the float32 scale and the multiplier rounding up to the next power of two.
-        min_scale = 2.0 * max(acc_step / 2.0 ** S16_MAX_SHIFT, unclamped / 2.0 ** 31)
+        # arm_nn_requantize_s64 narrows to int32 one shift before its final rounding, so it holds twice the
+        # output code: 2**30, not TFLite's 2**31.
+        min_scale = 2.0 * max(acc_step / 2.0 ** S16_MAX_SHIFT, unclamped / 2.0 ** 30)
         floor = min_scale * policy.dtype_range("s16")[1]
         if max(abs(lo), abs(hi)) < floor:
             hi = floor
@@ -308,6 +314,7 @@ def conv_f16_faithful(op, kernel_info: Dict[str, Any], input_shape, filter_shape
 
 
 def conv_reference_case(op, kernel_info: Dict[str, Any], float_kernel: bool, float_dtype) -> Dict[str, Any]:
+    from helia_core_tester.generation.ops._shared.quant_knobs import value_range
     from helia_core_tester.generation.reference import policy, weighted
     from helia_core_tester.generation.reference.bindings import get_bindings
     from helia_core_tester.generation.reference.call import ReferenceCall
@@ -401,9 +408,24 @@ def conv_reference_case(op, kernel_info: Dict[str, Any], float_kernel: bool, flo
     else:
         in_quant = op.activation_quant("input", input_calibration_range(desc), kind)
         weights = weighted.glorot_uniform(wrng, filter_shape, fan_in, fan_out, desc.get("weight_gain"))
+        if desc.get("positive_weights"):
+            # Same bound, one sign.
+            weights = np.abs(weights)
         qfilter = weighted.quantize_filter(weights, "S4" if weight_dtype == "S4" else "S8", channel_axis=0)
-        bias_q = (weighted.quantize_bias(weighted.signed_magnitude(wrng, out_c), in_quant.scale, qfilter.scales,
-                                         wide=wide_bias) if use_bias else None)
+        if desc.get("bias_range"):
+            bias_lo, bias_hi = value_range(desc, "bias_range", ())
+            real_bias = wrng.uniform(bias_lo, bias_hi, out_c)
+        else:
+            real_bias = weighted.signed_magnitude(wrng, out_c)
+        bias_q = (weighted.quantize_bias(real_bias, in_quant.scale, qfilter.scales, wide=wide_bias)
+                  if use_bias else None)
+        if desc.get("wide_bias"):
+            # Random-sign magnitudes in [lo, hi] accumulator steps: beyond int32, which a converter never emits.
+            if not (wide_bias and use_bias):
+                raise ValueError(f"{name}: wide_bias needs an s16 case with an int64 bias")
+            lo, hi = value_range(desc, "wide_bias", ())
+            signs = np.where(wrng.integers(0, 2, size=out_c) == 0, -1.0, 1.0)
+            bias_q = np.round(signs * wrng.uniform(lo, hi, size=out_c)).astype(np.int64)
         out_quant = None
     if bias_q is None and kind == "s16":
         # TFLite's int16 conv always carries a bias tensor (the converter writes zeros), and the
@@ -423,6 +445,17 @@ def conv_reference_case(op, kernel_info: Dict[str, Any], float_kernel: bool, flo
                  "filter": qfilter.dequantized().astype(np.float32),
                  "bias": real_bias.astype(np.float32)}, {"output": output_shape})["output"],
             in_quant.scale, qfilter.scales)
+    w_scales = qfilter.scales.astype(np.float64)
+    if desc.get("wide_bias"):
+        # Widen the output scale so the largest reachable accumulator cannot saturate.
+        reach = (32768 * np.abs(qfilter.values.astype(np.int64)).reshape(out_c, -1).sum(axis=1) + np.abs(bias_q))
+        out_quant = policy.TensorQuant(float(np.float32(np.max(reach * in_quant.scale * w_scales) / 32767.0)), 0, kind)
+    if desc.get("min_effective_scale"):
+        # One accumulator step moves one output step on the smallest in * weight / out scale.
+        if extras:
+            raise ValueError(f"{name}: min_effective_scale applies to a calibrated case, not a pinned int4 one")
+        out_quant = policy.TensorQuant(
+            float(np.float32(in_quant.scale * np.min(w_scales) / float(desc["min_effective_scale"]))), 0, kind)
 
     multiplier, shift = per_channel_multipliers(in_quant.scale, out_quant.scale, qfilter.scales)
     act_min, act_max = quantized_bounds(op, kind, out_quant.scale, out_quant.zero_point)

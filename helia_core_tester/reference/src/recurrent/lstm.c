@@ -4,6 +4,7 @@
  *
  * Unidirectional LSTM, no peephole/projection/layer norm, zero initial cell state and a hidden
  * state starting at the output zero point (real zero), output = every step's hidden state.
+ * lstm_s8_state starts instead from given hidden [B,H] (int8) and cell [B,H] (int16) states.
  *
  * Integer: TFLM's lstm_eval for int8x8_16 (int8 activations, int32 bias) and int16x8_64 (int16
  * activations, int64 bias). Per gate, the input and recurrent matmuls are FullyConnected to
@@ -122,19 +123,35 @@ static int32_t gate_fc(int is16, const HctTensor *x, int64_t x_row, int32_t x_le
     return HCT_OK;
 }
 
+static int32_t check_state(const HctTensor *t, int32_t dtype, const LstmShape *s)
+{
+    int64_t n = 0;
+    HCT_TRY(hct_check_tensor(t, dtype, &n));
+    if (t->rank != 2 || t->dims[0] != s->batch || t->dims[1] != s->hidden)
+    {
+        return HCT_E_SHAPE;
+    }
+    return HCT_OK;
+}
+
 static int32_t lstm_int(const HctLstmParams *p, const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs,
-                        int32_t num_outputs, int is16)
+                        int32_t num_outputs, int is16, int with_state)
 {
     if (p == NULL)
     {
         return HCT_E_NULL;
     }
-    HCT_TRY(hct_check_io(inputs, num_inputs, 4, outputs, num_outputs, 1));
+    HCT_TRY(hct_check_io(inputs, num_inputs, with_state ? 6 : 4, outputs, num_outputs, 1));
     const int32_t act = is16 ? HCT_INT16 : HCT_INT8;
     LstmShape s;
     int has_bias = 0;
     HCT_TRY(lstm_shape(inputs, &outputs[0], 4, p->time_major, act, HCT_INT8, is16 ? HCT_INT64 : HCT_INT32, &has_bias,
                        &s));
+    if (with_state)
+    {
+        HCT_TRY(check_state(&inputs[4], act, &s));
+        HCT_TRY(check_state(&inputs[5], HCT_INT16, &s));
+    }
     int32_t qmin = 0;
     int32_t qmax = 0;
     HCT_TRY(hct_dtype_range(act, &qmin, &qmax));
@@ -191,7 +208,8 @@ static int32_t lstm_int(const HctLstmParams *p, const HctTensor *inputs, int32_t
     }
     for (size_t i = 0; i < n_state; ++i)
     {
-        hidden[i] = p->output_offset;
+        hidden[i] = with_state ? hct_load_i32(&inputs[4], (int64_t)i) : p->output_offset;
+        cell[i] = with_state ? hct_load_i32(&inputs[5], (int64_t)i) : 0;
     }
     HctTensor hidden_t = {HCT_INT32, 1, {(int32_t)n_state}, hidden};
     const int8_t *w = (const int8_t *)inputs[1].data;
@@ -254,13 +272,19 @@ static int32_t lstm_int(const HctLstmParams *p, const HctTensor *inputs, int32_t
 int32_t hct_ref_lstm_s8(const HctLstmParams *params, const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs,
                         int32_t num_outputs)
 {
-    return lstm_int(params, inputs, num_inputs, outputs, num_outputs, 0);
+    return lstm_int(params, inputs, num_inputs, outputs, num_outputs, 0, 0);
 }
 
 int32_t hct_ref_lstm_s16(const HctLstmParams *params, const HctTensor *inputs, int32_t num_inputs,
                          HctTensor *outputs, int32_t num_outputs)
 {
-    return lstm_int(params, inputs, num_inputs, outputs, num_outputs, 1);
+    return lstm_int(params, inputs, num_inputs, outputs, num_outputs, 1, 0);
+}
+
+int32_t hct_ref_lstm_s8_state(const HctLstmParams *params, const HctTensor *inputs, int32_t num_inputs,
+                              HctTensor *outputs, int32_t num_outputs)
+{
+    return lstm_int(params, inputs, num_inputs, outputs, num_outputs, 0, 1);
 }
 
 /* -------------------------------------------------------------------- float */

@@ -293,10 +293,14 @@ def inner_variant(inner: Optional[str], manifest: Mapping) -> Optional[str]:
         return None
     from helia_core_tester.contract.planner import PlannerUnavailable, PlanRefusedError
 
-    i, f, o, stride, pad, dil, ch_mult, mve = _layer(manifest)
     # Without the checkout's planner calls, or for a layer it refuses, the variant is unknown.
     try:
-        ctx_size = opt_scratch_size(i, f, o, stride, pad, dil, ch_mult, mve)
-        return dw_opt_variant(i, f, o, stride, pad, dil, ch_mult, mve, ctx_size)
+        return opt_variant(*_layer(manifest))
     except (PlannerUnavailable, PlanRefusedError):
         return None
+
+
+def opt_variant(i: Dims, f: Dims, o: Dims, stride: Pair, pad: Pair, dil: Pair, ch_mult: int, mve: bool) -> str:
+    """The opt algorithm under the firmware's ctx (the checkout's planner sizes it)."""
+    ctx_size = opt_scratch_size(i, f, o, stride, pad, dil, ch_mult, mve)
+    return dw_opt_variant(i, f, o, stride, pad, dil, ch_mult, mve, ctx_size)

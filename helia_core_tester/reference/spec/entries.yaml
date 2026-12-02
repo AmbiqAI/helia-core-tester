@@ -832,6 +832,34 @@ kernels:
     params: HctCompareOpParams
     inputs: {input1: int32, input2: int32}
     outputs: {output: bool}
+  comparison_f32:
+    params: HctCompareOpParams
+    inputs: {input1: float32, input2: float32}
+    outputs: {output: bool}
+  sincos_f32:
+    params: HctNoParams
+    inputs: {input: float32}
+    outputs: {sine: float32, cosine: float32}
+  sincos_f16:
+    params: HctNoParams
+    inputs: {input: float16}
+    outputs: {sine: float16, cosine: float16}
+  l2_normalization_f32:
+    params: HctNoParams
+    inputs: {input: float32}
+    outputs: {output: float32}
+  cast_bool_s32:
+    params: HctNoParams
+    inputs: {input: bool}
+    outputs: {output: int32}
+  cast_bool_f32:
+    params: HctNoParams
+    inputs: {input: bool}
+    outputs: {output: float32}
+  count_true:
+    params: HctNoParams
+    inputs: {input: bool}
+    outputs: {output: int32}
   abs_s8:
     params: HctAbsParams
     inputs: {input: int8}
@@ -860,6 +888,10 @@ kernels:
     params: HctNoParams
     inputs: {input1: float16, input2: float16}
     outputs: {output: float16}
+  squared_difference_f32:
+    params: HctNoParams
+    inputs: {input1: float32, input2: float32}
+    outputs: {output: float32}
   abs_f32:
     params: HctNoParams
     inputs: {input: float32}
@@ -1293,6 +1325,14 @@ kernels:
     params: HctResizeParams
     inputs: {input: int8}
     outputs: {output: int8}
+  resize_bilinear_f32:
+    params: HctResizeParams
+    inputs: {input: float32}
+    outputs: {output: float32}
+  resize_bilinear_f16:
+    params: HctResizeParams
+    inputs: {input: float16}
+    outputs: {output: float16}
   transpose:
     params: HctNoParams
     inputs: {input: any, perm: int32}
@@ -1337,6 +1377,10 @@ kernels:
   lstm_s8:
     params: HctLstmParams
     inputs: {input: int8, input_weights: int8, recurrent_weights: int8, bias: int32}
+    outputs: {output: int8}
+  lstm_s8_state:
+    params: HctLstmParams
+    inputs: {input: int8, input_weights: int8, recurrent_weights: int8, bias: int32, hidden_state: int8, cell_state: int16}
     outputs: {output: int8}
   lstm_s16:
     params: HctLstmParams

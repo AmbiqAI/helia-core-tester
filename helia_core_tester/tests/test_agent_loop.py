@@ -55,7 +55,7 @@ def test_config_defaults_and_paths() -> None:
     ({"evals": True}, "wrong type"),
     ({"cost_usd": -1}, "cost_usd"),
     ({"op": "FullyConnected"}, "hidden_shapes: No random shapes"),
-    ({"op": "Convolve", "dtype": "S16"}, "or set 0"),
+    ({"op": "Softmax", "dtype": "S16"}, "or set 0"),
     ({"op": "Conv 2d"}, "one word"),
     ({"case_ids": ["ok", "a b"]}, "case_ids"),
     ({"size_evals": -1}, "size_evals: must be >= 0"),
@@ -230,7 +230,7 @@ def _submit(ws: Workspace, board: FakeBoard, capsys, checker=_ok_check) -> tuple
 
 
 def test_submit_carries_the_store_switch(ws: Workspace, capsys, monkeypatch: pytest.MonkeyPatch) -> None:
-    # bench-agent run scrubs the environment.
+    # farm-agent run scrubs the environment.
     monkeypatch.setenv("HCT_BLOB_STORE", "0")
     board = FakeBoard([_leg("pass"), _leg("pass")])
     _submit(ws, board, capsys)

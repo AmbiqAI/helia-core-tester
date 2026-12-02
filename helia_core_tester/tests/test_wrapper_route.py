@@ -14,7 +14,8 @@ from helia_core_tester.contract import planner
 from helia_core_tester.contract.planner import PlannerUnavailable, PlanRefusedError
 from helia_core_tester.hardware.wrapper_route import (
     CHANNELWISE, CONV_SOURCE, DISPATCH_HEADER, DW_OPT, PLANAR, conv_route, conv_s4_route, conv_s16_route,
-    dw_opt_variant, dw_route, dw_s4_route, dw_s16_route, inner_symbol, inner_variant, opt_scratch_size, tree_gate,
+    dw_opt_variant, dw_route, dw_s4_route, dw_s16_route, inner_symbol, inner_variant, opt_scratch_size, opt_variant,
+    tree_gate,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -108,8 +109,7 @@ def _expected(row: tuple, mve: bool, gate_1xn: bool = True, dw_known: bool = Tru
         raise
     if route != DW_OPT:
         return route
-    ctx_size = opt_scratch_size(i, f, o, stride, pad, dil, ch_mult, mve)
-    return f"{route}+{dw_opt_variant(i, f, o, stride, pad, dil, ch_mult, mve, ctx_size)}"
+    return f"{route}+{opt_variant(i, f, o, stride, pad, dil, ch_mult, mve)}"
 
 
 @pytest.mark.parametrize("mve", [False, True], ids=["plain", "mve"])
