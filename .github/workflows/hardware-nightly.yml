@@ -120,6 +120,8 @@ jobs:
       HCT_KERNEL_RUN_JSON: ${{ github.workspace }}/artifacts/reports/hardware-nightly-kernel-run.json
       HCT_ATFE_RUN_JSON: ${{ github.workspace }}/artifacts/reports/hardware-nightly-atfe-run.json
       HCT_KERNEL_LEG: ${{ needs.plan.outputs.kernel_leg }}
+      # Set once: legs can span UTC midnight.
+      HCT_NIGHTLY_SEED: ${{ needs.plan.outputs.date }}
     steps:
       # Every attempt replaces its artifact.
       - name: Stage a no-result marker
