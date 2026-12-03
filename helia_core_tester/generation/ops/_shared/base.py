@@ -945,7 +945,7 @@ class OperationBase(ABC):
 
         success = current_harness().status.success
         expected = str(context.get("expected_status", success))
-        if plan.void_return and expected != success:
+        if plan.void_return and expected != success and not pool.init_status_only:
             raise HarnessError(f"{context['name']}: {context['kernel_fn']} returns void, so expected_status "
                                f"{expected} can never be observed")
         if plan.outputs:
@@ -953,7 +953,7 @@ class OperationBase(ABC):
                              ("nonfinite_mask_array_str", "a nonfinite mask")):
                 if context.get(key):
                     raise HarnessError(f"{context['name']}: output slots do not support {why}")
-            if expected != success and context.get("status_outputs") != "compared":
+            if expected != success and context.get("status_outputs") != "compared" and not pool.init_status_only:
                 raise HarnessError(f"{context['name']}: output slots validate every slice, so expected_status "
                                    f"{expected} is not supported unless status_outputs is compared")
         render_context = TemplateContextBuilder.build_validation_context(validation_key, dict(context), self.desc)

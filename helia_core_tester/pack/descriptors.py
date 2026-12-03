@@ -34,6 +34,7 @@ ELEMENT_DTYPES: Dict[str, str] = {
     "float16_t": "FP16",
     "float64_t": "FP64", "double": "FP64",
 }
+FIELD_ELEMENT_DTYPES = {**ELEMENT_DTYPES, "int": "S32"}
 FLOAT_ELEMENTS = frozenset({"float32_t", "float", "float16_t", "float64_t", "double"})
 # By-value element types a pack case passes.
 INTEGER_SCALARS = frozenset({
@@ -189,13 +190,13 @@ def _case(doc: Mapping[str, Any], path: Path, directory: Path, contracts: Any, r
                         f"({', '.join(sorted(codes))})")
     _generation_problems(doc, where, function, contracts)
     inputs = [p for p in function.params if p.direction == "in" and is_pointer(p.c_type)]
-    if not case_outputs(function, types) and not inout_pointers(function, types):
+    if not case_outputs(function, types) and not inout_pointers(function, types) and not struct_field_outputs(function, types):
         raise PackError(f"{where}: {entry} has no output or in,out pointer and returns no value; a pack case "
                         "compares at least one output")
     output_element = primary_output(function, types)[1]
-    output_dtype = ELEMENT_DTYPES[output_element]
+    output_dtype = FIELD_ELEMENT_DTYPES[output_element]
     input_element = next((e for e in (operand_element(p, types) for p in inputs) if e), output_element)
-    input_dtype = ELEMENT_DTYPES[input_element]
+    input_dtype = FIELD_ELEMENT_DTYPES[input_element]
     family = path.parent.name
     suite = "float" if output_element in FLOAT_ELEMENTS else "int"
     case: Dict[str, Any] = {
@@ -262,10 +263,23 @@ def inout_pointers(function: Any, types: Mapping[str, Any] = {}) -> List[Tuple[s
             if p.direction == "in,out" and is_pointer(p.c_type) and struct_type(p.c_type, types) is None]
 
 
+def struct_field_outputs(function: Any, types: Mapping[str, Any] = {}) -> List[Tuple[str, str]]:
+    """Value fields that writable struct operands may expose as outputs."""
+    outputs = []
+    for p in function.params:
+        struct = struct_type(p.c_type, types)
+        if struct is None or p.direction not in ("out", "in,out") or "const" in p.c_type.split("*")[0].split():
+            continue
+        for field in struct.fields:
+            if not is_pointer(field.c_type) and element_type(field.c_type) in FIELD_ELEMENT_DTYPES:
+                outputs.append((f"{p.name}.{field.name}", element_type(field.c_type)))
+    return outputs
+
+
 def primary_output(function: Any, types: Mapping[str, Any] = {}) -> Tuple[str, str]:
     """The output a case's suite and descriptor comparison follow: its first float output, else its first; an
     entry whose only results are in,out pointers follows those."""
-    outputs = case_outputs(function, types) or inout_pointers(function, types)
+    outputs = case_outputs(function, types) or inout_pointers(function, types) or struct_field_outputs(function, types)
     return next((o for o in outputs if o[1] in FLOAT_ELEMENTS), outputs[0])
 
 

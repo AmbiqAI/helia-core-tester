@@ -35,6 +35,23 @@ not write an output cannot record the poison as its golden.
 ``status_outputs`` is refused on an entry that does not return the status type, under a success status, and with an
 output whose ``output_count`` is 0, which stays untouched.
 
+API 1.5 adds ``Instance.seed``, a mapping of non-pointer struct fields to initial scalar values or,
+for inline arrays, NumPy arrays of the field's element type and extent. Seeds are applied after
+initialisation on every call. Field-by-field instances can also initialise inline arrays via ``args``.
+Writable struct operands may name non-pointer fields in ``outputs`` as ``<param>.<field>``: scalars
+have count one, inline arrays compare a prefix. Integer fields are bit-exact even when the descriptor
+uses an integer tolerance. These outputs are copied to ordinary golden slots after the entry call.
+
+``CaseSpec.output_capacities`` optionally maps output names to allocation counts at least as large as
+their comparison counts. Guards protect the allocation boundary; the un-compared tail is writable.
+``Instance.expected_status`` names an error from its status-returning init: the harness records and
+checks that status without calling the entry or recording its skipped outputs.
+For example, ``Instance(init="init", args={"data": Output()}, expected_status="BAD")``
+requires ``output_capacities={"S.data": 8}`` even if ``S.data`` has no comparison count.
+The initializer's buffer and declared entry outputs remain guarded but are not recorded or compared.
+For a struct-only entry, selected value fields must all match the descriptor suite's float or
+integer class; for example, an integer field cannot be selected when a float field sets the suite.
+
 The version is MAJOR.MINOR. hct runs a pack whose major is its own and whose minor is not newer; a
 breaking change bumps the major.
 """
@@ -50,7 +67,7 @@ import numpy as np
 
 from helia_core_tester.core.errors import ConfigurationError
 
-API_VERSION: Tuple[int, int] = (1, 4)
+API_VERSION: Tuple[int, int] = (1, 5)
 DESCRIPTOR_SCHEMA = "hct/descriptor/1"
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
@@ -108,7 +125,8 @@ class Case:
 class CaseSpec:
     """One case: every input pointer's array, the output pointer and its element count, every scalar,
     and the golden (None: recorded from the host reference). For several outputs, `outputs` maps every
-    output pointer to its element count and `goldens` every output to its golden (None: all recorded)."""
+    output pointer to its element count and `goldens` every output to its golden (None: all recorded).
+    `output_capacities` overrides allocation sizes without changing compared lengths."""
 
     arrays: Mapping[str, np.ndarray]
     output: Optional[str] = None
@@ -118,15 +136,18 @@ class CaseSpec:
     outputs: Optional[Mapping[str, int]] = None
     goldens: Optional[Mapping[str, np.ndarray]] = None
     instances: Mapping[str, Instance] = field(default_factory=dict)
+    output_capacities: Mapping[str, int] = field(default_factory=dict)
 
-    def output_counts(self, where: str) -> Dict[str, Any]:
+    def output_counts(self, where: str, *, allow_empty: bool = False) -> Dict[str, Any]:
         """{output pointer: element count}, from whichever of the two forms the spec uses."""
         single = self.output is not None or self.output_count is not None or self.golden is not None
         if self.outputs is not None:
             if single:
                 raise PackError(f"{where}: a CaseSpec gives outputs or output/output_count/golden, not both")
-            if not isinstance(self.outputs, Mapping) or not self.outputs:
+            if not isinstance(self.outputs, Mapping) or (not self.outputs and not allow_empty):
                 raise PackError(f"{where}: outputs must map each output pointer to its element count")
+            if not all(isinstance(name, str) for name in self.outputs):
+                raise PackError(f"{where}: output names must be strings")
             if self.goldens is not None and (not isinstance(self.goldens, Mapping)
                                              or set(self.goldens) != set(self.outputs)):
                 raise PackError(f"{where}: goldens must give every output in outputs, or be None")
@@ -135,6 +156,8 @@ class CaseSpec:
             raise PackError(f"{where}: goldens go with outputs; a single output gives golden")
         if self.output is None or self.output_count is None:
             raise PackError(f"{where}: a CaseSpec names its output and output_count, or gives outputs")
+        if not isinstance(self.output, str):
+            raise PackError(f"{where}: output name must be a string")
         return {self.output: self.output_count}
 
     def golden_of(self, output: str) -> Optional[np.ndarray]:
@@ -161,10 +184,13 @@ class Output:
 class Instance:
     """A struct operand. With `init`, that public function initialises it, given its other parameters by name in
     `args`; without, `args` gives its fields by name. An argument is an array (data the call reads), a Buffer,
-    Output() or a scalar."""
+    Output() or a scalar. `seed` sets non-pointer fields after init on each run; `expected_status`
+    expects an init error and skips the entry."""
 
     init: Optional[str] = None
     args: Mapping[str, Any] = field(default_factory=dict)
+    seed: Mapping[str, Any] = field(default_factory=dict)
+    expected_status: Optional[str] = None
 
 
 Build = Callable[[Case], CaseSpec]

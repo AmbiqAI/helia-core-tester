@@ -53,6 +53,7 @@ class HarnessPlan:
     void_return: bool = False
     run_calls: Sequence[str] = ()
     outputs: Sequence = ()
+    slot_mode: bool = False
     return_into: str = ""
 
 
@@ -100,12 +101,12 @@ def plan_harness(pool: ArgumentPool, *, kernel_fn: str, sizer_fn: Optional[str],
         raise HarnessError(f"{pool.name}: {kernel.name} returns void, so there is no value to store into "
                            f"{pool.return_into}")
     for label, text in (("post-pass", pool.post_call), ("cleanup", pool.cleanup)):
-        if text.strip() and kernel.returns.strip() == "void":
+        if text.strip() and kernel.returns.strip() == "void" and (label == "cleanup" or not pool.value_post_call):
             raise HarnessError(f"{pool.name}: a {label} needs a status to stop on, but {kernel.name} returns void")
 
     def call(bench: bool, overrides: Mapping[str, str] = {}) -> str:
         site = dict(values)
-        if not pool.outputs:
+        if not pool.outputs and not pool.init_status_only:
             site[pool.output_param] = f"{pool.name}_output" if bench else "output"
         site.update({i.param: i.array if bench else i.local for i in inputs})
         if fault is not None:
@@ -151,8 +152,8 @@ def plan_harness(pool: ArgumentPool, *, kernel_fn: str, sizer_fn: Optional[str],
         sizer_fn=sizer_fn,
         sizer_call=sizer_call,
         scratch_bytes=int(scratch_bytes or 0),
-        run_call=call(False) if not pool.calls else "",
-        bench_call=call(True) if not pool.calls else "",
+        run_call=call(False) if not pool.calls and not pool.init_status_only else "",
+        bench_call=call(True) if not pool.calls and not pool.init_status_only else "",
         checks=checks,
         size_queries=size_queries,
         fault_kind=fault.kind if fault else None,
@@ -167,8 +168,11 @@ def plan_harness(pool: ArgumentPool, *, kernel_fn: str, sizer_fn: Optional[str],
         prototype_from=pool.prototype_from or "",
         void_return=kernel.returns.strip() == "void",
         run_calls=[call(False, overrides)
-                   for overrides in pool.calls or (({},) if pool.post_call.strip() or pool.cleanup.strip() else ())],
+                   for overrides in (pool.calls or (({},) if (pool.post_call.strip() or pool.cleanup.strip())
+                                                     and not pool.return_into.strip() else ()))
+                   if not pool.init_status_only],
         outputs=tuple(pool.outputs),
+        slot_mode=bool(pool.outputs or pool.init_status_only),
         return_into=pool.return_into.strip(),
     )
 

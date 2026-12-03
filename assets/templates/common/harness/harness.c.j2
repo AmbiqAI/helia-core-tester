@@ -64,14 +64,15 @@ static {{ lib.require("context") }} {{ name }}_ctx;
 {% endfor %}
 {% endfor %}
 
-{% if harness.outputs %}
+{% if harness.slot_mode %}
 {% for slot in harness.outputs %}
 #define {{ slot.name|upper }}_OUTPUT_SIZE ({{ slot.count }})
-{% if slot.count > 0 %}
-{{ helia_guard_declare(slot.ctype or output_dtype, slot.name ~ "_output", slot.name|upper ~ "_OUTPUT_SIZE") }}
+{% set capacity = slot.count if slot.capacity is none else slot.capacity %}
+{% if capacity > 0 %}
+{{ helia_guard_declare(slot.ctype or output_dtype, slot.name ~ "_output", slot.name|upper ~ "_OUTPUT_SIZE" if slot.capacity is none else capacity) }}
 {% if expected_status | default(lib.status.success) != lib.status.success %}
 // the output as the first of two calls left it
-{{ helia_guard_declare(slot.ctype or output_dtype, slot.name ~ "_first_call", slot.name|upper ~ "_OUTPUT_SIZE") }}
+{{ helia_guard_declare(slot.ctype or output_dtype, slot.name ~ "_first_call", slot.name|upper ~ "_OUTPUT_SIZE" if slot.capacity is none else capacity) }}
 {% endif %}
 {% else %}
 // zero-extent slice: storage only, nothing is compared
@@ -172,15 +173,15 @@ static {{ lib.require("context") }} {{ name }}_ctx;
 {% endmacro %}
 int32_t {{ name }}_run(
     {% for local, ctype, array in harness.inputs %}
-    const {{ ctype or input_dtype }}* __restrict {{ local }}{{ "," if not (loop.last and harness.outputs) }}
+    const {{ ctype or input_dtype }}* __restrict {{ local }}{{ "," if not (loop.last and harness.slot_mode) }}
     {% endfor %}
-    {% if not harness.outputs %}
+    {% if not harness.slot_mode %}
     {{ output_dtype }}* __restrict output{{ "," if pool.run_params }}
     {% endif %}
     {% for local, ctype in pool.run_params %}
     {{ ctype }} {{ local }}{{ "," if not loop.last }}
     {% endfor %}
-    {% if harness.outputs and not harness.inputs and not pool.run_params %}
+    {% if harness.slot_mode and not harness.inputs and not pool.run_params %}
     void
     {% endif %}
 ) {
@@ -188,10 +189,15 @@ int32_t {{ name }}_run(
     {% if pool.pre_call %}
 {{ pool.pre_call }}
     {% endif %}
-    {% if harness.run_calls and harness.void_return %}
+    {% if pool.init_status_only %}
+    return {{ lib.status.success }};
+    {% elif harness.run_calls and harness.void_return %}
     {% for call in harness.run_calls %}
     {{ call }};
     {% endfor %}
+    {% if pool.post_call %}
+{{ pool.post_call }}
+    {% endif %}
     return {{ lib.status.success }};
     {% elif harness.run_calls %}
     {{ lib.status.type }} kernel_status = {{ lib.status.success }};
@@ -213,6 +219,9 @@ int32_t {{ name }}_run(
     return kernel_status;
     {% elif harness.return_into %}
     {{ harness.return_into }} = {{ harness.run_call }};
+    {% if pool.post_call %}
+{{ pool.post_call }}
+    {% endif %}
     return {{ lib.status.success }};
     {% elif harness.void_return %}
     {{ harness.run_call }};
@@ -285,11 +294,12 @@ int32_t {{ name }}_test_case_run(void)
     {% if pool.test_prologue %}
 {{ pool.test_prologue }}
     {% endif %}
-    {% if harness.outputs %}
+    {% if harness.slot_mode %}
     {% for slot in harness.outputs %}
-    {% if slot.count > 0 and expected_status | default(lib.status.success) != lib.status.success %}
+    {% set capacity = slot.count if slot.capacity is none else slot.capacity %}
+    {% if capacity > 0 and expected_status | default(lib.status.success) != lib.status.success %}
     HELIA_GUARD_ARM({{ slot.name }}_output, true /* written under {{ expected_status }}: poison */);
-    {% elif slot.count > 0 %}
+    {% elif capacity > 0 %}
     HELIA_GUARD_ARM({{ slot.name }}_output, false /* real output, not scratch: don't poison */);
     {% else %}
     HELIA_GUARD_ARM({{ slot.name }}_output, true /* zero-extent slice must not be written: poison */);
@@ -308,9 +318,9 @@ int32_t {{ name }}_test_case_run(void)
     {% else %}
     HELIA_GUARD_ARM({{ name }}_output, false /* real output, not scratch: don't poison */);
     {% endif %}
-    int32_t status = {{ name }}_run({% for local, ctype, array in harness.inputs %}{{ array }}{{ ", " if not (loop.last and harness.outputs) }}{% endfor %}{% if not harness.outputs %}{{ name }}_output{% endif %});
+    int32_t status = {{ name }}_run({% for local, ctype, array in harness.inputs %}{{ array }}{{ ", " if not (loop.last and harness.slot_mode) }}{% endfor %}{% if not harness.slot_mode %}{{ name }}_output{% endif %});
     int failures = 0;
-    {% if harness.outputs and expected_status | default(lib.status.success) != lib.status.success %}
+    {% if harness.outputs and expected_status | default(lib.status.success) != lib.status.success and not pool.init_status_only %}
     // Outputs compared under {{ expected_status }}: call again over a second poison; every byte must be the
     // same after both calls, so an unwritten or unstable byte fails even where the golden was recorded from it.
     {% for slot in harness.outputs %}
@@ -324,7 +334,12 @@ int32_t {{ name }}_test_case_run(void)
     }
     {% for slot in harness.outputs %}
     HELIA_GUARD_CHECK({{ slot.name }}_first_call, "{{ label }} {{ slot.name }} first call", failures);
+    {% if slot.capacity is none %}
     HELIA_GUARD_CHECK_SAME({{ slot.name }}_output, {{ slot.name }}_first_call, "{{ label }} {{ slot.name }} output", failures);
+    {% else %}
+    helia_guard_check_same("{{ label }} {{ slot.name }} output", {{ slot.name }}_first_call, {{ slot.name }}_output,
+                           (size_t){{ slot.name|upper }}_OUTPUT_SIZE * sizeof({{ slot.name }}_output[0]), &failures);
+    {% endif %}
     {% endfor %}
     {% endif %}
     {% for result_var, call, fn, expected in harness.checks %}
@@ -343,21 +358,23 @@ int32_t {{ name }}_test_case_run(void)
     HELIA_GUARD_CHECK({{ buffer.name }}, "{{ label }} {{ buffer.label }}", failures);
     {% endfor %}
     {% endfor %}
+    {% if harness.slot_mode %}
     {% for slot in harness.outputs %}
     HELIA_GUARD_CHECK({{ slot.name }}_output, "{{ label }} {{ slot.name }} output", failures);
-    {% if slot.count == 0 %}
+    {% if slot.count == 0 and (slot.capacity is none or slot.capacity == 0) %}
     HELIA_GUARD_CHECK_UNTOUCHED({{ slot.name }}_output, "{{ label }} {{ slot.name }} output", failures);
     {% endif %}
+    {% endfor %}
     {% else %}
     HELIA_GUARD_CHECK({{ name }}_output, "{{ label }} output", failures);
     {% if pool.output_untouched %}
     HELIA_GUARD_CHECK_UNTOUCHED({{ name }}_output, "{{ label }} output", failures);
     {% endif %}
-    {% endfor %}
+    {% endif %}
     {% if pool.extra_checks %}
 {{ pool.extra_checks }}
     {% endif %}
-    {% if harness.outputs %}
+    {% if harness.slot_mode %}
     {% if expected_status | default(lib.status.success) != lib.status.success %}
     HELIA_VALIDATE_EXPECTED_STATUS(
         "{{ label }}",
@@ -368,6 +385,7 @@ int32_t {{ name }}_test_case_run(void)
     HELIA_VALIDATE_STATUS("{{ label }}", status);
     {% endif %}
 
+    {% if not pool.init_status_only %}
     {% for slot in harness.outputs %}
     {% if slot.ctype %}
     {% set slot_suffix = "" if slot.ctype in ("float64_t", "double") else "f" %}
@@ -388,6 +406,7 @@ int32_t {{ name }}_test_case_run(void)
         failures
     );
     {% endfor %}
+    {% endif %}
     {% elif autovectorize_declines %}
 #if {{ autovectorize_declines_if }}
     HELIA_GUARD_CHECK_UNTOUCHED({{ name }}_output, "{{ label }} output", failures);

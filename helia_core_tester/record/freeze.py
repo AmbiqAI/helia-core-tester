@@ -41,6 +41,7 @@ C_TYPES: Dict[str, str] = {
     "int16_t": "int16", "q15_t": "int16",
     "uint16_t": "uint16",
     "int32_t": "int32", "q31_t": "int32",
+    "int": "int32",
     "uint32_t": "uint32",
     "int64_t": "int64", "q63_t": "int64",
     "uint64_t": "uint64",
