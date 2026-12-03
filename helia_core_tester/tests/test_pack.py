@@ -2186,6 +2186,7 @@ _PID_15 = _module(
     "    init = 'arm_pid_init_q15' if form != 'init_void' else 'arm_pid_init_void_q15'\n"
     "    inst = Instance(init=init, args={'fail': int(form in ('init_error', 'init_error_empty'))}, seed=seed, expected_status=expected)\n"
     "    if form == 'fields': inst = Instance(args={'state': state, 'acc': 7, 'counter': 9}, seed=seed)\n"
+    "    if form == 'fields_unseeded': inst = Instance(args={'state': state, 'acc': 7, 'counter': 9})\n"
     "    if form == 'init_missing': inst = Instance(args={'state': state, 'acc': 7, 'counter': 9}, expected_status='DSP_ARG')\n"
     "    if form == 'bad_status': inst = Instance(init=init, args={'fail': 0}, expected_status='DSP_OK')\n"
     "    outputs = {'S.state': 3, 'S.acc': 1, 'S.counter': 1}\n"
@@ -2302,6 +2303,29 @@ def test_field_by_field_inline_array_initialisation(monkeypatch, tmp_path):
     assert "memcpy(case_a_S.state, case_a_S_state_seed" in source
     result = _host_run(tmp_path, case_dir, "-DHCT_RECORD",
                        env={**os.environ, CAPTURE_ENV: str(tmp_path / "capture.hctr")})
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_field_by_field_scalar_state_is_restored_on_each_call(monkeypatch, tmp_path):
+    import os
+    from helia_core_tester.record.capture import read_capture
+    from helia_core_tester.record.freeze import rewrite_golden
+    from helia_core_tester.record.runner import CAPTURE_ENV
+
+    case_dir = _pid_fixture(monkeypatch, tmp_path, params={"form": "fields_unseeded"})
+    path = case_dir / "case_a_pack.c"
+    source = path.read_text()
+    assert "case_a_S.acc = 7;" in source
+    assert "case_a_S.counter = 9;" in source
+    capture = tmp_path / "capture.hctr"
+    result = _host_run(tmp_path, case_dir, "-DHCT_RECORD", env={**os.environ, CAPTURE_ENV: str(capture)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    for tensor in read_capture(capture).tensors:
+        rewrite_golden(case_dir, tensor)
+    path.write_text(source.replace("int32_t failures = case_a_test_case_run();",
+                                   "int32_t failures = case_a_test_case_run();\n"
+                                   "    failures += case_a_test_case_run();"))
+    result = _host_run(tmp_path, case_dir)
     assert result.returncode == 0, result.stdout + result.stderr
 
 

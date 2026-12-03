@@ -597,7 +597,11 @@ class PackCaseGenerator(OperationBase):
                         and element_type(field_decl.c_type) not in contracts.enums):
                     raise PackError(f"{where}: field {field_name} is {field_decl.c_type}{field_decl.extent}, which "
                                     "a field-by-field instance cannot set; give the instance an init")
-                init_values[f".{field_name}"] = argument(field_name, field_decl.c_type, instance.args[field_name])
+                value = argument(field_name, field_decl.c_type, instance.args[field_name])
+                init_values[f".{field_name}"] = value
+                if (param.direction in ("out", "in,out") and "const" not in param.c_type.split("*")[0].split()
+                        and not is_pointer(field_decl.c_type) and "const" not in field_decl.c_type.split()):
+                    pre_call.append(f"    {variable}.{field_name} = {value};")
             source.append(Declaration(variable, struct.name, init="{ " + ", ".join(
                 f"{key} = {value}" for key, value in init_values.items()) + " }", storage="static"))
         fields = {f.name: f for f in struct.fields}
