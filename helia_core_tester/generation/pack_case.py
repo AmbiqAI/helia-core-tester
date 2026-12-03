@@ -16,10 +16,10 @@ import numpy as np
 from helia_core_tester.generation.ops._shared.base import OperationBase
 from helia_core_tester.pack import Buffer, Case, CaseSpec, Instance, Output, PackError, Param
 from helia_core_tester.generation.utils.template_context import TemplateContextBuilder
-from helia_core_tester.pack.descriptors import (DOUBLE_ELEMENTS, FLOAT_SCALARS, INT_SCALARS, INTEGER_SCALARS,
+from helia_core_tester.pack.descriptors import (DOUBLE_ELEMENTS, FLOAT_ELEMENTS, FLOAT_SCALARS, INT_SCALARS, INTEGER_SCALARS,
                                                 RETURN_OUTPUT,
-                                                case_outputs, element_type, is_pointer, signature_problem,
-                                                struct_field_outputs, struct_type, value_return)
+                                                case_outputs, element_type, inout_pointers, is_pointer,
+                                                signature_problem, struct_field_outputs, struct_type, value_return)
 
 STEM = "pack"
 # Beside a case whose golden is a placeholder for the recorded one: there is no hct reference to compare with.
@@ -226,17 +226,48 @@ class PackCaseGenerator(OperationBase):
             self.init_error = None
         inouts = [p for p in params if p.pointer and p.direction == "in,out" and p.name not in structs]
         counts = spec.output_counts(name, allow_empty=self.init_error is not None)
-        if not isinstance(spec.output_capacities, Mapping) or not set(spec.output_capacities) <= set(counts):
+        init_output_names = set()
+        skipped_instance_outputs = {}
+        if self.init_error:
+            instance = spec.instances[self.init_error[0]]
+            if isinstance(instance.args, Mapping) and instance.init:
+                init_output_names = {f"{self.init_error[0]}.{value.field if value.field is not None else arg}"
+                                     for arg, value in instance.args.items() if isinstance(value, Output)}
+            for param in params:
+                instance = spec.instances.get(param.name)
+                if not isinstance(instance, Instance) or not isinstance(instance.args, Mapping):
+                    continue
+                struct = struct_type(param.c_type, types)
+                for arg, value in instance.args.items():
+                    if not isinstance(value, Output):
+                        continue
+                    field_name = value.field if value.field is not None else arg
+                    field = next((f for f in struct.fields if f.name == field_name and is_pointer(f.c_type)), None)
+                    if field is not None:
+                        skipped_instance_outputs[f"{param.name}.{field_name}"] = element_type(field.c_type)
+        if (not isinstance(spec.output_capacities, Mapping)
+                or not set(spec.output_capacities) <= set(counts) | init_output_names):
             raise PackError(f"{name}: output_capacities must map output names to allocation counts")
         required = {p.name for p in outputs}
         fields = dict(struct_field_outputs(function, types))
-        if not (set() if self.init_error else required) <= set(counts) <= required | {p.name for p in inouts} | set(fields):
+        if not (set() if self.init_error else required) <= set(counts) <= (required | {p.name for p in inouts}
+                                                                           | set(fields) | set(skipped_instance_outputs)):
             raise PackError(f"{name}: outputs {sorted(counts)} must be exactly {entry}'s output pointers "
                             f"({', '.join(p.name for p in outputs) or 'none'}), and may add its in,out pointers "
                             f"({', '.join(p.name for p in inouts) or 'none'})")
         outputs = [p for p in outputs if p.name in counts]
         outputs += [p for p in inouts if p.name in counts]
         outputs += [Param(k, v, "out", True, v) for k, v in fields.items() if k in counts]
+        selected = {p.name for p in outputs}
+        outputs += [Param(k, v, "out", True, v) for k, v in skipped_instance_outputs.items()
+                    if k in counts and k not in selected]
+        if not case_outputs(function, types) and not inout_pointers(function, types):
+            suite = self.desc["suite"]
+            for output in outputs:
+                field_suite = "float" if output.element in FLOAT_ELEMENTS else "int"
+                if output.name in fields and field_suite != suite:
+                    raise PackError(f"{name}: field {output.name} belongs to {field_suite} suite, "
+                                    f"but {entry}'s descriptor belongs to {suite} suite")
         slot_names = [p.name.replace(".", "_") for p in outputs]
         if len(set(slot_names)) != len(slot_names):
             raise PackError(f"{name}: output names collide after struct fields are rendered as C identifiers")
@@ -364,7 +395,7 @@ class PackCaseGenerator(OperationBase):
         source: list = []
         for p in sorted(params, key=lambda p: p.name != (self.init_error[0] if self.init_error else "")):
             if p.name in instances:
-                self._render_instance(p, instances[p.name], counts, header, source, guarded, pre_call, arm,
+                self._render_instance(p, instances[p.name], counts, capacities, header, source, guarded, pre_call, arm,
                                       check, values)
         for p in params:
             if not (p.pointer and p.direction == "in,out") or p.name in instances:
@@ -460,7 +491,8 @@ class PackCaseGenerator(OperationBase):
             label=entry, operator=str(self.desc["operator"]), sidecar=False,
         )
 
-    def _render_instance(self, param: Param, instance: Any, counts: Mapping[str, Any], header: list, source: list,
+    def _render_instance(self, param: Param, instance: Any, counts: Mapping[str, Any],
+                         capacities: Mapping[str, int], header: list, source: list,
                          guarded: list, pre_call: list, arm: list, check: list, values: Dict[str, str]) -> None:
         """Declare a struct operand and initialise it: through its init function, or field by field."""
         from helia_core_tester.contract.render import load_current_contracts
@@ -501,6 +533,23 @@ class PackCaseGenerator(OperationBase):
                     raise PackError(f"{where}: Output() of {arg} ({c_type}) must be a writable pointer to the "
                                     f"element of field {field} ({field_decl.c_type})")
                 label = f"{param.name}.{field}"
+                if self.init_error and self.init_error[0] == param.name and instance.init is not None:
+                    if label not in capacities:
+                        raise PackError(f"{where}: init argument {arg} is Output(), so {label!r} needs an explicit capacity")
+                    capacity = capacities[label]
+                    if isinstance(capacity, bool) or not isinstance(capacity, (int, np.integer)) or capacity < 0:
+                        raise PackError(f"{where}: init argument {arg} has invalid output capacity {capacity!r}")
+                    if label not in counts:
+                        if label in used_outputs:
+                            raise PackError(f"{where}: multiple Output() arguments name {label!r}")
+                        buffer = f"{name}_{param.name}_{field}_output"
+                        guarded.append(GuardedBuffer(buffer, element, str(max(int(capacity), 1)), label=label))
+                        arm.append(f"    HELIA_GUARD_ARM({buffer}, {'false' if capacity else 'true'});")
+                        check.append(f'    HELIA_GUARD_CHECK({buffer}, "{entry} {label}", failures);')
+                        if not capacity:
+                            check.append(f'    HELIA_GUARD_CHECK_UNTOUCHED({buffer}, "{entry} {label}", failures);')
+                        used_outputs.add(label)
+                        return buffer
                 if label not in counts:
                     raise PackError(f"{where}: {arg} is Output(), so outputs must give {label!r} its element count")
                 used_outputs.add(label)

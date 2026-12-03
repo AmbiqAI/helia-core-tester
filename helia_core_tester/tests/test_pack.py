@@ -2220,6 +2220,21 @@ q15_t arm_pid_step_q15(pid_instance *s) { arm_pid_reset_q15(s); return s->acc; }
 '''
 
 
+def test_struct_only_output_must_match_descriptor_suite(monkeypatch, tmp_path):
+    import sys
+
+    this = sys.modules[__name__]
+    monkeypatch.setattr(this, "_TYPES", _TYPES + [("mixed_state", [("integer", "q15_t"), ("real", "float32_t")])])
+    monkeypatch.setattr(this, "_FUNCTIONS", _FUNCTIONS + [
+        ("arm_mixed_state", [("in,out", "S", "mixed_state *")]),
+    ])
+    module = _module("    from helia_core_tester.pack import Instance\n"
+                     "    return CaseSpec(arrays={}, instances={'S': Instance(args={'integer': 1, 'real': 1.0})},\n"
+                     "                    outputs={'S.integer': 1})\n")
+    with pytest.raises(PackError, match=r"case_a:.*S.integer.*int.*float"):
+        _render(monkeypatch, tmp_path, module=module, entry="arm_mixed_state")
+
+
 def _pid_fixture(monkeypatch, tmp_path, *, entry="arm_pid_reset_q15", **fields):
     from helia_core_tester.generation.test_ops import generate_test
 
@@ -2348,6 +2363,111 @@ def test_expected_init_error_is_recorded_without_calling_entry(monkeypatch, tmp_
     assert [(s.status, s.expected) for s in data.statuses] == [(-1, -1)]
     assert not data.tensors
     assert _host_run(tmp_path, case_dir, "-DINIT_UNEXPECTED_OK").returncode != 0
+
+
+def _init_output_fixture(monkeypatch, tmp_path, capacity, *, include_entry=True, init_count=None, second=False):
+    import sys
+
+    this = sys.modules[__name__]
+    monkeypatch.setattr(this, "_TYPES", _TYPES + [("output_instance", [("data", "q15_t *")])])
+    monkeypatch.setattr(this, "_FUNCTIONS", _FUNCTIONS + [
+        ("arm_output_init", [("in,out", "S", "output_instance *"), ("out", "buffer", "q15_t *")]),
+        ("arm_output_entry", [("in,out", "S", "output_instance *")] +
+                             ([("in,out", "T", "output_instance *")] if second else []) +
+                             [("out", "pDst", "q15_t *")]),
+    ])
+    monkeypatch.setattr(this, "_RETURNS", {**_RETURNS, "arm_output_init": "dsp_status"})
+    monkeypatch.setattr(this, "_KERNELS", '''
+#include "dsp.h"
+#include <stdlib.h>
+dsp_status arm_output_init(output_instance *s, q15_t *buffer) {
+    s->data = buffer;
+#ifdef OVERRUN_INIT
+    buffer[2] = 9;
+#else
+    buffer[0] = 9;
+#endif
+    return DSP_ARG;
+}
+''' + ("void arm_output_entry(output_instance *s, output_instance *t, q15_t *pDst) "
+       "{ (void)s; (void)t; (void)pDst; abort(); }\n" if second else
+       "void arm_output_entry(output_instance *s, q15_t *pDst) { (void)s; (void)pDst; abort(); }\n"))
+    outputs = {"pDst": 3} if include_entry else {}
+    if init_count is not None:
+        outputs["S.data"] = init_count
+    if second:
+        outputs["T.data"] = 2
+    module = _module("    from helia_core_tester.pack import Instance, Output\n"
+                     "    return CaseSpec(arrays={}, instances={'S': Instance(init='arm_output_init',\n"
+                     "                    args={'buffer': Output('data')}, expected_status='DSP_ARG')"
+                     + (", 'T': Instance(args={'data': Output()})" if second else "") + "},\n"
+                     f"                    outputs={outputs!r},\n"
+                     f"                    output_capacities={capacity!r})\n")
+    profile = _library(tmp_path, descriptors={"BasicMath/a.yaml": _doc("case_a", "arm_output_entry")},
+                       modules={"basic": module})
+    header = tmp_path / "Include" / "dsp.h"
+    header.write_text("#ifndef DSP_H\n#define DSP_H\n" + _TYPEDEFS +
+                      "typedef enum { DSP_OK = 0, DSP_ARG = -1, DSP_LEN = -2 } dsp_status;\n" +
+                      header.read_text() + "#endif\n")
+    _use(monkeypatch, profile)
+    from helia_core_tester.generation.io.descriptors import load_all_descriptors
+    from helia_core_tester.generation.test_ops import generate_test
+    (case,), _ = load_case_descriptors(load_all_descriptors)
+    generate_test(case, str(tmp_path / "out"), seed=5, cpu="cortex-m55", golden="record",
+                  kernel_numerics="bounded")
+    return tmp_path / "out" / "BasicMath" / "case_a"
+
+
+@pytest.mark.parametrize("init_count", [None, 2])
+def test_failing_init_output_needs_explicit_capacity(monkeypatch, tmp_path, init_count):
+    with pytest.raises(PackError, match=r"case_a:.*buffer.*capacity"):
+        _init_output_fixture(monkeypatch, tmp_path, {}, init_count=init_count)
+
+
+@pytest.mark.parametrize("init_count", [None, 2])
+def test_failing_init_and_entry_outputs_are_guarded_but_unrecorded(monkeypatch, tmp_path, init_count):
+    import os
+    from helia_core_tester.record.capture import read_capture
+    from helia_core_tester.record.runner import CAPTURE_ENV
+
+    case_dir = _init_output_fixture(monkeypatch, tmp_path, {"S.data": 2, "pDst": 4}, init_count=init_count)
+    source = (case_dir / "case_a_pack.c").read_text()
+    assert "HELIA_GUARD_CHECK(case_a_S_data_output" in source
+    assert "HELIA_GUARD_CHECK(case_a_pDst_output" in source
+    assert "arm_output_entry(" not in source
+    assert "_expected_output" not in (case_dir / "includes" / "case_a_pack.h").read_text()
+    capture = tmp_path / "capture.hctr"
+    result = _host_run(tmp_path, case_dir, "-DHCT_RECORD", env={**os.environ, CAPTURE_ENV: str(capture)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    data = read_capture(capture)
+    assert [(s.status, s.expected) for s in data.statuses] == [(-1, -1)]
+    assert not data.tensors
+    assert _host_run(tmp_path, case_dir, "-DOVERRUN_INIT").returncode != 0
+
+
+@pytest.mark.parametrize("capacity", [-1, True, 1.5])
+def test_failing_init_output_rejects_bad_capacity(monkeypatch, tmp_path, capacity):
+    with pytest.raises(PackError, match=r"case_a:.*buffer.*capacity"):
+        _init_output_fixture(monkeypatch, tmp_path, {"S.data": capacity})
+
+
+def test_failing_init_zero_capacity_detects_write(monkeypatch, tmp_path):
+    case_dir = _init_output_fixture(monkeypatch, tmp_path, {"S.data": 0}, include_entry=False)
+    assert _host_run(tmp_path, case_dir).returncode != 0
+
+
+def test_failing_init_skips_field_by_field_instance_output(monkeypatch, tmp_path):
+    import os
+    from helia_core_tester.record.capture import read_capture
+    from helia_core_tester.record.runner import CAPTURE_ENV
+
+    case_dir = _init_output_fixture(monkeypatch, tmp_path, {"S.data": 2}, second=True)
+    source = (case_dir / "case_a_pack.c").read_text()
+    assert "HELIA_GUARD_CHECK(case_a_T_data_output" in source
+    capture = tmp_path / "capture.hctr"
+    result = _host_run(tmp_path, case_dir, "-DHCT_RECORD", env={**os.environ, CAPTURE_ENV: str(capture)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not read_capture(capture).tensors
 
 
 def _capacity_fixture(monkeypatch, tmp_path, *, capacity=None):

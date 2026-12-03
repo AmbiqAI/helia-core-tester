@@ -46,6 +46,11 @@ uses an integer tolerance. These outputs are copied to ordinary golden slots aft
 their comparison counts. Guards protect the allocation boundary; the un-compared tail is writable.
 ``Instance.expected_status`` names an error from its status-returning init: the harness records and
 checks that status without calling the entry or recording its skipped outputs.
+For example, ``Instance(init="init", args={"data": Output()}, expected_status="BAD")``
+requires ``output_capacities={"S.data": 8}`` even if ``S.data`` has no comparison count.
+The initializer's buffer and declared entry outputs remain guarded but are not recorded or compared.
+For a struct-only entry, selected value fields must all match the descriptor suite's float or
+integer class; for example, an integer field cannot be selected when a float field sets the suite.
 
 The version is MAJOR.MINOR. hct runs a pack whose major is its own and whose minor is not newer; a
 breaking change bumps the major.
