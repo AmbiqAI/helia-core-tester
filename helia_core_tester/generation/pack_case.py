@@ -19,7 +19,7 @@ from helia_core_tester.generation.utils.template_context import TemplateContextB
 from helia_core_tester.pack.descriptors import (DOUBLE_ELEMENTS, FLOAT_SCALARS, INT_SCALARS, INTEGER_SCALARS,
                                                 RETURN_OUTPUT,
                                                 case_outputs, element_type, is_pointer, signature_problem,
-                                                struct_type, value_return)
+                                                struct_field_outputs, struct_type, value_return)
 
 STEM = "pack"
 # Beside a case whose golden is a placeholder for the recorded one: there is no hct reference to compare with.
@@ -32,6 +32,7 @@ ELEMENT_NUMPY: Dict[str, Any] = {
     "q63_t": np.int64, "int64_t": np.int64,
     "float32_t": np.float32, "float": np.float32, "float16_t": np.float16,
     "float64_t": np.float64, "double": np.float64,
+    "int": np.int32,
 }
 # By-value types: the element types and `int`, which is never an array element.
 SCALAR_NUMPY: Dict[str, Any] = {**ELEMENT_NUMPY, "int": np.int32}
@@ -206,14 +207,39 @@ class PackCaseGenerator(OperationBase):
         if not isinstance(spec.instances, Mapping) or set(spec.instances) != structs:
             raise PackError(f"{name}: instances {sorted(spec.instances) if isinstance(spec.instances, Mapping) else spec.instances!r} "
                             f"must be exactly {entry}'s struct operands {sorted(structs)}")
+        status = current_harness().status
+        init_errors = [(key, instance.expected_status) for key, instance in spec.instances.items()
+                       if isinstance(instance, Instance) and instance.expected_status is not None]
+        if len(init_errors) > 1:
+            raise PackError(f"{name}: only one instance can expect an init error")
+        if init_errors:
+            key, expected = init_errors[0]
+            if self.desc.get("expected_status") is not None or self.desc.get("status_outputs") is not None:
+                raise PackError(f"{name}: an expected init error cannot be combined with entry status expectations")
+            if not isinstance(expected, str) or expected == status.success or expected not in dict(status.codes):
+                raise PackError(f"{name}: instance {key} expected_status {expected!r} must be an error status")
+            enum = contracts.enums.get(status.type)
+            if enum is not None and enum.value_of(expected) is None:
+                raise PackError(f"{name}: instance {key} expected_status {expected!r} is not an enumerator of {status.type}")
+            self.init_error = (key, expected)
+        else:
+            self.init_error = None
         inouts = [p for p in params if p.pointer and p.direction == "in,out" and p.name not in structs]
-        counts = spec.output_counts(name)
+        counts = spec.output_counts(name, allow_empty=self.init_error is not None)
+        if not isinstance(spec.output_capacities, Mapping) or not set(spec.output_capacities) <= set(counts):
+            raise PackError(f"{name}: output_capacities must map output names to allocation counts")
         required = {p.name for p in outputs}
-        if not required <= set(counts) <= required | {p.name for p in inouts}:
+        fields = dict(struct_field_outputs(function, types))
+        if not (set() if self.init_error else required) <= set(counts) <= required | {p.name for p in inouts} | set(fields):
             raise PackError(f"{name}: outputs {sorted(counts)} must be exactly {entry}'s output pointers "
                             f"({', '.join(p.name for p in outputs) or 'none'}), and may add its in,out pointers "
                             f"({', '.join(p.name for p in inouts) or 'none'})")
+        outputs = [p for p in outputs if p.name in counts]
         outputs += [p for p in inouts if p.name in counts]
+        outputs += [Param(k, v, "out", True, v) for k, v in fields.items() if k in counts]
+        slot_names = [p.name.replace(".", "_") for p in outputs]
+        if len(set(slot_names)) != len(slot_names):
+            raise PackError(f"{name}: output names collide after struct fields are rendered as C identifiers")
         compared_under_status = self.desc.get("status_outputs") == "compared"
         if compared_under_status and self.desc.get("expected_status") in (None, current_harness().status.success):
             raise PackError(f"{name}: status_outputs compared needs an error expected_status")
@@ -223,9 +249,18 @@ class PackCaseGenerator(OperationBase):
             value = counts[output.name]
             if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or int(value) < 0:
                 raise PackError(f"{name}: output_count {value!r} of {output.name} is not a non-negative integer")
+            capacity = spec.output_capacities.get(output.name, value)
+            if (isinstance(capacity, bool) or not isinstance(capacity, (int, np.integer))
+                    or capacity < value):
+                raise PackError(f"{name}: output capacity {capacity!r} of {output.name} must be an integer "
+                                f"at least output_count {value}")
             if output.name == RETURN_OUTPUT and int(value) != 1:
                 raise PackError(f"{name}: {entry} returns one {output.element}, so output_count of "
                                 f"{RETURN_OUTPUT} is 1, not {value}")
+            if output.name == RETURN_OUTPUT and int(capacity) != 1:
+                raise PackError(f"{name}: returned value {RETURN_OUTPUT} has capacity 1")
+            if output.name in fields and int(capacity) != int(value):
+                raise PackError(f"{name}: field {output.name} cannot override its output slot capacity")
             if compared_under_status and int(value) == 0:
                 raise PackError(f"{name}: {output.name} has output_count 0, so it must stay untouched, but "
                                 f"status_outputs compared compares it under {self.desc['expected_status']}")
@@ -240,6 +275,8 @@ class PackCaseGenerator(OperationBase):
         goldens: Dict[str, np.ndarray] = {}
         for output in outputs:
             count, out_dtype = int(counts[output.name]), ELEMENT_NUMPY[output.element]
+            if self.init_error:
+                continue
             raw = spec.golden_of(output.name)
             if raw is None:
                 if self.golden != "record":
@@ -259,7 +296,7 @@ class PackCaseGenerator(OperationBase):
             (output_dir / f"{name}{PLACEHOLDER_SUFFIX}").write_text("", encoding="utf-8")
         if len(outputs) > 1 or returned is not None or inouts or structs or compared_under_status:
             self._render_slots(output_dir, function, params, arrays, outputs, counts, goldens, values,
-                               dict(spec.instances))
+                               dict(spec.instances), spec.output_capacities)
             return
         output = outputs[0]
         out_dtype = ELEMENT_NUMPY[output.element]
@@ -282,7 +319,10 @@ class PackCaseGenerator(OperationBase):
             inputs=tuple(HarnessInput(p.name, f"arg_{p.name}", f"{name}_{p.name}", ctype=p.element)
                          for p in params if p.name in arrays),
             benchmark=False, scratch_buffer=False,
-            output_capacity=None if count > 0 else "1", output_poison=count == 0, output_untouched=count == 0,
+            output_capacity=(str(max(int(spec.output_capacities[output.name]), 1))
+                             if output.name in spec.output_capacities else (None if count > 0 else "1")),
+            output_poison=count == 0 and spec.output_capacities.get(output.name, 0) == 0,
+            output_untouched=count == 0 and spec.output_capacities.get(output.name, 0) == 0,
         )
         input_elements = [p.element for p in params if p.name in arrays]
         context: Dict[str, Any] = {
@@ -302,13 +342,14 @@ class PackCaseGenerator(OperationBase):
 
     def _render_slots(self, output_dir: Path, function: Any, params: tuple[Param, ...], arrays: Dict[str, np.ndarray],
                       outputs: list, counts: Mapping[str, Any], goldens: Mapping[str, np.ndarray],
-                      values: Dict[str, str], instances: Mapping[str, Any]) -> None:
+                      values: Dict[str, str], instances: Mapping[str, Any],
+                      capacities: Mapping[str, int]) -> None:
         """Several outputs: one harness slot per output pointer, each with its own type and comparison."""
         from helia_core_tester.generation.harness import (ArgumentPool, ArrayLiteral, Declaration, GuardedBuffer,
-                                                          HarnessInput, OutputSlot)
+                                                          HarnessInput, OutputSlot, StaticAssert)
         from helia_core_tester.generation.io.dtypes import default_comparison_for_dtype
         from helia_core_tester.contract.render import load_current_contracts
-        from helia_core_tester.pack.descriptors import ELEMENT_DTYPES, primary_output
+        from helia_core_tester.pack.descriptors import FIELD_ELEMENT_DTYPES, primary_output
 
         name, entry = self.desc["name"], self.desc["entry"]
         builder = TemplateContextBuilder()
@@ -319,9 +360,9 @@ class PackCaseGenerator(OperationBase):
         header = [Declaration(f"{name}_{p.name}", p.element, ArrayLiteral(literal(arrays[p.name], ELEMENT_NUMPY[p.element])),
                               array=True) for p in params if p.name in arrays]
         compared = {p.name for p in outputs}
-        guarded, pre_call, arm, check = [], [], [], []
+        guarded, pre_call, post_call, arm, check = [], [], [], [], []
         source: list = []
-        for p in params:
+        for p in sorted(params, key=lambda p: p.name != (self.init_error[0] if self.init_error else "")):
             if p.name in instances:
                 self._render_instance(p, instances[p.name], counts, header, source, guarded, pre_call, arm,
                                       check, values)
@@ -330,7 +371,7 @@ class PackCaseGenerator(OperationBase):
                 continue
             size = int(arrays[p.name].size)
             buffer = f"{name}_{p.name}_output" if p.name in compared else f"{name}_{p.name}_buffer"
-            if p.name in compared and int(counts[p.name]) != size:
+            if p.name in compared and int(capacities.get(p.name, counts[p.name])) != size:
                 raise PackError(f"{name}: in,out {p.name} holds {size} element(s), but output_count is "
                                 f"{counts[p.name]}")
             if p.name not in compared:
@@ -349,18 +390,43 @@ class PackCaseGenerator(OperationBase):
         slots = []
         for output in outputs:
             slot = f"{name}_{output.name.replace('.', '_')}"
-            dtype = ELEMENT_DTYPES[output.element]
-            same = ELEMENT_DTYPES[primary_element] == dtype
+            dtype = FIELD_ELEMENT_DTYPES[output.element]
+            same = FIELD_ELEMENT_DTYPES[primary_element] == dtype
             comparison = primary_comparison if same else default_comparison_for_dtype(dtype)
+            if output.name in dict(struct_field_outputs(function, load_current_contracts().types)):
+                if output.element == "int" and not any(isinstance(item, StaticAssert) and item.condition == "sizeof(int) == 4"
+                                                        for item in source):
+                    source.append(StaticAssert("sizeof(int) == 4", "pack int fields require 32-bit int"))
+                field_name = output.name.split(".", 1)[1]
+                param_name = output.name.split(".", 1)[0]
+                struct = load_current_contracts().types[next(p.element for p in params if p.name == param_name)]
+                field = next(f for f in struct.fields if f.name == field_name)
+                count = int(counts[output.name])
+                if not field.extent and count != 1:
+                    raise PackError(f"{name}: scalar field {output.name} must have output_count 1")
+                if field.extent:
+                    extent = field.extent.strip()
+                    if not extent.startswith("[") or not extent.endswith("]") or not extent[1:-1].isdigit():
+                        raise PackError(f"{name}: field {output.name} has unsupported extent {extent!r}")
+                    if count > int(extent[1:-1]):
+                        raise PackError(f"{name}: output_count {count} of {output.name} exceeds {extent}")
+                    post_call.append(f"    memcpy({slot}_output, {name}_{param_name}.{field_name}, "
+                                     f"{count} * sizeof({slot}_output[0]));")
+                else:
+                    post_call.append(f"    {slot}_output[0] = {name}_{param_name}.{field_name};")
+                if dtype not in ("FP16", "FP32", "FP64"):
+                    comparison = default_comparison_for_dtype(dtype)
             mode = comparison["mode"].upper()
-            header.append(Declaration(f"{slot}_expected_output", output.element,
-                                      ArrayLiteral(literal(goldens[output.name], ELEMENT_NUMPY[output.element])),
-                                      array=True, comment=f"Expected {output.name} (golden)"))
+            if not self.init_error:
+                header.append(Declaration(f"{slot}_expected_output", output.element,
+                                          ArrayLiteral(literal(goldens[output.name], ELEMENT_NUMPY[output.element])),
+                                          array=True, comment=f"Expected {output.name} (golden)"))
             slots.append(OutputSlot(slot, int(counts[output.name]), ctype=output.element,
                                     mode=mode,
                                     tolerance=int(comparison["tolerance"]) if mode == "TOLERANT_INT" else None,
                                     atol=float(comparison["atol"]) if mode == "FLOAT" else None,
-                                    rtol=float(comparison["rtol"]) if mode == "FLOAT" else None))
+                                    rtol=float(comparison["rtol"]) if mode == "FLOAT" else None,
+                                    capacity=int(capacities[output.name]) if output.name in capacities else None))
             if output.name == RETURN_OUTPUT:
                 return_into = f"{slot}_output[0]"
             elif "." not in output.name:
@@ -371,7 +437,10 @@ class PackCaseGenerator(OperationBase):
                          for p in params if p.name in arrays and p.direction == "in"),
             benchmark=False, scratch_buffer=False, outputs=tuple(slots), return_into=return_into,
             guarded=tuple(guarded), pre_call="\n".join(pre_call), test_prologue="\n".join(arm),
-            extra_checks="\n".join(check), includes=("<string.h>",) if pre_call else (),
+            post_call="\n".join(post_call), extra_checks="\n".join(check),
+            includes=("<string.h>",) if pre_call or post_call else (),
+            init_status_only=self.init_error is not None,
+            value_post_call=bool(post_call),
         )
         input_elements = [p.element for p in params if p.name in arrays and p.direction == "in"]
         context: Dict[str, Any] = {
@@ -384,6 +453,8 @@ class PackCaseGenerator(OperationBase):
         }
         if self.desc.get("status_outputs") == "compared":
             context.update(expected_status=self.desc["expected_status"], status_outputs="compared")
+        if self.init_error:
+            context["expected_status"] = self.init_error[1]
         self.render_harness_case(
             output_dir, stem=STEM, context=context, pool=pool, validation_key=f"pack/{self.desc['operator']}",
             label=entry, operator=str(self.desc["operator"]), sidecar=False,
@@ -404,6 +475,12 @@ class PackCaseGenerator(OperationBase):
             raise PackError(f"{where} is {type(instance).__name__}, not an Instance")
         if not isinstance(instance.args, Mapping):
             raise PackError(f"{where}: args must map names to values")
+        if not isinstance(instance.seed, Mapping):
+            raise PackError(f"{where}: seed must map fields to values")
+        if instance.expected_status is not None and instance.init is None:
+            raise PackError(f"{where}: expected_status needs an init function")
+        if instance.init is not None and not isinstance(instance.init, str):
+            raise PackError(f"{where}: init must name a function")
         variable = f"{name}_{param.name}"
         builder = TemplateContextBuilder()
         used_outputs = set()
@@ -481,11 +558,16 @@ class PackCaseGenerator(OperationBase):
             returns = " ".join(init.returns.split())
             source.append(Declaration(variable, struct.name, storage="static"))
             if returns == "void":
+                if instance.expected_status is not None:
+                    raise PackError(f"{where}: {init.name} returns void, so its status cannot be expected")
                 pre_call.append(f"    {init.name}({call});")
             elif returns == status.type:
-                pre_call.append(f"    {{\n        {status.type} {variable}_status = {init.name}({call});\n"
-                                f"        if ({variable}_status != {status.success}) {{\n"
-                                f"            return (int32_t){variable}_status;\n        }}\n    }}")
+                if instance.expected_status is not None:
+                    pre_call.append(f"    return (int32_t){init.name}({call});")
+                else:
+                    pre_call.append(f"    {{\n        {status.type} {variable}_status = {init.name}({call});\n"
+                                    f"        if ({variable}_status != {status.success}) {{\n"
+                                    f"            return (int32_t){variable}_status;\n        }}\n    }}")
             else:
                 raise PackError(f"{where}: {init.name} returns {returns}, not void or the status type {status.type}")
         else:
@@ -495,6 +577,21 @@ class PackCaseGenerator(OperationBase):
                                 f"{sorted(fields)}")
             init_values = {}
             for field_name, field_decl in fields.items():
+                if field_decl.extent and isinstance(instance.args[field_name], np.ndarray):
+                    element = element_type(field_decl.c_type)
+                    extent = field_decl.extent.strip()
+                    array = instance.args[field_name]
+                    if (element not in ELEMENT_NUMPY or array.dtype != np.dtype(ELEMENT_NUMPY[element])
+                            or not extent.startswith("[") or not extent.endswith("]")
+                            or not extent[1:-1].isdigit() or array.size != int(extent[1:-1])):
+                        raise PackError(f"{where}: field {field_name} needs an array matching {field_decl.c_type}{extent}")
+                    flat = np.ascontiguousarray(array.reshape(-1))
+                    literal = builder.format_array_as_c_literal(flat)
+                    init_values[f".{field_name}"] = "{ " + literal + " }"
+                    seed_name = f"{variable}_{field_name}_initial"
+                    header.append(Declaration(seed_name, element, ArrayLiteral(literal), array=True))
+                    pre_call.append(f"    memcpy({variable}.{field_name}, {seed_name}, sizeof({seed_name}));")
+                    continue
                 if field_decl.extent or field_decl.c_type.count("*") > 1 or (
                         not is_pointer(field_decl.c_type) and element_type(field_decl.c_type) not in INTEGER_SCALARS | FLOAT_SCALARS | INT_SCALARS
                         and element_type(field_decl.c_type) not in contracts.enums):
@@ -503,7 +600,32 @@ class PackCaseGenerator(OperationBase):
                 init_values[f".{field_name}"] = argument(field_name, field_decl.c_type, instance.args[field_name])
             source.append(Declaration(variable, struct.name, init="{ " + ", ".join(
                 f"{key} = {value}" for key, value in init_values.items()) + " }", storage="static"))
-        unused = {key for key in counts if key.startswith(f"{param.name}.")} - used_outputs
+        fields = {f.name: f for f in struct.fields}
+        for field_name, value in instance.seed.items():
+            field_decl = fields.get(field_name)
+            if field_decl is None or is_pointer(field_decl.c_type) or "const" in field_decl.c_type.split():
+                raise PackError(f"{where}: seed field {field_name!r} must name a writable non-pointer field")
+            element = element_type(field_decl.c_type)
+            if field_decl.extent:
+                extent = field_decl.extent.strip()
+                if (not extent.startswith("[") or not extent.endswith("]") or not extent[1:-1].isdigit()
+                        or element not in ELEMENT_NUMPY):
+                    raise PackError(f"{where}: seed field {field_name} has unsupported type or extent")
+                if not isinstance(value, np.ndarray) or value.dtype != np.dtype(ELEMENT_NUMPY[element]):
+                    raise PackError(f"{where}: seed field {field_name} needs an array of {element}")
+                flat = np.ascontiguousarray(value.reshape(-1))
+                if flat.size != int(extent[1:-1]):
+                    raise PackError(f"{where}: seed field {field_name} needs {extent[1:-1]} elements, got {flat.size}")
+                seed_name = f"{variable}_{field_name}_seed"
+                header.append(Declaration(seed_name, element,
+                                          ArrayLiteral(builder.format_array_as_c_literal(flat)), array=True))
+                pre_call.append(f"    memcpy({variable}.{field_name}, {seed_name}, sizeof({seed_name}));")
+            else:
+                literal = scalar_literal(Param(field_name, field_decl.c_type, "in", False, element), value, where,
+                                         contracts.enums, self._enumerators)
+                pre_call.append(f"    {variable}.{field_name} = {literal};")
+        value_fields = {f"{param.name}.{f.name}" for f in struct.fields if not is_pointer(f.c_type)}
+        unused = {key for key in counts if key.startswith(f"{param.name}.")} - used_outputs - value_fields
         if unused:
             raise PackError(f"{where}: outputs {sorted(unused)} name no Output() argument of the instance")
         values[param.name] = f"&{variable}"

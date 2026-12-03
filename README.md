@@ -801,12 +801,16 @@ pack:
   comparison: {tolerance: 1, reason: "..."}   # optional
   ```
 
-  - The suite and dtypes come from the entry's contract types. A pack case calls an entry with exactly one output pointer, whose pointers are `in` or `out` (not `in,out`) of q7, q15, q31, int8/16/32, uint16, f32 or f16, and whose by-value parameters are 8-, 16- or 32-bit integers or floats. `pack check` refuses any other entry, as generation does.
+  - The suite and dtypes come from the entry's contract types. Pack cases support multiple outputs, in/out pointers, value returns, and contract-defined struct operands as well as scalar and array parameters. Unsupported signatures are refused by `pack check` and generation.
   - Integer outputs compare exactly, and a tolerance needs a `reason`. Float outputs use the dtype's default bounds, which `atol` and `rtol` may only tighten.
   - A load reports every problem in the pack together.
 - **Cases:** `build(case)` gets the entry's contract parameters, the descriptor's `params` and a seeded generator. It returns a `CaseSpec`: one array per input pointer, the output pointer and its element count, one value per scalar parameter, and the golden.
   - hct checks every array and scalar against the contract (the set of parameters, the element type, the range) before it writes anything.
   - A golden of `None` is recorded from the library's host reference build, so such a case needs `generate --golden record`.
+  - Pack API 1.5 supports `Instance(init=..., args=..., seed={...})`: seed scalar or inline-array fields after initialization, on every call. An inline-array seed is a NumPy array with the field's element type and full extent. Inline arrays require a decimal constant extent in the contract. Field-by-field instances can initialize them in `args`.
+  - A writable struct operand can expose a numeric scalar or inline-array field as `outputs={"S.field": count}`. Scalars use count 1; arrays compare a prefix. They use named golden arrays and work with record/freeze/replay; integer fields (including 32-bit `int`) compare exactly. This also supports void entries whose only results are struct fields.
+  - `output_capacities={"pDst": capacity}` allocates more elements than the corresponding output count compares. The tail may be written; guards check the end of the allocation. Capacity must be at least the comparison count.
+  - `Instance(expected_status="ERROR_CODE", init=...)` expects an error from that status-returning initializer. It checks and records that status, never calls the entry, and does not record skipped outputs. Do not combine it with an entry `expected_status` or `status_outputs`.
 - **Drift check:** `pack check --library <dir>` loads the pack and checks every descriptor. If a module registers a descriptor source, it also compares the source's output with the committed files and exits 1 on any missing, extra or changed file. A source must give the same output twice.
   - `pack sync --library <dir>` rewrites the committed files from the sources.
 

@@ -93,6 +93,7 @@ class OutputSlot:
     tolerance: Optional[int] = None
     atol: Optional[float] = None
     rtol: Optional[float] = None
+    capacity: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +212,8 @@ class ArgumentPool:
     # A C lvalue (over the pool's declarations) the kernel's returned value is stored into, for a kernel
     # that returns a result rather than a status; the run then reports success.
     return_into: str = ""
+    init_status_only: bool = False
+    value_post_call: bool = False
 
     @property
     def harness_inputs(self) -> Sequence[HarnessInput]:
@@ -249,13 +252,13 @@ class ArgumentPool:
                 raise HarnessError(f"{self.name}: size query variable {query.result_var!r} is not a free C identifier")
             if query is not None:
                 names.add(query.result_var)
-        call_site = [i.param for i in self.harness_inputs] + ([] if self.outputs else [self.output_param])
+        call_site = [i.param for i in self.harness_inputs] + ([] if self.outputs or self.init_status_only else [self.output_param])
         for param in call_site:
             if param in self.values:
                 raise HarnessError(f"{self.name}: {param} is supplied per call site, not as a pool value")
         if len(set(call_site)) != len(call_site):
             raise HarnessError(f"{self.name}: call-site parameters {call_site} repeat")
-        locals_ = ([i.local for i in self.harness_inputs] + ([] if self.outputs else ["output"])
+        locals_ = ([i.local for i in self.harness_inputs] + ([] if self.outputs or self.init_status_only else ["output"])
                    + [local for local, _ in self.run_params])
         if len(set(locals_)) != len(locals_) or not all(_IDENT_RE.match(n) for n in locals_):
             raise HarnessError(f"{self.name}: _run argument names {locals_} must be distinct C identifiers")
@@ -289,7 +292,8 @@ class ArgumentPool:
             if not ctype.strip():
                 raise HarnessError(f"{self.name}: run parameter {local!r} has no C type")
         if self.return_into.strip() and (self.benchmark or self.fault is not None or self.calls is not None
-                                         or self.checks or self.post_call.strip() or self.cleanup.strip()
+                                         or self.checks or (self.post_call.strip() and not self.value_post_call)
+                                         or self.cleanup.strip()
                                          or self.test_body is not None):
             raise HarnessError(f"{self.name}: a returned value is stored by the one kernel call, so it has no "
                                "benchmark, fault, call list, rule check, post-pass, cleanup or test body")
@@ -311,6 +315,10 @@ class ArgumentPool:
             if any(slot.count < 0 for slot in self.outputs):
                 raise HarnessError(f"{self.name}: an output slot cannot hold a negative element count")
             for slot in self.outputs:
+                if slot.capacity is not None and (isinstance(slot.capacity, bool)
+                                                  or not isinstance(slot.capacity, int)
+                                                  or slot.capacity < slot.count):
+                    raise HarnessError(f"{self.name}: output slot {slot.name} capacity must be at least its count")
                 if slot.mode is not None and slot.mode not in ("EXACT_INT", "TOLERANT_INT", "FLOAT", "BOOL"):
                     raise HarnessError(f"{self.name}: output slot {slot.name} has validation mode {slot.mode!r}")
                 if slot.mode == "FLOAT" and (slot.atol is None or slot.rtol is None):

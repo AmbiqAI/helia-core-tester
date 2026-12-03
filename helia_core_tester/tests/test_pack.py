@@ -227,7 +227,8 @@ def _cases(monkeypatch, tmp_path, descriptors: dict, **kwargs):
 
 # --- the API version ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("value, ok", [("1.0", True), (f"1.{API_VERSION[1]}", True), ("1.9", False),
+@pytest.mark.parametrize("value, ok", [("1.0", True), ("1.4", True), ("1.5", True),
+                                       (f"1.{API_VERSION[1]}", True), ("1.6", False), ("1.9", False),
                                        ("2.0", False), ("0.9", False), ("1", False), (1.0, False), (None, False)])
 def test_api_version(value, ok) -> None:
     assert (api_version_problem(value) is None) == ok
@@ -2171,3 +2172,230 @@ def test_an_output_slot_reserves_its_first_call_copy() -> None:
                         outputs=(OutputSlot("a", 1),), header=(Declaration("a_first_call", "int8_t", "0"),))
     with pytest.raises(HarnessError, match="output slot a collides with the declaration a_first_call"):
         pool.validate()
+
+
+_PID_15 = _module(
+    "    from helia_core_tester.pack import Instance\n"
+    "    form = case.values.get('form', '')\n"
+    "    state = np.array([3, 4, 5], np.int16)\n"
+    "    seed = {'state': state, 'acc': 7, 'counter': 9}\n"
+    "    if form == 'bad_seed': seed = {'state': np.array([1], np.int16)}\n"
+    "    if form == 'bad_field': seed = {'missing': 1}\n"
+    "    if form == 'bad_dtype': seed = {'state': state.astype(np.int32)}\n"
+    "    expected = 'DSP_ARG' if form in ('init_error', 'init_error_empty', 'init_void') else None\n"
+    "    init = 'arm_pid_init_q15' if form != 'init_void' else 'arm_pid_init_void_q15'\n"
+    "    inst = Instance(init=init, args={'fail': int(form in ('init_error', 'init_error_empty'))}, seed=seed, expected_status=expected)\n"
+    "    if form == 'fields': inst = Instance(args={'state': state, 'acc': 7, 'counter': 9}, seed=seed)\n"
+    "    if form == 'init_missing': inst = Instance(args={'state': state, 'acc': 7, 'counter': 9}, expected_status='DSP_ARG')\n"
+    "    if form == 'bad_status': inst = Instance(init=init, args={'fail': 0}, expected_status='DSP_OK')\n"
+    "    outputs = {'S.state': 3, 'S.acc': 1, 'S.counter': 1}\n"
+    "    if case.entry == 'arm_pid_step_q15': outputs['return'] = 1\n"
+    "    if form == 'bad_count': outputs['S.acc'] = 2\n"
+    "    if form == 'bad_array_count': outputs['S.state'] = 4\n"
+    "    if form == 'init_error_empty': outputs = {}\n"
+    "    return CaseSpec(arrays={}, instances={'S': inst}, outputs=outputs)\n")
+
+_PID_KERNELS = '''
+#include "dsp.h"
+#include <stdlib.h>
+dsp_status arm_pid_init_q15(pid_instance *s, int fail) {
+    s->state[0] = s->state[1] = s->state[2] = s->acc = s->counter = 0;
+#ifdef INIT_UNEXPECTED_OK
+    fail = 0;
+#endif
+    return fail ? DSP_ARG : DSP_OK;
+}
+void arm_pid_init_void_q15(pid_instance *s, int fail) { (void)s; (void)fail; }
+void arm_pid_reset_q15(pid_instance *s) {
+#ifdef ENTRY_MUST_NOT_RUN
+    abort();
+#endif
+    s->state[0] += 1; s->state[1] += 2; s->state[2] += 3; s->acc += 4; s->counter += 1;
+#ifdef BAD_ENTRY
+    s->acc += 1;
+#endif
+}
+q15_t arm_pid_step_q15(pid_instance *s) { arm_pid_reset_q15(s); return s->acc; }
+'''
+
+
+def _pid_fixture(monkeypatch, tmp_path, *, entry="arm_pid_reset_q15", **fields):
+    from helia_core_tester.generation.test_ops import generate_test
+
+    import sys
+    this = sys.modules[__name__]
+    monkeypatch.setattr(this, "_TYPES", _TYPES + [("pid_instance", [("state", "q15_t", "[3]"), ("acc", "q15_t"),
+                                                                   ("counter", "int")])])
+    monkeypatch.setattr(this, "_FUNCTIONS", _FUNCTIONS + [
+        ("arm_pid_init_q15", [("in,out", "s", "pid_instance *"), ("in", "fail", "int")]),
+        ("arm_pid_init_void_q15", [("in,out", "s", "pid_instance *"), ("in", "fail", "int")]),
+        ("arm_pid_reset_q15", [("in,out", "S", "pid_instance *")]),
+        ("arm_pid_step_q15", [("in,out", "S", "pid_instance *")]),
+    ])
+    monkeypatch.setattr(this, "_RETURNS", {**_RETURNS, "arm_pid_init_q15": "dsp_status",
+                                          "arm_pid_step_q15": "q15_t"})
+    monkeypatch.setattr(this, "_KERNELS", _PID_KERNELS)
+    profile = _library(tmp_path, descriptors={"BasicMath/a.yaml": _doc("case_a", entry, **fields)},
+                       modules={"basic": _PID_15})
+    header = tmp_path / "Include" / "dsp.h"
+    header.write_text("#ifndef DSP_H\n#define DSP_H\n" + _TYPEDEFS +
+                      "typedef enum { DSP_OK = 0, DSP_ARG = -1, DSP_LEN = -2 } dsp_status;\n" +
+                      header.read_text() + "#endif\n")
+    _use(monkeypatch, profile)
+    from helia_core_tester.generation.io.descriptors import load_all_descriptors
+    (case,), _ = load_case_descriptors(load_all_descriptors)
+    generate_test(case, str(tmp_path / "out"), seed=5, cpu="cortex-m55", golden="record",
+                  kernel_numerics="bounded")
+    return tmp_path / "out" / "BasicMath" / "case_a"
+
+
+@pytest.mark.parametrize("entry", ["arm_pid_reset_q15", "arm_pid_step_q15"])
+def test_struct_value_fields_record_freeze_and_replay(monkeypatch, tmp_path, entry):
+    import os
+    from helia_core_tester.mutation.host_build import CaseResult, KIND_PASS
+    from helia_core_tester.record.capture import read_capture
+    from helia_core_tester.record import freeze, runner
+
+    case_dir = _pid_fixture(monkeypatch, tmp_path, entry=entry,
+                            comparison={"tolerance": 3, "reason": "primary tolerance"})
+    source = (case_dir / "case_a_pack.c").read_text()
+    assert "HELIA_VALIDATE_OUTPUTS(\n        EXACT_INT,\n        case_a_S_acc_output" in source
+    capture = tmp_path / "capture.hctr"
+    result = _host_run(tmp_path, case_dir, "-DHCT_RECORD", env={**os.environ, runner.CAPTURE_ENV: str(capture)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    tensors = read_capture(capture).tensors
+    assert {t.symbol for t in tensors} >= {"case_a_S_state_expected_output", "case_a_S_acc_expected_output",
+                                          "case_a_S_counter_expected_output"}
+    record = runner.CaseRecord("BasicMath", "case_a", str(case_dir), hk.STATUS_BLOCKING, runner.RECORDED,
+                               capture_path=str(capture))
+    record = runner.judge(record, CaseResult("case_a", "BasicMath", True, "", kind=KIND_PASS, exit_code=0),
+                          capture, runner.F16_HOST_TYPE)
+    report = runner.RecordReport(str(tmp_path), {}, "key", "cc", runner.F16_HOST_TYPE, [str(tmp_path / "out")],
+                                 cases=[record])
+    freeze.freeze_tree(report)
+    assert _host_run(tmp_path, case_dir).returncode == 0
+    assert _host_run(tmp_path, case_dir, "-DBAD_ENTRY").returncode != 0
+
+
+@pytest.mark.parametrize("form, message", [
+    ("bad_seed", "seed field state needs 3 elements"),
+    ("bad_field", "seed field 'missing'"),
+    ("bad_dtype", "seed field state needs an array of q15_t"),
+    ("bad_count", "scalar field S.acc must have output_count 1"),
+    ("bad_array_count", r"output_count 4 of S.state exceeds \[3\]"),
+    ("init_void", "returns void, so its status cannot be expected"),
+    ("init_missing", "expected_status needs an init function"),
+    ("bad_status", "expected_status 'DSP_OK' must be an error status"),
+])
+def test_bad_struct_15_cases_are_named(monkeypatch, tmp_path, form, message):
+    with pytest.raises(PackError, match=f"case_a:.*{message}"):
+        _pid_fixture(monkeypatch, tmp_path, params={"form": form})
+
+
+def test_field_by_field_inline_array_initialisation(monkeypatch, tmp_path):
+    import os
+    from helia_core_tester.record.runner import CAPTURE_ENV
+
+    case_dir = _pid_fixture(monkeypatch, tmp_path, params={"form": "fields"})
+    source = (case_dir / "case_a_pack.c").read_text()
+    assert ".state = {     3, 4, 5 }" in source
+    assert "memcpy(case_a_S.state, case_a_S_state_seed" in source
+    result = _host_run(tmp_path, case_dir, "-DHCT_RECORD",
+                       env={**os.environ, CAPTURE_ENV: str(tmp_path / "capture.hctr")})
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("form", ["init_error", "init_error_empty"])
+@pytest.mark.parametrize("entry", ["arm_pid_reset_q15", "arm_pid_step_q15"])
+def test_expected_init_error_is_recorded_without_calling_entry(monkeypatch, tmp_path, form, entry):
+    import os
+    from helia_core_tester.record.capture import read_capture
+    from helia_core_tester.record.runner import CAPTURE_ENV
+
+    case_dir = _pid_fixture(monkeypatch, tmp_path, entry=entry, params={"form": form})
+    assert f"{entry}(" not in (case_dir / "case_a_pack.c").read_text()
+    assert not (case_dir / "case_a.golden_placeholder").exists()
+    assert "_expected_output" not in (case_dir / "includes" / "case_a_pack.h").read_text()
+    capture = tmp_path / "capture.hctr"
+    result = _host_run(tmp_path, case_dir, "-DHCT_RECORD", "-DENTRY_MUST_NOT_RUN",
+                       env={**os.environ, CAPTURE_ENV: str(capture)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    data = read_capture(capture)
+    assert [(s.status, s.expected) for s in data.statuses] == [(-1, -1)]
+    assert not data.tensors
+    assert _host_run(tmp_path, case_dir, "-DINIT_UNEXPECTED_OK").returncode != 0
+
+
+def _capacity_fixture(monkeypatch, tmp_path, *, capacity=None):
+    import sys
+    this = sys.modules[__name__]
+    original = "golden=None if g is None else np.array(g, dtype=np.int16))"
+    module = _STATUS.replace(original, "golden=None if g is None else np.array(g, dtype=np.int16), "
+                             f"output_capacities={capacity if capacity is not None else {'pOut': 3}!r})")
+    assert module != _STATUS
+    monkeypatch.setattr(this, "_STATUS", module)
+    monkeypatch.setattr(this, "_KERNELS", _KERNELS.replace(
+        "        return DSP_ARG;",
+        """#ifdef WRITE_TAIL
+        pOut[1] = (q15_t)calls;
+        pOut[2] = 17;
+#endif
+#ifdef CAPACITY_OVERRUN
+        pOut[3] = 99;
+#endif
+        return DSP_ARG;"""))
+    return _status_render(monkeypatch, tmp_path, expected_status="DSP_ARG", status_outputs="compared",
+                          golden="record")
+
+
+@pytest.mark.parametrize("flags", [(), ("-DWRITE_TAIL",)])
+def test_output_capacity_allows_uncompared_tail_under_error(monkeypatch, tmp_path, flags):
+    import os
+    from helia_core_tester.record.capture import read_capture
+    from helia_core_tester.record.freeze import rewrite_golden
+    from helia_core_tester.record.runner import CAPTURE_ENV
+
+    case_dir, _, _ = _capacity_fixture(monkeypatch, tmp_path)
+    capture = tmp_path / "capture.hctr"
+    result = _host_run(tmp_path, case_dir, "-DHCT_RECORD", *flags, env={**os.environ, CAPTURE_ENV: str(capture)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    tensors = read_capture(capture).tensors
+    assert len(tensors) == 1 and tensors[0].actual.tolist() == [0]
+    rewrite_golden(case_dir, tensors[0])
+    assert _host_run(tmp_path, case_dir, *flags).returncode == 0
+    assert _host_run(tmp_path, case_dir, "-DCAPACITY_OVERRUN").returncode != 0
+
+
+@pytest.mark.parametrize("capacity", [{"pOut": 0}, {"pOut": True}, {"other": 2}, {"pOut": -1}])
+def test_bad_output_capacity_is_named(monkeypatch, tmp_path, capacity):
+    with pytest.raises(PackError, match="case_a:.*output[ _]capacit"):
+        _capacity_fixture(monkeypatch, tmp_path, capacity=capacity)
+
+
+def test_single_output_capacity_guards_allocation_not_comparison(monkeypatch, tmp_path):
+    import sys
+    this = sys.modules[__name__]
+    original = "golden=None if g is None else np.array(g, dtype=np.int16))"
+    monkeypatch.setattr(this, "_STATUS", _STATUS.replace(
+        original, "golden=None if g is None else np.array(g, dtype=np.int16), output_capacities={'pOut': 3})"))
+    monkeypatch.setattr(this, "_KERNELS", _KERNELS.replace(
+        "    *pOut = in;", """    *pOut = in;
+    pOut[1] = 4;
+    pOut[2] = 5;
+#ifdef CAPACITY_OVERRUN
+    pOut[3] = 6;
+#endif"""))
+    case_dir, _, _ = _status_render(monkeypatch, tmp_path, params={"x": 1, "golden": [1]})
+    assert _host_run(tmp_path, case_dir).returncode == 0
+    assert _host_run(tmp_path, case_dir, "-DCAPACITY_OVERRUN").returncode != 0
+
+
+def test_struct_pointer_output_capacity_is_allocated_separately(monkeypatch, tmp_path):
+    module = _MAT.replace(
+        "return CaseSpec(arrays={}, outputs=outputs, scalars={}, instances=instances)",
+        "return CaseSpec(arrays={}, outputs=outputs, scalars={}, instances=instances, "
+        "output_capacities={'pDst.pData': 6})")
+    assert module != _MAT
+    _, source, _ = _render(monkeypatch, tmp_path, module=module, entry="arm_mat_add_f32")
+    assert "float32_t body[6];" in source
+    assert "#define CASE_A_PDST_PDATA_OUTPUT_SIZE (4)" in source
