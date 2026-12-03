@@ -637,9 +637,10 @@ class PackCaseGenerator(OperationBase):
                     flat = np.ascontiguousarray(array.reshape(-1))
                     literal = builder.format_array_as_c_literal(flat)
                     init_values[f".{field_name}"] = "{ " + literal + " }"
-                    seed_name = f"{variable}_{field_name}_initial"
-                    header.append(Declaration(seed_name, element, ArrayLiteral(literal), array=True))
-                    pre_call.append(f"    memcpy({variable}.{field_name}, {seed_name}, sizeof({seed_name}));")
+                    if "const" not in field_decl.c_type.split():
+                        seed_name = f"{variable}_{field_name}_initial"
+                        header.append(Declaration(seed_name, element, ArrayLiteral(literal), array=True))
+                        pre_call.append(f"    memcpy({variable}.{field_name}, {seed_name}, sizeof({seed_name}));")
                     continue
                 if field_decl.extent or field_decl.c_type.count("*") > 1 or (
                         not is_pointer(field_decl.c_type) and element_type(field_decl.c_type) not in INTEGER_SCALARS | FLOAT_SCALARS | INT_SCALARS

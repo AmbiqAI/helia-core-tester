@@ -2337,6 +2337,50 @@ def test_field_by_field_inline_array_initialisation(monkeypatch, tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_field_by_field_const_array_is_not_reset(monkeypatch, tmp_path):
+    import os
+    import sys
+    from helia_core_tester.record.capture import read_capture
+    from helia_core_tester.record.freeze import rewrite_golden
+    from helia_core_tester.record.runner import CAPTURE_ENV
+
+    this = sys.modules[__name__]
+    monkeypatch.setattr(this, "_TYPES", _TYPES + [
+        ("array_state", [("fixed", "const q15_t", "[2]"), ("state", "q15_t", "[2]")]),
+    ])
+    monkeypatch.setattr(this, "_FUNCTIONS", _FUNCTIONS + [
+        ("arm_array_state_q15", [("in,out", "S", "array_state *"), ("out", "pDst", "q15_t *")]),
+    ])
+    monkeypatch.setattr(this, "_KERNELS", '#include "dsp.h"\n'
+                        'void arm_array_state_q15(array_state *s, q15_t *out) {\n'
+                        '    out[0] = s->fixed[0] + s->state[0]++;\n}\n')
+    module = _module("    from helia_core_tester.pack import Instance\n"
+                     "    return CaseSpec(arrays={}, output='pDst', output_count=1,\n"
+                     "                    instances={'S': Instance(args={'fixed': np.array([3, 4], np.int16),\n"
+                     "                                                  'state': np.array([5, 6], np.int16)})})")
+    case_dir, source, header = _render(monkeypatch, tmp_path, module=module, entry="arm_array_state_q15")
+    assert ".fixed = {     3, 4 }" in source
+    assert "memcpy(case_a_S.fixed" not in source
+    assert "case_a_S_fixed_initial" not in header
+    assert "memcpy(case_a_S.state, case_a_S_state_initial" in source
+    header_path = tmp_path / "Include" / "dsp.h"
+    header_path.write_text("#ifndef DSP_H\n#define DSP_H\n" + _TYPEDEFS +
+                           "typedef enum { DSP_OK = 0, DSP_ARG = -1, DSP_LEN = -2 } dsp_status;\n" +
+                           header_path.read_text() + "#endif\n")
+    capture = tmp_path / "capture.hctr"
+    flags = ("-Werror=discarded-qualifiers",)
+    result = _host_run(tmp_path, case_dir, *flags, "-DHCT_RECORD", env={**os.environ, CAPTURE_ENV: str(capture)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    for tensor in read_capture(capture).tensors:
+        rewrite_golden(case_dir, tensor)
+    path = case_dir / "case_a_pack.c"
+    path.write_text(path.read_text().replace("int32_t failures = case_a_test_case_run();",
+                                            "int32_t failures = case_a_test_case_run();\n"
+                                            "    failures += case_a_test_case_run();"))
+    result = _host_run(tmp_path, case_dir, *flags)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_field_by_field_scalar_state_is_restored_on_each_call(monkeypatch, tmp_path):
     import os
     from helia_core_tester.record.capture import read_capture
