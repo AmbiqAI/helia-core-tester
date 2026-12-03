@@ -54,6 +54,21 @@ def test_float_nan_pairs_and_signed_zero(dtype) -> None:
     assert (zero.verdict, zero.differing, zero.max_abs_diff) == (parity.WITHIN_TOLERANCE, 1, 0.0)
 
 
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+def test_float_recorded_in_exact_mode_must_match_bit_for_bit(dtype) -> None:
+    """HELIA_VALIDATE_FLOAT_REPRESENTATION records floats in exact mode: signed zero and NaN payload count."""
+    assert parity.compare(_record([0.0, 1.0], [0.0, 1.0], dtype)).verdict == parity.IDENTICAL
+    zero = parity.compare(_record([1.0, -0.0], [1.0, 0.0], dtype))
+    assert (zero.verdict, zero.failing, zero.first_failing_index) == (parity.MISMATCH, 1, 1)
+    uint = np.dtype(f"<u{np.dtype(dtype).itemsize}")
+    quiet = np.array([np.nan], dtype)
+    payload = (quiet.view(uint) | 1).view(np.dtype(dtype))
+    assert parity.compare(_record(payload, quiet, dtype)).verdict == parity.MISMATCH
+    assert parity.compare(_record(quiet, quiet, dtype)).verdict == parity.IDENTICAL
+    masked = parity.compare(_record([-0.0], [0.0], dtype, mask=[1]))
+    assert masked.verdict == parity.IDENTICAL
+
+
 @pytest.mark.parametrize(
     "actual, golden",
     [([np.inf], [-np.inf]), ([np.nan], [1.0]), ([1.0], [np.inf]), ([np.inf], [np.nan])],

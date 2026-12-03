@@ -131,12 +131,13 @@ static int32_t tc_quantized(const HctConvParams *p, const HctTensor *inputs, int
                 status = HCT_E_PARAM;
                 break;
             }
-            scaled = hct_multiply_by_quantized_multiplier_64(a, mult[oc], shift[oc]);
-            if (scaled < INT32_MIN || scaled > INT32_MAX)
+            int32_t narrowed = 0;
+            status = hct_requantize_s64(a, mult[oc], shift[oc], &narrowed);
+            if (status != HCT_OK)
             {
-                status = HCT_E_PARAM;
                 break;
             }
+            scaled = narrowed;
         }
         else
         {

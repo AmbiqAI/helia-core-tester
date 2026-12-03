@@ -137,11 +137,9 @@ static int32_t bmm_quantized(const HctBatchMatMulParams *p, const HctTensor *inp
             {
                 return HCT_E_PARAM;
             }
-            scaled = hct_multiply_by_quantized_multiplier_64(acc, p->multiplier, p->shift);
-            if (scaled < INT32_MIN || scaled > INT32_MAX)
-            {
-                return HCT_E_PARAM;
-            }
+            int32_t narrowed = 0;
+            HCT_TRY(hct_requantize_s64(acc, p->multiplier, p->shift, &narrowed));
+            scaled = narrowed;
         }
         else
         {

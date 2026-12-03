@@ -35,7 +35,7 @@ def test_mixed_float_predicate(op_class, relpath, symbol, tmp_path):
     else:
         np.testing.assert_array_equal(result.view(np.uint32),
                                       np.where(values[0], values[1].view(np.uint32), values[2].view(np.uint32)))
-        assert "memcmp(" in source
+        assert "HELIA_VALIDATE_FLOAT_REPRESENTATION(" in source and "memcmp(" not in source
 
 
 @pytest.mark.parametrize("side,seed", [("left", 5252), ("right", 125)])

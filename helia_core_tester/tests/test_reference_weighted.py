@@ -397,3 +397,46 @@ def test_same_or_valid_rejects_a_window_larger_than_the_input() -> None:
         same_or_valid("valid", 2, 3, 1, 1)
     with pytest.raises(ValueError):
         same_or_valid("causal", 4, 1, 1, 1)
+
+
+# ------------------------------------------------- s16 int32 narrowing limit
+
+
+_S16_BIAS_ENTRIES = {
+    "conv_s16": ("filter", (1, 1, 1, 1), (1, 1, 1, 1), _conv_params("s16")),
+    "depthwise_conv_s16": ("filter", (1, 1, 1, 1), (1, 1, 1, 1), _conv_params("s16")),
+    "transpose_conv_s16": ("filter", (1, 1, 1, 1), (1, 1, 1, 1), _conv_params("s16")),
+    "fully_connected_s16": ("filter", (1, 1), (1, 1), {"input_offset": 0, "filter_offset": 0, "output_offset": 0,
+                                                       "activation_min": -32768, "activation_max": 32767}),
+}
+
+
+@pytest.mark.parametrize("entry", sorted(_S16_BIAS_ENTRIES))
+@pytest.mark.parametrize("acc,shift,want", [
+    (2**31 - 1, 0, 32767), (2**31, 0, None), (-(2**31), 0, -32768), (-(2**31) - 1, 0, None), (2**31, -1, 32767),
+])
+def test_s16_refuses_what_requantize_s64_would_wrap(lib, entry, acc, shift, want) -> None:
+    """arm_nn_requantize_s64 holds (acc * reduced) >> (14 - shift) in int32. With a multiplier of 2^30
+    (reduced to 2^14) and shift 0 that is acc itself, so 2^31 wraps in the kernel and must be refused."""
+    _, x_shape, w_shape, p = _S16_BIAS_ENTRIES[entry]
+    ins = {"input": np.zeros(x_shape, np.int16), "filter": np.zeros(w_shape, np.int8),
+           "bias": np.array([acc], np.int64), "multiplier": np.array([1 << 30], np.int32),
+           "shift": np.array([shift], np.int32)}
+    out = {"output": (1, 1, 1, 1) if len(x_shape) == 4 else (1, 1)}
+    if want is None:
+        assert _status(lambda: lib.run(entry, p, ins, out)) == "E_PARAM"
+    else:
+        assert int(lib.run(entry, p, ins, out)["output"].reshape(-1)[0]) == want
+
+
+@pytest.mark.parametrize("shift,want", [(0, None), (-1, 32767)])
+def test_batch_matmul_s16_refuses_what_requantize_s64_would_wrap(lib, shift, want) -> None:
+    lhs = np.full((1, 1, 2), -32768, np.int16)
+    rhs = np.full((1, 2, 1), -32768, np.int16)  # acc = 2^31
+    p = {"adj_x": 0, "adj_y": 0, "lhs_offset": 0, "rhs_offset": 0, "output_offset": 0, "multiplier": 1 << 30,
+         "shift": shift, "activation_min": -32768, "activation_max": 32767}
+    run = lambda: lib.run("batch_matmul_s16", p, {"lhs": lhs, "rhs": rhs}, {"output": (1, 1, 1)})
+    if want is None:
+        assert _status(run) == "E_PARAM"
+    else:
+        assert int(run()["output"].reshape(-1)[0]) == want

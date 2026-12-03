@@ -109,7 +109,9 @@ static int32_t gate_fc(int is16, const HctTensor *x, int64_t x_row, int32_t x_le
         {
             return HCT_E_PARAM;
         }
-        v = hct_multiply_by_quantized_multiplier_64(acc, mult, shift);
+        int32_t narrowed = 0;
+        HCT_TRY(hct_requantize_s64(acc, mult, shift, &narrowed));
+        v = narrowed;
     }
     else
     {

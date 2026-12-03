@@ -111,15 +111,14 @@ class OpSelectV2(OperationBase):
 from helia_core_tester.generation.harness.simple import shaped_case_pool  # noqa: E402
 
 
-# A float select copies its operands: compare storage bytes, so -0.0 and 0.0 differ.
-_BIT_EXACT_VALIDATION = """    if (memcmp({{ name }}_output, {{ name }}_expected_output, sizeof({{ name }}_expected_output)) != 0) {
-        failures++;
-    }"""
+# A float select copies its operands: compare object representations, so -0.0 and 0.0 differ.
+_BIT_EXACT_VALIDATION = ("    HELIA_VALIDATE_FLOAT_REPRESENTATION({{ name }}_output, {{ name }}_expected_output, "
+                         "{{ name|upper }}_OUTPUT_SIZE, 20, failures);")
 
 
 def select_v2_argument_pool(context):
     n = context["name"]
-    exact = {"validation": _BIT_EXACT_VALIDATION, "includes": ("<string.h>",)} if context.get("bit_exact") else {}
+    exact = {"validation": _BIT_EXACT_VALIDATION} if context.get("bit_exact") else {}
     return shaped_case_pool(
         context, shapes=(("output_shape", "output_shape"), ("cond_strides", "cond_strides"), ("x_strides", "x_strides"),
                          ("y_strides", "y_strides")),

@@ -117,6 +117,11 @@ def comparison_context(op, dtype, atol_extra: float = 0.0, rtol_extra: float = 0
     route can sit up to twice the bound from it."""
     stated = descriptor_tightening(op.desc)
     if stated is not None:
+        default_atol, default_rtol = PYTORCH_TOLERANCE[np.dtype(dtype)]
+        if not (0.0 <= stated[0] <= default_atol and 0.0 <= stated[1] <= default_rtol):
+            raise ValueError(f"{op.desc.get('name', '<descriptor>')}: comparison atol {stated[0]!r}, rtol "
+                             f"{stated[1]!r} loosens the {np.dtype(dtype).name} defaults ({default_atol!r}, "
+                             f"{default_rtol!r}); a descriptor may only tighten them")
         return {"validation_atol": stated[0], "validation_rtol": stated[1],
                 "kernel_faithful": shipped(op) and not (atol_extra or rtol_extra)}
     if atol_extra or rtol_extra:

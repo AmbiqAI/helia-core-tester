@@ -6,8 +6,8 @@ Each tensor record holds both: what the library's host scalar build produced
 - identical: every element has the same bits (for floats: the same bits, or both NaN).
 - within_tolerance: not identical, but every element passes the case's own check
   (integer: |diff| <= tolerance in tolerant mode; float: |diff| <= atol + rtol*|golden|
-  with matching non-finite classes). Integer goldens are meant to be bit-exact, so this
-  is a finding to triage, not a pass.
+  with matching non-finite classes; a float recorded in exact mode must match bit for bit).
+  Integer goldens are meant to be bit-exact, so this is a finding to triage, not a pass.
 - mismatch: at least one element fails the case's own check.
 
 Masked lanes (non-finite don't-care, issue #74) are skipped, as the check mode skips them.
@@ -65,6 +65,10 @@ def compare(record: TensorRecord) -> TensorParity:
     keep = np.ones(actual.shape, dtype=bool) if record.mask is None else record.mask.reshape(-1) == 0
     if record.dtype in FLOAT_DTYPES:
         differing, failing, max_diff = _compare_float(actual, golden, keep, record.atol, record.rtol)
+        if record.mode == "exact":
+            # HELIA_VALIDATE_FLOAT_REPRESENTATION: any bit difference fails, signed zero and NaN payload too.
+            bits_differ = actual.view(_uint_view(actual.dtype)) != golden.view(_uint_view(golden.dtype))
+            differing = failing = bits_differ & keep
     else:
         differing, failing, max_diff = _compare_int(actual, golden, keep, record)
     n_differing = int(differing.sum())

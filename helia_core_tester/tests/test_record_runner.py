@@ -175,6 +175,10 @@ def test_end_to_end_against_a_host_reference_build(tmp_path) -> None:
     _record_case(cases, "case_differs", 41)
     _record_case(cases, "case_bits", 42, "    HELIA_VALIDATE_FLOAT_BITS(bits[0], bits[0], 0x7f800000u, 0, 0, 20, failures);\n")
     _record_case(cases, "case_dies", 42, "    abort();\n")
+    _record_case(cases, "case_repr", 42,
+                 "    static const float case_repr_signed_zero[] = {0.0f, 1.0f};\n"
+                 "    float repr_out[2] = {-0.0f, 1.0f};\n"
+                 "    HELIA_VALIDATE_FLOAT_REPRESENTATION(repr_out, case_repr_signed_zero, 2, 20, failures);\n")
     report = runner.run_record([cases], tree, cache_root=tmp_path / "hk", work_dir=tmp_path / "work", jobs=2)
     by_name = {c.name: c for c in report.cases}
     assert report.float16_type == "_Float16"
@@ -183,6 +187,10 @@ def test_end_to_end_against_a_host_reference_build(tmp_path) -> None:
     assert by_name["case_differs"].tensors[0]["symbol"] == "case_differs_expected_output"
     assert by_name["case_bits"].outcome == runner.NOT_RECORDABLE
     assert by_name["case_dies"].outcome in (runner.CRASHED, runner.CAPTURE_ERROR)
+    repr_case = by_name["case_repr"]
+    assert (repr_case.outcome, repr_case.verdict) == (runner.RECORDED, parity.MISMATCH)
+    assert [(t["symbol"], t["mode"], t["dtype"], t["failing"]) for t in repr_case.tensors[1:]] == [
+        ("case_repr_signed_zero", "exact", "float32", 1)]
     assert not report.ok
 
 

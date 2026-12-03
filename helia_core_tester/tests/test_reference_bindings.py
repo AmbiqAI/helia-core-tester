@@ -10,7 +10,8 @@ import numpy as np
 import pytest
 
 from helia_core_tester.generation.reference import abi
-from helia_core_tester.generation.reference.bindings import ReferenceKernelError, get_bindings, output_shape_for
+from helia_core_tester.generation.reference.bindings import (ReferenceKernelError, get_bindings, output_shape_for,
+                                                             struct_from_fields)
 from helia_core_tester.generation.reference.call import ReferenceCall
 
 FLOAT_PARAMS = {"activation_min": -math.inf, "activation_max": math.inf}
@@ -170,3 +171,37 @@ def test_reference_record_is_strict_json(tmp_path) -> None:
     path = _call().to_json(tmp_path / "r.json", seeds={"case_seed": 1}, library_key="k")
     record = json.loads(path.read_text(), parse_constant=lambda c: pytest.fail(f"non-strict JSON constant {c}"))
     assert record["abi_version"] == abi.load_spec().abi_version
+
+
+@pytest.mark.parametrize("struct, fname, value, ok", [
+    ("HctQuantizeMultiplierOut", "multiplier", 2**31 - 1, True),
+    ("HctQuantizeMultiplierOut", "multiplier", -(2**31), True),
+    ("HctQuantizeMultiplierOut", "multiplier", 2**31, False),
+    ("HctQuantizeMultiplierOut", "multiplier", -(2**31) - 1, False),
+    ("HctQuantizeMultiplierOut", "multiplier", np.int64(2**32), False),
+    ("HctMeanQuant", "count", 2**63 - 1, True),
+    ("HctMeanQuant", "count", 2**63, False),
+    ("HctMeanQuant", "count", -(2**63) - 1, False),
+], ids=lambda v: str(v))
+def test_struct_int_fields_refuse_values_ctypes_would_truncate(struct, fname, value, ok) -> None:
+    spec = abi.load_spec()
+    fields = {f: 0 for f, _ in spec.structs[struct].fields}
+    fields[fname] = value
+    if ok:
+        assert getattr(struct_from_fields(spec, struct, fields), fname) == int(value)
+    else:
+        with pytest.raises(ValueError, match=rf"^{struct}\.{fname} = {int(value)} does not fit int"):
+            struct_from_fields(spec, struct, fields)
+
+
+@pytest.mark.parametrize("value, ok", [(3.4e38, True), (3.5e38, False), (-3.5e38, False), (math.inf, True),
+                                       (math.nan, True), (1e-50, True)])
+def test_struct_float32_fields_refuse_a_finite_overflow(value, ok) -> None:
+    spec = abi.load_spec()
+    fields = {f: 0 for f, _ in spec.structs["HctActivationRangeIn"].fields}
+    fields["scale"] = value
+    if ok:
+        struct_from_fields(spec, "HctActivationRangeIn", fields)
+    else:
+        with pytest.raises(ValueError, match="overflows float32"):
+            struct_from_fields(spec, "HctActivationRangeIn", fields)
