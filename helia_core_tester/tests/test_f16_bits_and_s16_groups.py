@@ -78,7 +78,7 @@ def test_bits_case_ends_on_nans_so_every_tail_meets_the_rule(name: str, tmp_path
         {"activation": "RELU"},
         {"input_mode": "nonfinite_sweep"},
         {"expected_status": "ARM_CMSIS_NN_ARG_ERROR"},
-        {"comparison": {"atol": 1.0e-3, "rtol": 1.0e-3}},
+        {"comparison": {"atol": 1.0e-6, "rtol": 1.0e-7}},
         {"tensor_dtypes": {"input": "FP16", "output": "FP16"}},
         {"tensor_dtypes": {"input": "FP16", "output": "FP32", "bias": "U16"}},
         {"input_shape": [1, 70000]},

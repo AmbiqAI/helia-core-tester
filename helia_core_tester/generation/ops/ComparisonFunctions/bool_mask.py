@@ -79,22 +79,28 @@ def bool_mask_argument_pool(context: Dict[str, Any]) -> ArgumentPool:
     count, out_count = int(context["count"]), int(context["output_count"])
     if count < 1 or out_count < 1:
         raise ValueError(f"{n}: a Boolean mask case needs at least one element")
+    if ctype == "float32_t":
+        # Object representations, so a float false must be positive zero.
+        validate = f"    HELIA_VALIDATE_FLOAT_REPRESENTATION({n}_output, {n}_expected_output, {out_count}, 20, failures);"
+    else:
+        validate = (f"    HELIA_VALIDATE_OUTPUTS(EXACT_INT, {n}_output, {n}_expected_output, {out_count}, 0, 0.0f, 0.0f, 20,"
+                    " failures);")
     lines = [
         f"    HELIA_GUARD_ARM({n}_output, true /* the kernel must write every element */);",
         f"    int32_t status = {n}_run({n}_input, {n}_output);",
         "    int failures = 0;",
         f'    HELIA_GUARD_CHECK({n}_output, "{n} output", failures);',
         f'    HELIA_VALIDATE_STATUS("{n}", status);',
-        "    /* Object representations, so a float false must be positive zero. */",
-        f"    HELIA_VALIDATE_OUTPUTS(EXACT_INT, (const unsigned char *){n}_output,",
-        f"                           (const unsigned char *){n}_expected_output, (int)sizeof({n}_expected_output),",
-        "                           0, 0.0f, 0.0f, 20, failures);",
+        validate,
+        "    /* The refusals below must leave the output as the run wrote it, whatever the golden says. */",
+        f"    static {ctype} {n}_after_run[{out_count}];",
+        f"    memcpy({n}_after_run, {n}_output, sizeof({n}_after_run));",
         f"    failures += {fn}(NULL, {n}_output, 1) != ARM_CMSIS_NN_ARG_ERROR;",
         f"    failures += {fn}({n}_input, NULL, 1) != ARM_CMSIS_NN_ARG_ERROR;",
         f"    failures += {fn}({n}_input, {n}_output, 0) != ARM_CMSIS_NN_ARG_ERROR;",
         f"    failures += {fn}({n}_input, {n}_output, -1) != ARM_CMSIS_NN_ARG_ERROR;",
         f'    HELIA_GUARD_CHECK({n}_output, "{n} output after refusals", failures);',
-        f"    failures += memcmp({n}_output, {n}_expected_output, sizeof({n}_expected_output)) != 0;",
+        f"    failures += memcmp({n}_output, {n}_after_run, sizeof({n}_after_run)) != 0;",
     ]
     header = (Declaration(f"{n}_input", "bool", ArrayLiteral(context["input_data_array"]), array=True,
                           comment="Boolean mask"),

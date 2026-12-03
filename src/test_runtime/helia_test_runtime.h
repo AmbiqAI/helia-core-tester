@@ -542,6 +542,23 @@ void helia_guard_check_untouched(const char *label, const void *body, size_t bod
         } \
     } while (0)
 
+/* Element by element object representations, so signed zero and NaN payloads must match too. Unlike
+ * HELIA_VALIDATE_FLOAT_BITS it names a whole golden array, which record mode can capture. */
+#define HELIA_VALIDATE_FLOAT_REPRESENTATION(actual, expected, size, max_reports, failures) \
+    do { \
+        _Static_assert(HELIA_ELEM_IS_FLOAT((expected)[0]), "representation validator needs float outputs"); \
+        _Static_assert(sizeof((actual)[0]) == sizeof((expected)[0]), "actual and expected element sizes differ"); \
+        for (int helia_i = 0; helia_i < (size); ++helia_i) { \
+            if (memcmp(&(actual)[helia_i], &(expected)[helia_i], sizeof((expected)[0])) != 0) { \
+                ++(failures); \
+                if ((failures) <= (max_reports)) { \
+                    printf("Mismatch[%d]: exp=%a got=%a (object representations differ)\r\n", helia_i, \
+                           (double)((expected)[helia_i]), (double)((actual)[helia_i])); \
+                } \
+            } \
+        } \
+    } while (0)
+
 #define HELIA_VALIDATE_FLOATS(actual, expected, size, atol, rtol, max_reports, failures) \
     HELIA_VALIDATE_FLOATS_MASKED((actual), (expected), NULL, (size), (atol), (rtol), (max_reports), (failures))
 

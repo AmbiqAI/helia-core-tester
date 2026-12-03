@@ -181,6 +181,14 @@ void hct_record_finish(void);
         hct_record_unrecordable(#expected); \
     } while (0)
 
+#undef HELIA_VALIDATE_FLOAT_REPRESENTATION
+#define HELIA_VALIDATE_FLOAT_REPRESENTATION(actual, expected, size, max_reports, failures) \
+    do { \
+        HCT_RECORD_VALIDATED(HCT_RECORD_MODE_EXACT, (actual), expected, NULL, (size), 0, 0.0, 0.0); \
+        (void)(max_reports); \
+        (void)(failures); \
+    } while (0)
+
 /* The forwarding macros expand their operands once more, so they must pass `expected` unparenthesised. */
 #undef HELIA_VALIDATE_OUTPUTS_EXACT_INT
 #define HELIA_VALIDATE_OUTPUTS_EXACT_INT(actual, expected, size, tolerance, atol, rtol, max_reports, failures) \

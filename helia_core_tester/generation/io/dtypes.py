@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Mapping
 
 
@@ -266,10 +267,16 @@ def resolve_comparison(desc: Mapping[str, Any], resolved_tensor_dtypes: Mapping[
             }
         return comparison
     if comparison["mode"] == "float":
-        if user_config.get("atol") is not None:
-            comparison["atol"] = float(user_config["atol"])
-        if user_config.get("rtol") is not None:
-            comparison["rtol"] = float(user_config["rtol"])
+        default = dict(comparison)
+        for key in ("atol", "rtol"):
+            if user_config.get(key) is None:
+                continue
+            value = float(user_config[key])
+            if not (math.isfinite(value) and 0.0 <= value <= default[key]):
+                raise ValueError(
+                    f"{desc.get('name', '<descriptor>')}: comparison {key} {value!r} is outside [0, {default[key]!r}]; "
+                    f"a descriptor may only tighten the {resolved['output']} comparison")
+            comparison[key] = value
     return comparison
 
 

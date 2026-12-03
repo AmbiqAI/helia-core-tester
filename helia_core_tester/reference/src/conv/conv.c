@@ -180,11 +180,9 @@ static int32_t conv_quantized(const HctConvParams *p, const HctTensor *inputs, i
                         {
                             return HCT_E_PARAM;
                         }
-                        scaled = hct_multiply_by_quantized_multiplier_64(acc, mult[oc], shift[oc]);
-                        if (scaled < INT32_MIN || scaled > INT32_MAX)
-                        {
-                            return HCT_E_PARAM;
-                        }
+                        int32_t narrowed = 0;
+                        HCT_TRY(hct_requantize_s64(acc, mult[oc], shift[oc], &narrowed));
+                        scaled = narrowed;
                     }
                     else
                     {

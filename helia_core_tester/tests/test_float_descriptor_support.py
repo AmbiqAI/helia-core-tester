@@ -91,8 +91,8 @@ def test_tensor_dtypes_accept_fp16_and_comparison_override(tmp_path: Path) -> No
                 "output": "FP16",
             },
             "comparison": {
-                "atol": 0.125,
-                "rtol": 0.25,
+                "atol": 5e-6,
+                "rtol": 5e-4,
             },
             "input_shape": [1, 4],
         },
@@ -102,7 +102,7 @@ def test_tensor_dtypes_accept_fp16_and_comparison_override(tmp_path: Path) -> No
 
     assert desc["activation_dtype"] == "FP16"
     assert desc["resolved_tensor_dtypes"] == {"input": "FP16", "output": "FP16"}
-    assert desc["resolved_comparison"] == {"mode": "float", "atol": 0.125, "rtol": 0.25}
+    assert desc["resolved_comparison"] == {"mode": "float", "atol": 5e-6, "rtol": 5e-4}
     assert descriptor_matches_dtype_filter(desc, "fp16") is True
 
 

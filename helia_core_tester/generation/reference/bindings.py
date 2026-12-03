@@ -9,6 +9,7 @@ arrays, exact struct fields); a non-OK status raises ReferenceKernelError.
 from __future__ import annotations
 
 import ctypes
+import math
 from functools import lru_cache
 from typing import Dict, Mapping, Optional, Sequence, Tuple
 
@@ -47,9 +48,18 @@ def struct_from_fields(spec: Spec, name: str, fields: Mapping[str, object]) -> c
         if ftype.startswith("int"):
             if isinstance(value, (bool, np.bool_)) or int(value) != value:
                 raise TypeError(f"{name}.{fname} must be an integer, got {value!r}")
+            # ctypes truncates an int to the field width without raising.
+            bits = np.iinfo(ftype).bits
+            if not -(1 << (bits - 1)) <= int(value) < 1 << (bits - 1):
+                raise ValueError(f"{name}.{fname} = {int(value)} does not fit {ftype}")
             values.append(int(value))
         else:
-            values.append(float(value))
+            number = float(value)
+            if ftype == "float32" and math.isfinite(number):
+                with np.errstate(over="ignore"):
+                    if not np.isfinite(np.float32(number)):
+                        raise ValueError(f"{name}.{fname} = {number!r} overflows float32")
+            values.append(number)
     return cls(*values)
 
 

@@ -137,6 +137,63 @@ static void test_mbqm(void)
     }
 }
 
+/* arm_nn_requantize_s64 as the kernel computes it: the int32 narrowing wraps. */
+static int32_t model_kernel_requantize_s64(int64_t x, int32_t m, int32_t shift)
+{
+    const int32_t reduced = m < 0x7FFF0000 ? (m + (1 << 15)) >> 16 : 0x7FFF;
+    const int32_t result = (int32_t)(uint32_t)(uint64_t)((x * reduced) >> (14 - shift));
+    return (int32_t)(((int64_t)result + 1) >> 1);
+}
+
+/* TFLite's MultiplyByQuantizedMultiplier(int64_t), in 128 bits. */
+static __int128 model_tflite_mbqm64(int64_t x, int32_t m, int32_t shift)
+{
+    const int32_t reduced = m < 0x7FFF0000 ? (m + (1 << 15)) >> 16 : 0x7FFF;
+    const int32_t total = 15 - shift;
+    return ((__int128)x * reduced + ((__int128)1 << (total - 1))) >> total;
+}
+
+static void test_requantize_s64(void)
+{
+    int32_t out = 0;
+    int refused = 0;
+    for (int i = 0; i < 1000000; ++i)
+    {
+        const int64_t x = (int64_t)(((uint64_t)next_u32() << 32) | next_u32()) >> (16 + next_u32() % 40);
+        const int32_t m = (int32_t)((1u << 30) | (next_u32() & 0x3FFFFFFFu));
+        const int32_t shift = (int32_t)(next_u32() % 39) - 31; /* [-31, 7] */
+        const __int128 want = model_tflite_mbqm64(x, m, shift);
+        if (hct_requantize_s64(x, m, shift, &out) == HCT_OK)
+        {
+            CHECK(out == want && out == model_kernel_requantize_s64(x, m, shift), "requantize_s64(%lld, %d, %d)",
+                  (long long)x, m, shift);
+        }
+        else
+        {
+            ++refused;
+            CHECK(model_kernel_requantize_s64(x, m, shift) != want, "refused a value the kernel keeps: (%lld, %d, %d)",
+                  (long long)x, m, shift);
+        }
+    }
+    CHECK(refused > 0, "the random sweep never reached the int32 narrowing limit");
+
+    /* m = 2^30 reduces to 2^14, so with shift 0 the narrowed value is x itself. */
+    const int32_t m = 1 << 30;
+    CHECK(hct_requantize_s64(INT32_MAX, m, 0, &out) == HCT_OK && out == 1 << 30, "2^31 - 1 narrows");
+    CHECK(hct_requantize_s64((int64_t)INT32_MAX + 1, m, 0, &out) == HCT_E_PARAM, "2^31 wraps in the kernel");
+    CHECK(hct_requantize_s64(INT32_MIN, m, 0, &out) == HCT_OK && out == -(1 << 30), "-2^31 narrows");
+    CHECK(hct_requantize_s64((int64_t)INT32_MIN - 1, m, 0, &out) == HCT_E_PARAM, "-2^31 - 1 wraps in the kernel");
+    CHECK(hct_requantize_s64((int64_t)INT32_MAX + 1, m, -1, &out) == HCT_OK && out == 1 << 29, "a right shift fits");
+
+    CHECK(hct_requantize_s64(1, m, 0, NULL) == HCT_E_NULL, "NULL out");
+    CHECK(hct_requantize_s64(1, m, 8, &out) == HCT_E_PARAM, "shift 8");
+    CHECK(hct_requantize_s64(1, m, -32, &out) == HCT_E_PARAM, "shift -32");
+    CHECK(hct_requantize_s64(1, -1, 0, &out) == HCT_E_PARAM, "negative multiplier");
+    CHECK(hct_requantize_s64((int64_t)1 << 47, m, -31, &out) == HCT_E_PARAM, "|x| = 2^47");
+    CHECK(hct_requantize_s64(-((int64_t)1 << 47) - 1, m, -31, &out) == HCT_E_PARAM, "x below -2^47");
+    CHECK(hct_requantize_s64(-((int64_t)1 << 47), m, -31, &out) == HCT_OK, "x = -2^47");
+}
+
 static void test_quantize_multiplier(void)
 {
     int32_t m = 0;
@@ -412,6 +469,7 @@ int main(void)
     RUN(test_srdhm);
     RUN(test_rdbpot);
     RUN(test_mbqm);
+    RUN(test_requantize_s64);
     RUN(test_quantize_multiplier);
     RUN(test_activation_range);
     RUN(test_float16);

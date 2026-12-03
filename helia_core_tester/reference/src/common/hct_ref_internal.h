@@ -84,10 +84,11 @@ int32_t hct_multiply_by_quantized_multiplier(int32_t x, int32_t multiplier, int3
  * then a rounding right shift. shift in [-31, 30]; a positive shift wraps as int32 math does. */
 int32_t hct_cmsis_requantize(int32_t x, int32_t multiplier, int32_t shift);
 
-/* MultiplyByQuantizedMultiplier(int64_t, ...): the multiplier reduced to 16 bits, one
- * rounding shift. shift in [-31, 7], |x| < 2^47; TFLite requires the result to fit int32, which
- * the caller checks. */
-int64_t hct_multiply_by_quantized_multiplier_64(int64_t x, int32_t multiplier, int32_t shift);
+/* MultiplyByQuantizedMultiplier(int64_t, ...) as arm_nn_requantize_s64 computes it: the multiplier
+ * reduced to 16 bits, one rounding shift. The kernel holds (x * reduced) >> (14 - shift) in int32,
+ * so |result| is limited to about 2^30, not TFLite's 2^31; past that it returns HCT_E_PARAM.
+ * shift in [-31, 7], multiplier >= 0, |x| < 2^47. */
+int32_t hct_requantize_s64(int64_t x, int32_t multiplier, int32_t shift, int32_t *out);
 
 /* QuantizeMultiplier: real in [0, inf) -> (multiplier in [2^30, 2^31) or 0, shift). */
 int32_t hct_quantize_multiplier_impl(double real, int32_t *multiplier, int32_t *shift);

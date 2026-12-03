@@ -267,3 +267,56 @@ def test_bridge_keeps_the_resolved_comparison_for_an_unparsable_masked_call(tmp_
     case = _write_case(tmp_path, "HELIA_VALIDATE_FLOATS_MASKED(out, exp, mask, n, ATOL, 2e-03f, 20, failures)")
     resolved = {"mode": "float", "atol": 1e-5, "rtol": 1e-3}
     assert bridge._emitted_float_comparison(case, resolved) == resolved
+
+
+@pytest.mark.parametrize("out", ["FP32", "FP16"])
+@pytest.mark.parametrize("key,factor", [("atol", 1.0), ("rtol", 1.0), ("atol", 0.5), ("rtol", 0.0)])
+def test_resolve_comparison_accepts_a_tightening_up_to_the_default(out, key, factor):
+    limit = ASSERT_CLOSE[out][0 if key == "atol" else 1]
+    desc = {"name": "c", "operator": "Add", "tensor_dtypes": {"input": out, "output": out},
+            "comparison": {key: limit * factor}}
+    assert resolve_comparison(desc)[key] == limit * factor
+
+
+@pytest.mark.parametrize("out", ["FP32", "FP16"])
+@pytest.mark.parametrize("key,value", [("atol", "above"), ("rtol", "above"), ("atol", -1e-9), ("rtol", math.nan),
+                                       ("atol", math.inf), ("atol", 1.0)])
+def test_resolve_comparison_refuses_a_loosened_or_invalid_tolerance(out, key, value):
+    if value == "above":
+        value = math.nextafter(ASSERT_CLOSE[out][0 if key == "atol" else 1], math.inf)
+    desc = {"name": "loose", "operator": "Add", "tensor_dtypes": {"input": out, "output": out},
+            "comparison": {key: value}}
+    with pytest.raises(ValueError, match=rf"^loose: comparison {key} .* may only tighten the {out} comparison"):
+        resolve_comparison(desc)
+
+
+def test_a_descriptor_file_outside_the_assets_cannot_loosen_the_comparison(tmp_path):
+    from helia_core_tester.generation.io.descriptors import load_descriptor
+
+    path = tmp_path / "loose.yaml"
+    shipped = (ROOT / "assets/descriptors/ComparisonFunctions/cast_bool_float.yaml").read_text()
+    assert "comparison: {atol: 0.0, rtol: 0.0}" in shipped
+    load_descriptor(str(ROOT / "assets/descriptors/ComparisonFunctions/cast_bool_float.yaml"))
+    path.write_text(shipped.replace("comparison: {atol: 0.0, rtol: 0.0}", "comparison: {atol: 1.0, rtol: 0.0}"))
+    with pytest.raises(ValueError, match="may only tighten"):
+        load_descriptor(str(path))
+
+
+@pytest.mark.parametrize("dtype,stated,ok", [
+    (np.float32, {"atol": 1e-5, "rtol": 1.3e-6}, True),
+    (np.float32, {"atol": 0.0}, True),
+    (np.float16, {"atol": 1e-5, "rtol": 1e-3}, True),
+    (np.float32, {"atol": 1.0}, False),
+    (np.float32, {"atol": 1e-5, "rtol": 1e-3}, False),
+    (np.float16, {"atol": 2e-5}, False),
+    (np.float32, {"atol": -1e-9}, False),
+    (np.float32, {"atol": math.nan}, False),
+])
+def test_comparison_context_holds_a_stated_comparison_to_the_defaults(dtype, stated, ok):
+    op = _op(desc={"name": "c", "comparison": stated})
+    if ok:
+        ctx = kf.comparison_context(op, dtype)
+        assert (ctx["validation_atol"], ctx["validation_rtol"]) == (stated["atol"], stated.get("rtol", 0.0))
+    else:
+        with pytest.raises(ValueError, match="may only tighten"):
+            kf.comparison_context(op, dtype)
