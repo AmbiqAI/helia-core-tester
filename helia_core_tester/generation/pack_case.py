@@ -626,7 +626,7 @@ class PackCaseGenerator(OperationBase):
                                 f"{sorted(fields)}")
             init_values = {}
             for field_name, field_decl in fields.items():
-                if field_decl.extent and isinstance(instance.args[field_name], np.ndarray):
+                if field_decl.extent and not is_pointer(field_decl.c_type) and isinstance(instance.args[field_name], np.ndarray):
                     element = element_type(field_decl.c_type)
                     extent = field_decl.extent.strip()
                     array = instance.args[field_name]

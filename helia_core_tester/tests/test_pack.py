@@ -1504,6 +1504,22 @@ def test_a_field_by_field_instance_cannot_set_an_array_field(monkeypatch, tmp_pa
         _render(monkeypatch, tmp_path, module=_MAT, entry="arm_win_f32")
 
 
+@pytest.mark.parametrize("field_type", ["q15_t *", "const q15_t *"])
+def test_field_by_field_pointer_array_is_refused(monkeypatch, tmp_path, field_type) -> None:
+    import sys
+
+    this = sys.modules[__name__]
+    monkeypatch.setattr(this, "_TYPES", _TYPES + [("pointer_array", [("table", field_type, "[2]")])])
+    monkeypatch.setattr(this, "_FUNCTIONS", _FUNCTIONS + [
+        ("arm_pointer_array_q15", [("in", "S", "const pointer_array *"), ("out", "pDst", "q15_t *")]),
+    ])
+    module = _module("    from helia_core_tester.pack import Instance\n"
+                     "    return CaseSpec(arrays={}, output='pDst', output_count=1,\n"
+                     "                    instances={'S': Instance(args={'table': np.array([1, 2], np.int16)})})")
+    with pytest.raises(PackError, match=r"case_a:.*field table.*field-by-field instance cannot set"):
+        _render(monkeypatch, tmp_path, module=module, entry="arm_pointer_array_q15")
+
+
 def test_a_pointer_to_a_struct_the_contract_does_not_define_is_refused(monkeypatch, tmp_path) -> None:
     profile = _library(tmp_path, descriptors={"Matrix/a.yaml": _doc("a", "arm_mat_add_f32")}, modules={"basic": _MAT})
     contract = profile.parent / "kernel_contracts.json"
