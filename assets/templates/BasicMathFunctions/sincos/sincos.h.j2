@@ -1,7 +1,0 @@
-#ifndef {{ name|upper }}_H
-#define {{ name|upper }}_H
-#include "arm_nnfunctions.h"
-static const {{ output_dtype }} {{ name }}_input[] = { {{ input_array_str }} };
-static const {{ output_dtype }} {{ name }}_expected_sine[] = { {{ sine_array_str }} };
-static const {{ output_dtype }} {{ name }}_expected_cosine[] = { {{ cosine_array_str }} };
-#endif

@@ -10,9 +10,11 @@ unavailable ACLE definitions). That makes a full mutation run take minutes
 instead of the hours an FVP sweep would need. FVP-based scoring is an
 explicit non-goal of this MVP (see issue #76).
 
-Scope: the int suite, DSP ("Armv7E-M on host") build mode. Float kernels
-(f16/f32) are excluded from the host library; f16 needs a host half-float
-story and is deferred with the FVP leg.
+Scope: the int suite. Two build modes: "dsp" ("Armv7E-M on host", the
+mutation default) and "m0" (no ARM_MATH_* define at all: ns-cmsis-nn's
+pure-C cortex-m0 configuration, which needs no shim and is what the
+pre-FVP host check runs). Float kernels (f16/f32) are excluded from the host
+library; f16 needs a host half-float story and is deferred with the FVP leg.
 """
 
 from __future__ import annotations
@@ -23,7 +25,9 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, List, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence
+
+from helia_core_tester.utils.host_compiler import find_host_cc
 
 _HOST_DIR = Path(__file__).resolve().parent / "host"
 DSP_SHIM = _HOST_DIR / "dsp_shim.h"
@@ -46,8 +50,16 @@ KERNEL_SOURCE_DIRS = (
     "Source/SVDFunctions",
 )
 
-# Float kernels are not part of the host build (see module docstring).
+BUILD_MODES = ("dsp", "m0")
+
+# Float kernels are not part of the mutation host build (see module docstring).
 _EXCLUDED_NAME_PARTS = ("f16", "fp16", "f32", "_flt")
+# The host check keeps the f32 sources: int cases call f32<->int bridges such as
+# arm_quantize_f32_s8, and plain-C f32 compiles everywhere. f16 stays out until
+# the host _Float16 story is settled.
+HOST_CHECK_EXCLUDED_NAME_PARTS = ("f16", "fp16")
+# Case compile flags on top of a host reference's own definitions and include dirs.
+HOST_REFERENCE_CASE_CFLAGS = ("-O1", "-g", "-fno-strict-aliasing", "-ffp-contract=off")
 
 # Host DSP kernels need the DSP size.
 _MVE_SIZER = re.compile(r"\b(arm_\w+_get_buffer_size)_mve\b")
@@ -76,6 +88,8 @@ class CaseResult:
     passed: bool
     detail: str = ""
     kind: str = KIND_CASE_FAIL
+    exit_code: Optional[int] = None
+    stderr: str = ""
 
     @property
     def killed(self) -> bool:
@@ -87,31 +101,43 @@ def _run(cmd: Sequence[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
 
 
-def kernel_sources(tree_root: Path) -> List[Path]:
+def all_int_source_dirs(tree_root: Path) -> List[str]:
+    """Every Source/*Functions directory of the tree (the host check builds them all)."""
+    source = tree_root / "Source"
+    if not source.is_dir():
+        raise HostBuildError(f"kernel source dir missing: {source}")
+    return sorted(f"Source/{d.name}" for d in source.iterdir() if d.is_dir() and d.name.endswith("Functions"))
+
+
+def kernel_sources(
+    tree_root: Path,
+    source_dirs: Optional[Sequence[str]] = None,
+    excluded_name_parts: Sequence[str] = _EXCLUDED_NAME_PARTS,
+) -> List[Path]:
     files: List[Path] = []
-    for rel in KERNEL_SOURCE_DIRS:
+    for rel in KERNEL_SOURCE_DIRS if source_dirs is None else source_dirs:
         directory = tree_root / rel
         if not directory.is_dir():
             raise HostBuildError(f"kernel source dir missing: {directory}")
         for f in sorted(directory.glob("*.c")):
             lowered = f.name.lower()
-            if any(part in lowered for part in _EXCLUDED_NAME_PARTS):
+            if any(part in lowered for part in excluded_name_parts):
                 continue
             files.append(f)
     return files
 
 
-def _base_cflags(tree_root: Path) -> List[str]:
-    return [
-        "-O1",
-        "-g",
-        "-fno-strict-aliasing",
-        "-DARM_MATH_DSP",
-        "-include",
-        str(DSP_SHIM),
-        "-I",
-        str(tree_root / "Include"),
-    ]
+def _resolve_cc(cc: Optional[str]) -> str:
+    return cc if cc else find_host_cc()
+
+
+def _base_cflags(tree_root: Path, mode: str = "dsp") -> List[str]:
+    if mode not in BUILD_MODES:
+        raise HostBuildError(f"unknown host build mode {mode!r} (expected one of {', '.join(BUILD_MODES)})")
+    flags = ["-O1", "-g", "-fno-strict-aliasing"]
+    if mode == "dsp":
+        flags += ["-DARM_MATH_DSP", "-include", str(DSP_SHIM)]
+    return flags + ["-I", str(tree_root / "Include")]
 
 
 def host_sizer_defines(sources: Iterable[Path]) -> List[str]:
@@ -121,13 +147,22 @@ def host_sizer_defines(sources: Iterable[Path]) -> List[str]:
     return [f"-D{name}_mve={name}" for name in sorted(names)]
 
 
-def build_kernel_lib(tree_root: Path, out_dir: Path, cc: str = "gcc", jobs: int = 8) -> Path:
+def build_kernel_lib(
+    tree_root: Path,
+    out_dir: Path,
+    cc: Optional[str] = None,
+    jobs: int = 8,
+    mode: str = "dsp",
+    source_dirs: Optional[Sequence[str]] = None,
+    excluded_name_parts: Sequence[str] = _EXCLUDED_NAME_PARTS,
+) -> Path:
     """Compile the int kernel sources into a static library. Returns its path."""
+    cc = _resolve_cc(cc)
     obj_dir = out_dir / "obj"
     if obj_dir.exists():
         shutil.rmtree(obj_dir)
     obj_dir.mkdir(parents=True)
-    cflags = _base_cflags(tree_root)
+    cflags = _base_cflags(tree_root, mode)
 
     def compile_one(src: Path) -> Optional[str]:
         obj = obj_dir / (src.stem + ".o")
@@ -137,7 +172,7 @@ def build_kernel_lib(tree_root: Path, out_dir: Path, cc: str = "gcc", jobs: int 
         return None
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        errors = [e for e in pool.map(compile_one, kernel_sources(tree_root)) if e]
+        errors = [e for e in pool.map(compile_one, kernel_sources(tree_root, source_dirs, excluded_name_parts)) if e]
     if errors:
         raise HostBuildError("kernel library compile failed:\n" + "\n".join(errors[:5]))
 
@@ -150,9 +185,22 @@ def build_kernel_lib(tree_root: Path, out_dir: Path, cc: str = "gcc", jobs: int 
     return lib
 
 
-def build_runtime_obj(tester_root: Path, tree_root: Path, out_dir: Path, cc: str = "gcc") -> Path:
+def build_runtime_obj(
+    tester_root: Path,
+    tree_root: Path,
+    out_dir: Path,
+    cc: Optional[str] = None,
+    kernel_flags: Optional[Sequence[str]] = None,
+) -> Path:
     """Compile the shared test runtime once, with helia_test_finish renamed away
-    so the exiting host implementation in host_finish.c takes its place."""
+    so the exiting host implementation in host_finish.c takes its place.
+
+    `kernel_flags` (a host reference's definitions and include dirs) replaces the
+    tree's bare Include dir when the kernels come from a host reference build."""
+    cc = _resolve_cc(cc)
+    # helia_test_runtime.h pulls in arm_nnfunctions.h (for ARM_CMSIS_NN_SUCCESS),
+    # so it needs the kernel headers too.
+    kernel = list(kernel_flags) if kernel_flags is not None else ["-I", str(tree_root / "Include")]
     src = tester_root / "src" / "test_runtime" / "helia_test_runtime.c"
     obj = out_dir / "helia_test_runtime_host.o"
     proc = _run(
@@ -163,10 +211,7 @@ def build_runtime_obj(tester_root: Path, tree_root: Path, out_dir: Path, cc: str
             "-Dhelia_test_finish=helia_test_finish_fvp_unused",
             "-I",
             str(tester_root / "src"),
-            # helia_test_runtime.h pulls in arm_nnfunctions.h (for
-            # ARM_CMSIS_NN_SUCCESS), so it needs the kernel tree's Include dir too.
-            "-I",
-            str(tree_root / "Include"),
+            *kernel,
             str(src),
             "-o",
             str(obj),
@@ -197,10 +242,24 @@ def build_and_run_case(
     runtime_obj: Path,
     tester_root: Path,
     bin_dir: Path,
-    cc: str = "gcc",
+    cc: Optional[str] = None,
     timeout_s: int = 60,
+    mode: str = "dsp",
+    kernel_flags: Optional[Sequence[str]] = None,
+    link_inputs: Optional[Sequence[str]] = None,
+    extra_cflags: Sequence[str] = (),
+    extra_sources: Sequence[Path] = (),
+    run_env: Optional[Dict[str, str]] = None,
 ) -> CaseResult:
-    """Compile one generated case against the kernel library and execute it."""
+    """Compile one generated case against the kernel library and execute it.
+
+    With a host reference build, `kernel_flags` replaces the mode's flags and
+    `link_inputs` replaces `<lib> -lm`; both come from its manifest. Record mode
+    adds its define (`extra_cflags`), the capture writer (`extra_sources`) and the
+    capture path (`run_env`)."""
+    cc = _resolve_cc(cc)
+    flags = [*HOST_REFERENCE_CASE_CFLAGS, *kernel_flags] if kernel_flags is not None else _base_cflags(tree_root, mode)
+    link = list(link_inputs) if link_inputs is not None else [str(lib), "-lm"]
     name = case_dir.name
     family = case_dir.parent.name
     sources = sorted(case_dir.glob("*.c"))
@@ -209,7 +268,8 @@ def build_and_run_case(
     binary = bin_dir / name
     cmd = [
         cc,
-        *_base_cflags(tree_root),
+        *flags,
+        *extra_cflags,
         *host_sizer_defines(sources),
         "-I",
         str(tester_root / "src"),
@@ -220,8 +280,8 @@ def build_and_run_case(
         *[str(s) for s in sources],
         str(runtime_obj),
         str(HOST_FINISH),
-        str(lib),
-        "-lm",
+        *[str(s) for s in extra_sources],
+        *link,
         "-o",
         str(binary),
     ]
@@ -229,13 +289,22 @@ def build_and_run_case(
     if proc.returncode != 0:
         return CaseResult(name, family, False, f"compile failed:\n{proc.stderr[-2000:]}", kind=KIND_COMPILE_FAILED)
     try:
-        run_proc = _run([str(binary)], timeout=timeout_s)
+        run_proc = _run([str(binary)], timeout=timeout_s, env=run_env)
     except subprocess.TimeoutExpired:
         return CaseResult(name, family, False, f"timeout after {timeout_s}s", kind=KIND_TIMEOUT)
     if run_proc.returncode != 0:
         tail = (run_proc.stdout or "").strip().splitlines()
-        return CaseResult(name, family, False, tail[-1] if tail else f"exit {run_proc.returncode}", kind=KIND_CASE_FAIL)
-    return CaseResult(name, family, True, kind=KIND_PASS)
+        detail = tail[-1] if tail else f"exit {run_proc.returncode}"
+        return CaseResult(
+            name,
+            family,
+            False,
+            detail,
+            kind=KIND_CASE_FAIL,
+            exit_code=run_proc.returncode,
+            stderr=(run_proc.stderr or "")[-2000:],
+        )
+    return CaseResult(name, family, True, kind=KIND_PASS, exit_code=0)
 
 
 def run_all_cases(
@@ -245,13 +314,30 @@ def run_all_cases(
     runtime_obj: Path,
     tester_root: Path,
     bin_dir: Path,
-    cc: str = "gcc",
+    cc: Optional[str] = None,
     jobs: int = 8,
+    mode: str = "dsp",
+    timeout_s: int = 60,
+    kernel_flags: Optional[Sequence[str]] = None,
+    link_inputs: Optional[Sequence[str]] = None,
 ) -> List[CaseResult]:
+    cc = _resolve_cc(cc)
     bin_dir.mkdir(parents=True, exist_ok=True)
 
     def one(case_dir: Path) -> CaseResult:
-        return build_and_run_case(case_dir, tree_root, lib, runtime_obj, tester_root, bin_dir, cc=cc)
+        return build_and_run_case(
+            case_dir,
+            tree_root,
+            lib,
+            runtime_obj,
+            tester_root,
+            bin_dir,
+            cc=cc,
+            timeout_s=timeout_s,
+            mode=mode,
+            kernel_flags=kernel_flags,
+            link_inputs=link_inputs,
+        )
 
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         return list(pool.map(one, case_dirs))

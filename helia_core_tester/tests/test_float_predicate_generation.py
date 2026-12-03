@@ -1,4 +1,4 @@
-"""Contract and LiteRT oracle checks for the direct FP32 predicate entries."""
+"""Contract and C reference checks for the direct FP32 predicate entries."""
 
 from pathlib import Path
 
@@ -8,7 +8,6 @@ import pytest
 from helia_core_tester.generation.io.descriptors import load_descriptor
 from helia_core_tester.generation.ops.ComparisonFunctions.comparison import OpComparison
 from helia_core_tester.generation.ops.SelectFunctions.select_v2 import OpSelectV2
-from helia_core_tester.generation.utils import litert_utils
 
 ROOT = Path(__file__).resolve().parents[2] / "assets" / "descriptors"
 
@@ -20,26 +19,23 @@ ROOT = Path(__file__).resolve().parents[2] / "assets" / "descriptors"
         (OpSelectV2, "SelectFunctions/select_v2_float.yaml", "arm_select_v2_f32"),
     ],
 )
-def test_mixed_float_predicate(op_class, relpath, symbol, tmp_path, monkeypatch):
+def test_mixed_float_predicate(op_class, relpath, symbol, tmp_path):
     cases = load_descriptor(str(ROOT / relpath))
     assert all(c["required_kernel_symbols"] == [symbol] for c in cases)
     desc = next(c for c in cases if "_mixed_" in c["name"])
     op = op_class(desc, seed=13, target_cpu="cortex-m55")
-    model = tmp_path / (desc["name"] + ".tflite")
-    op.convert_to_tflite(None, str(model), 13)
-    interpreter = litert_utils.load_builtin_reference(str(model))
-    monkeypatch.setattr(litert_utils, "load_builtin_reference", lambda _: interpreter)
     op.generate_c_files(tmp_path)
-    values = [interpreter.get_tensor(t["index"]) for t in interpreter.get_input_details()]
-    result = interpreter.get_tensor(interpreter.get_output_details()[0]["index"])
+    values = list(op.reference.inputs.values())
+    result = op.reference.output()
     source = next(tmp_path.glob("*.c")).read_text()
     assert symbol + "(" in source
     if op_class is OpComparison:
-        np.testing.assert_array_equal(result, np.greater(*values))
-        assert result.dtype == np.bool_
+        np.testing.assert_array_equal(result, np.greater(*values).astype(np.uint8))
+        assert set(np.unique(result)) == {0, 1}
     else:
-        np.testing.assert_array_equal(result.view(np.uint32), np.where(values[0], values[1].view(np.uint32), values[2].view(np.uint32)))
-        assert "memcmp(" in source
+        np.testing.assert_array_equal(result.view(np.uint32),
+                                      np.where(values[0], values[1].view(np.uint32), values[2].view(np.uint32)))
+        assert "HELIA_VALIDATE_FLOAT_REPRESENTATION(" in source and "memcmp(" not in source
 
 
 @pytest.mark.parametrize("side,seed", [("left", 5252), ("right", 125)])
@@ -58,7 +54,6 @@ def test_rank_two_broadcast_uses_trailing_cmsis_axes(tmp_path):
     desc = next(c for c in cases if "_rank2_vector_" in c["name"])
     name = desc["name"]
     op = OpComparison(desc, seed=7, target_cpu="cortex-m55")
-    op.convert_to_tflite(None, str(tmp_path / (name + ".tflite")), 7)
     op.generate_c_files(tmp_path)
     header = (tmp_path / "includes" / (name + "_comparison.h")).read_text()
     for operand, expected in [("input_1", (1, 1, 2, 3)), ("input_2", (1, 1, 1, 3)), ("output", (1, 1, 2, 3))]:

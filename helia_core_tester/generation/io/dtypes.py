@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Mapping
 
 
@@ -24,20 +25,11 @@ _DTYPE_TO_C_TYPE = {
     "BOOL": "bool",
 }
 
-_DTYPE_TO_LITERT = {
-    "FP32": "float32",
-    "FP16": "float16",
-    "S8": "int8",
-    "S16": "int16",
-    "S32": "int32",
-    "S4": "int4",
-    "U16": "uint16",
-    "BOOL": "bool",
-}
-
+# torch.testing.assert_close's defaults. A descriptor may only tighten them; a generator widens them only by a
+# bound it derives for an exact golden (kernel_faithful.bounded_context).
 _DEFAULT_FLOAT_COMPARISON = {
-    "FP32": {"atol": 5.0e-5, "rtol": 2.0e-5},
-    "FP16": {"atol": 1.0e-3, "rtol": 1.0e-3},
+    "FP32": {"atol": 1.0e-5, "rtol": 1.3e-6},
+    "FP16": {"atol": 1.0e-5, "rtol": 1.0e-3},
 }
 
 
@@ -65,10 +57,6 @@ def normalize_tensor_dtypes(tensor_dtypes: Mapping[str, Any] | None) -> Dict[str
 
 def descriptor_dtype_to_c_type(dtype: str) -> str:
     return _DTYPE_TO_C_TYPE[normalize_dtype(dtype)]
-
-
-def descriptor_dtype_to_litert_dtype(dtype: str) -> str:
-    return _DTYPE_TO_LITERT[normalize_dtype(dtype)]
 
 
 def is_float_dtype(dtype: str) -> bool:
@@ -279,10 +267,16 @@ def resolve_comparison(desc: Mapping[str, Any], resolved_tensor_dtypes: Mapping[
             }
         return comparison
     if comparison["mode"] == "float":
-        if user_config.get("atol") is not None:
-            comparison["atol"] = float(user_config["atol"])
-        if user_config.get("rtol") is not None:
-            comparison["rtol"] = float(user_config["rtol"])
+        default = dict(comparison)
+        for key in ("atol", "rtol"):
+            if user_config.get(key) is None:
+                continue
+            value = float(user_config[key])
+            if not (math.isfinite(value) and 0.0 <= value <= default[key]):
+                raise ValueError(
+                    f"{desc.get('name', '<descriptor>')}: comparison {key} {value!r} is outside [0, {default[key]!r}]; "
+                    f"a descriptor may only tighten the {resolved['output']} comparison")
+            comparison[key] = value
     return comparison
 
 

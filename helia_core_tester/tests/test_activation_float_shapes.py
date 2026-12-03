@@ -32,13 +32,14 @@ def test_sigmoid_keys_and_streams() -> None:
 
 
 @pytest.mark.parametrize(("cpu", "n", "digest"), [
-    ("cortex-m55", 4, "2f514e9ae9a3bd165f7b8a985bbb18c3e3595135b74b4083cdfee07e807ae8a9"),
-    ("cortex-m55", 12, "bdd27175a739ab7591b45c39263297e146c60638a134c967755c9b348deff8c6"),
-    ("cortex-m4", 4, "067229e20ca5af58a30e68cd2e679d6612bcfc77c3a55a99d186cf966742fb0d"),
-    ("cortex-m4", 12, "9072637ce74aa4521cf634d9cf467bc889d72b95db464e1072484117971a18c7"),
+    ("cortex-m55", 4, "b410edd6960711054a968c314970e0dfdfe94892a8059803619263fdf69aa332"),
+    ("cortex-m55", 12, "28bc9216f444eaa013473b909331f85343f60f26f2a9dbb85e4700e21923df6d"),
+    ("cortex-m4", 4, "1e8dd791c62cd1515c6bcf58646e54f996d8c6bc992efc510fc5ac346909d21d"),
+    ("cortex-m4", 12, "8021e08f8ad929a9ce4145afb042b4e49d5cf1302f95bab8bcd01f695663fd50"),
 ])
 def test_prior_hidden_sets_unchanged(cpu: str, n: int, digest: str) -> None:
-    # Pinned before sigmoid; TCN edges excluded.
+    # Pinned before sigmoid; TCN edges excluded. Re-pinned when float TransposeConv draws dropped `sum_bound`
+    # (same shapes).
     cases = rs.hidden_cases(n, SECRET, cpu, PRIOR)
     assert _digest([c for c in cases if c.get("edge") not in rs.DW_EDGES]) == digest
 

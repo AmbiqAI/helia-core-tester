@@ -13,13 +13,15 @@ from typing import Optional
 
 import typer
 
-from helia_core_tester.core.config import DEFAULT_RUN_JOBS_CAP, DEFAULT_TIMEOUT_SECONDS, Config
+from helia_core_tester.core.config import DEFAULT_RUN_JOBS_CAP, DEFAULT_TIMEOUT_SECONDS, Config, parse_report_formats
 from helia_core_tester.core.discovery import ensure_arm_toolchain_on_path
+from helia_core_tester.core.library import LibraryProfileError
 from helia_core_tester.core.logging import setup_logger
 from helia_core_tester.core.path_layout import artifacts_root
 from helia_core_tester.core.pipeline import FullTestPipeline
-from helia_core_tester.core.steps import BuildStep, CleanStep, GenerateStep, RunStep
+from helia_core_tester.core.steps import BuildStep, CleanStep, GenerateStep, HostCheckStep, RecordStep, RunStep
 from helia_core_tester.reporting.coverage_merge import run_coverage_merge
+from helia_core_tester.contract.cli import contract_app
 from helia_core_tester.hardware.cli import boards as boards_command
 from helia_core_tester.hardware.cli import explain as explain_command
 from helia_core_tester.hardware.cli import hardware_app, probes_app
@@ -42,6 +44,7 @@ app = typer.Typer(
 
 app.add_typer(hardware_app, name="hardware")
 app.add_typer(probes_app, name="probes")
+app.add_typer(contract_app, name="contract")
 app.add_typer(candidate_app, name="candidate")
 app.add_typer(agent_loop_app, name="agent-loop")
 app.command(name="boards")(boards_command)
@@ -57,6 +60,13 @@ def _print_plan_item(plan_item) -> None:
         outputs = ", ".join(f"{k}={v}" for k, v in plan_item.outputs.items() if v)
         if outputs:
             typer.echo(f"   outputs: {outputs}")
+
+
+def _report_formats_callback(values: list[str]) -> list[str]:
+    try:
+        return parse_report_formats(values)
+    except ValueError as e:
+        raise typer.BadParameter(str(e)) from e
 
 
 def get_config(
@@ -109,7 +119,11 @@ def get_config(
             explicit.add(key)
 
     init_kwargs["_explicit_overrides"] = explicit
-    return Config(**init_kwargs)
+    try:
+        return Config(**init_kwargs)
+    except LibraryProfileError as e:
+        typer.echo(f"✗ {e}", err=True)
+        raise typer.Exit(code=2)
 
 
 def run_step_exit(step, config: Config, success_msg: str, failure_prefix: Optional[str] = None) -> None:
@@ -143,12 +157,14 @@ def generate(
     hidden_dir: Optional[Path] = typer.Option(None, "--hidden-dir", help="Write secret-seeded shapes here, outside the tree"),
     hidden_seed_file: Optional[Path] = typer.Option(None, "--hidden-seed-file", help="Secret seed file; else HCT_HIDDEN_SEED"),
     cmsis_nn_root: Optional[Path] = typer.Option(None, "--cmsis-nn-root", help="Override the ns-cmsis-nn checkout used for the CMake build (defaults to CMakeLists.txt's ../.. sibling checkout)"),
+    library: Optional[Path] = typer.Option(None, "--library", help="Directory with the library's hct-library.yaml; sets the checkout from its source_root (an ns-cmsis-nn checkout without one also works). Use it or --cmsis-nn-root, not both with different checkouts"),
+    golden: str = typer.Option("hct_ref", "--golden", help="Golden source: hct_ref (hct's reference) or record (frozen from the library's host reference build after generation)"),
     verbosity: Optional[int] = typer.Option(None, "--verbosity", "-v", help="Verbosity level (0-3)"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be done"),
     plan: bool = typer.Option(False, "--plan", help="Print execution plan and exit"),
     project_root: Optional[Path] = typer.Option(None, "--repo-root", help="Repository root directory"),
 ):
-    """Generate TFLite models and template C/H files."""
+    """Generate the test cases (C/H files with reference goldens)."""
     config = get_config(
         cpu=cpu,
         verbosity=verbosity,
@@ -168,6 +184,8 @@ def generate(
         hidden_dir=hidden_dir,
         hidden_seed_file=hidden_seed_file,
         cmsis_nn_root=cmsis_nn_root,
+        library=library,
+        golden=golden,
     )
     if config.plan:
         _print_plan_item(GenerateStep(config).plan())
@@ -192,6 +210,7 @@ def build(
     suite: str = typer.Option("int", "--suite", help="Test suite selection: int, float, or both"),
     float_precision: str = typer.Option("both", "--float-precision", help="Float precision selection for float suite: f16, f32, or both"),
     cmsis_nn_root: Optional[Path] = typer.Option(None, "--cmsis-nn-root", help="Override the ns-cmsis-nn checkout used for the CMake build (defaults to CMakeLists.txt's ../.. sibling checkout)"),
+    library: Optional[Path] = typer.Option(None, "--library", help="Directory with the library's hct-library.yaml; sets the checkout from its source_root (an ns-cmsis-nn checkout without one also works). Use it or --cmsis-nn-root, not both with different checkouts"),
     verbosity: Optional[int] = typer.Option(None, "--verbosity", "-v", help="Verbosity level (0-3)"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be done"),
     plan: bool = typer.Option(False, "--plan", help="Print execution plan and exit"),
@@ -213,6 +232,7 @@ def build(
         suite=suite,
         float_precision=float_precision,
         cmsis_nn_root=cmsis_nn_root,
+        library=library,
     )
     if config.plan:
         _print_plan_item(BuildStep(config).plan())
@@ -223,6 +243,66 @@ def build(
         f"✓ Build completed successfully for {cpu}",
         failure_prefix="Build failed",
     )
+
+
+@app.command(name="host-check")
+def host_check(
+    cpu: str = typer.Option("cortex-m55", help="Target CPU(s) whose generated int trees to check, comma-separated"),
+    host_kernels: str = typer.Option("m0", "--host-kernels", help="Host kernel builds, comma-separated: m0 (pure C, no ARM_MATH_*) and/or dsp (Armv7E-M via dsp_shim.h)"),
+    jobs: Optional[int] = typer.Option(None, help="Parallel compile/run jobs"),
+    seed: Optional[int] = typer.Option(None, help="Run seed for the reproduce hints (default: the one manifest.json records)"),
+    verbosity: Optional[int] = typer.Option(None, "--verbosity", "-v", help="Verbosity level (0-3)"),
+    plan: bool = typer.Option(False, "--plan", help="Print execution plan and exit"),
+    project_root: Optional[Path] = typer.Option(None, "--repo-root", help="Repository root directory"),
+    cmsis_nn_root: Optional[Path] = typer.Option(None, "--cmsis-nn-root", help="ns-cmsis-nn checkout whose kernels to check against (default: CMSIS_NN_ROOT, else the enclosing checkout)"),
+    library: Optional[Path] = typer.Option(None, "--library", help="Directory with the library's hct-library.yaml; sets the checkout from its source_root (an ns-cmsis-nn checkout without one also works). Use it or --cmsis-nn-root, not both with different checkouts"),
+):
+    """Compile and run every generated int case on the host against the ns-cmsis-nn kernels."""
+    config = get_config(
+        cpu=cpu,
+        verbosity=verbosity,
+        plan=plan,
+        project_root=project_root,
+        jobs=jobs,
+        seed=seed,
+        suite="int",
+        host_kernels=[m.strip() for m in host_kernels.split(",") if m.strip()],
+        cmsis_nn_root=cmsis_nn_root,
+        library=library,
+    )
+    if config.plan:
+        _print_plan_item(HostCheckStep(config).plan())
+        sys.exit(0)
+    run_step_exit(HostCheckStep(config), config, "", failure_prefix="Host check failed")
+
+
+@app.command(name="record")
+def record(
+    cpu: str = typer.Option("cortex-m0", help="Target CPU(s) whose generated trees to record, comma-separated"),
+    suite: str = typer.Option("both", "--suite", help="Test suite selection: int, float, or both"),
+    jobs: Optional[int] = typer.Option(None, help="Parallel compile/run jobs"),
+    verbosity: Optional[int] = typer.Option(None, "--verbosity", "-v", help="Verbosity level (0-3)"),
+    plan: bool = typer.Option(False, "--plan", help="Print execution plan and exit"),
+    project_root: Optional[Path] = typer.Option(None, "--repo-root", help="Repository root directory"),
+    cmsis_nn_root: Optional[Path] = typer.Option(None, "--cmsis-nn-root", help="ns-cmsis-nn checkout with a host reference build (default: CMSIS_NN_ROOT, else the enclosing checkout)"),
+    library: Optional[Path] = typer.Option(None, "--library", help="Directory with the library's hct-library.yaml; sets the checkout from its source_root (an ns-cmsis-nn checkout without one also works). Use it or --cmsis-nn-root, not both with different checkouts"),
+):
+    """Record every generated case on the host against the library's host reference build and
+    compare each output with the case's golden (golden parity, written to record_parity.json)."""
+    config = get_config(
+        cpu=cpu,
+        verbosity=verbosity,
+        plan=plan,
+        project_root=project_root,
+        jobs=jobs,
+        suite=suite,
+        cmsis_nn_root=cmsis_nn_root,
+        library=library,
+    )
+    if config.plan:
+        _print_plan_item(RecordStep(config).plan())
+        sys.exit(0)
+    run_step_exit(RecordStep(config), config, "", failure_prefix="Record failed")
 
 
 @app.command()
@@ -237,7 +317,11 @@ def run(
     suite: str = typer.Option("int", "--suite", help="Test suite selection: int, float, or both"),
     toolchain: str = typer.Option("gcc", "--toolchain", help="Toolchain: gcc (default) or armclang (Arm Compiler 6 on PATH; not combinable with --coverage)"),
     no_report: bool = typer.Option(False, "--no-report", help="Disable test reporting"),
-    report_formats: list[str] = typer.Option(["json"], help="Report formats (json, html, md, junit)"),
+    report_formats: list[str] = typer.Option(
+        ["json"],
+        callback=_report_formats_callback,
+        help="Report formats from json, html, md, junit: comma-separated (--report-formats json,html) or repeated (--report-formats json --report-formats html)",
+    ),
     verbosity: Optional[int] = typer.Option(None, "--verbosity", "-v", help="Verbosity level (0-3)"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be done"),
     plan: bool = typer.Option(False, "--plan", help="Print execution plan and exit"),
@@ -292,16 +376,24 @@ def full(
     coverage_mve_float: bool = typer.Option(False, "--coverage-mve-float", help="Enable Cortex-M55 float MVE paths during coverage builds"),
     coverage_mve_int: bool = typer.Option(False, "--coverage-mve-int", help="Enable Cortex-M55 integer MVE paths (no ARM_MATH_AUTOVECTORIZE) during coverage builds"),
     force_generate: bool = typer.Option(False, "--force-generate", help="Regenerate every case even when its reuse stamp still matches"),
-    skip_generation: bool = typer.Option(False, "--skip-generation", help="Skip TFLite generation"),
+    skip_generation: bool = typer.Option(False, "--skip-generation", help="Skip test-case generation"),
+    skip_host_check: bool = typer.Option(False, "--skip-host-check", help="Skip the host check of the generated int cases (runs after generation, before the FVP build, and blocks it on failure)"),
+    host_kernels: str = typer.Option("m0", "--host-kernels", help="Host check kernel builds, comma-separated: m0 and/or dsp"),
+    golden: str = typer.Option("hct_ref", "--golden", help="Golden source: hct_ref (hct's reference) or record (frozen from the library's host reference build after generation)"),
     skip_build: bool = typer.Option(False, "--skip-build", help="Skip FVP build"),
     skip_run: bool = typer.Option(False, "--skip-run", help="Skip FVP test execution"),
     no_report: bool = typer.Option(False, "--no-report", help="Disable test reporting"),
-    report_formats: list[str] = typer.Option(["json"], help="Report formats (json, html, md, junit)"),
+    report_formats: list[str] = typer.Option(
+        ["json"],
+        callback=_report_formats_callback,
+        help="Report formats from json, html, md, junit: comma-separated (--report-formats json,html) or repeated (--report-formats json --report-formats html)",
+    ),
     verbosity: Optional[int] = typer.Option(None, "--verbosity", "-v", help="Verbosity level (0-3)"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Show what would be done"),
     plan: bool = typer.Option(False, "--plan", help="Print execution plan and exit"),
     project_root: Optional[Path] = typer.Option(None, "--repo-root", help="Repository root directory"),
     cmsis_nn_root: Optional[Path] = typer.Option(None, "--cmsis-nn-root", help="Override the ns-cmsis-nn checkout used for the CMake build (defaults to CMakeLists.txt's ../.. sibling checkout)"),
+    library: Optional[Path] = typer.Option(None, "--library", help="Directory with the library's hct-library.yaml; sets the checkout from its source_root (an ns-cmsis-nn checkout without one also works). Use it or --cmsis-nn-root, not both with different checkouts"),
 ):
     """Run the complete pipeline (generate -> build -> run)."""
     config = get_config(
@@ -328,11 +420,15 @@ def full(
         coverage_mve_int=coverage_mve_int,
         force_generate=force_generate,
         skip_generation=skip_generation,
+        skip_host_check=skip_host_check,
+        host_kernels=[m.strip() for m in host_kernels.split(",") if m.strip()],
+        golden=golden,
         skip_build=skip_build,
         skip_run=skip_run,
         enable_reporting=not no_report,
         report_formats=report_formats,
         cmsis_nn_root=cmsis_nn_root,
+        library=library,
     )
 
     setup_logger(verbosity=config.verbosity)
@@ -413,9 +509,24 @@ def _tool_version(exe: str) -> str:
 @app.command()
 def doctor(
     project_root: Optional[Path] = typer.Option(None, "--repo-root", help="Repository root directory"),
+    library: Optional[Path] = typer.Option(None, "--library", help="Also check this library's hct-library.yaml (default: $HELIA_CORE_TESTER_LIBRARY, else library in helia_core_tester.toml)"),
 ):
     """Run preflight checks (verify tools, paths, permissions)."""
     typer.echo("Running preflight checks...")
+
+    from .core.config import configured_library
+    from .core.discovery import find_repo_root_or_cwd
+    from .core.errors import ConfigurationError
+    from .core.library import require_supported, resolve_library
+
+    try:
+        library_dir, source = configured_library(
+            Path(project_root).resolve() if project_root else find_repo_root_or_cwd(), library)
+        if library_dir is not None:
+            typer.echo(f"✓ Library (from {source}): {require_supported(resolve_library(library_dir)).describe()}")
+    except ConfigurationError as e:
+        typer.echo(f"✗ Library: {e}", err=True)
+        sys.exit(2)
 
     try:
         from .core.discovery import find_repo_root
@@ -463,6 +574,26 @@ def doctor(
         else:
             typer.echo(f"⚠ {dir_name}/ not found ({description})", err=True)
 
+    # Host toolchain: the reference library (goldens) and the host check need it,
+    # so a missing C compiler fails doctor.
+    from .generation.reference.build import describe_cache
+    from .utils.host_compiler import describe_host_toolchain
+
+    typer.echo("\nHost toolchain (reference goldens and host check):")
+    toolchain = describe_host_toolchain()
+    if toolchain.get("cc"):
+        typer.echo(f"✓ C compiler: {toolchain['cc']}")
+    else:
+        typer.echo(f"✗ C compiler: {toolchain.get('cc_error')}", err=True)
+        all_ok = False
+    cache = describe_cache()
+    if "error" in cache:
+        typer.echo(f"✗ reference library: {cache['error']}", err=True)
+        all_ok = False
+    else:
+        state = "built" if cache["built"] else "not built yet (builds on first use)"
+        typer.echo(f"✓ reference library {cache['key']}: {state} ({cache['library']})")
+
     # Hardware (J-Link/RTT) checks are informational: the FVP path never needs
     # them, so a missing tool is reported as missing without failing doctor.
     from .hardware.doctor import hardware_checks
@@ -471,6 +602,34 @@ def doctor(
     for check in hardware_checks(repo_root):
         marker = "✓" if check.ok else "⚠"
         typer.echo(f"{marker} {check.label}: {check.detail}")
+
+    # The kernel contract export is optional for a checkout (older ns-cmsis-nn have
+    # none) but never allowed to be present and wrong.
+    from .contract.ir import ContractError, load_contract_set
+    from .generation.utils.temp_sizer_probe import resolve_cmsis_nn_root
+
+    typer.echo("\nKernel contract (ns-cmsis-nn Tests/KernelContracts):")
+    cmsis_root = resolve_cmsis_nn_root()
+    try:
+        contracts = load_contract_set(cmsis_root)
+    except ContractError as error:
+        typer.echo(f"✗ kernel contract: {error}", err=True)
+        all_ok = False
+    else:
+        if contracts.present:
+            kinds = {}
+            for decl in contracts.functions.values():
+                kinds[decl.kind] = kinds.get(decl.kind, 0) + 1
+            typer.echo(f"✓ {contracts.path}: {len(contracts.functions)} public functions "
+                       f"({', '.join(f'{v} {k}' for k, v in sorted(kinds.items()))})")
+            if contracts.manifest_path is not None:
+                typer.echo(f"✓ {contracts.manifest_path}: {len(contracts.implementations)} implementations "
+                           f"(ns-cmsis-nn {contracts.library_version})")
+            else:
+                typer.echo("⚠ implementation manifest: absent (generation gates on the signature export only)")
+        else:
+            typer.echo(f"⚠ kernel contract: absent ({cmsis_root or 'no ns-cmsis-nn checkout resolved'}; "
+                       "contract-driven commands are unavailable)")
 
     if all_ok:
         typer.echo("\n✓ All preflight checks passed")

@@ -1,12 +1,11 @@
-# FP32 reductions use different addition orders. Bound relative error per row width;
-# absolute tolerance stays zero so zero components must remain zero.
+# The width-100 rows take the generator's derived bound, (width / 2 + 4) u relative. The narrow
+# and epsilon rows state tighter comparisons; atol zero keeps zero components zero there.
 name: l2_norm_query_embedding_f32
 operator: L2Normalization
 suite: float
 tensor_dtypes: {input: FP32, output: FP32}
 input_shape: [1, 100]
 required_kernel_symbols: [arm_nn_l2_normalization_f32]
-comparison: {atol: 0.0, rtol: 4.5e-6}
 hint: {pattern: signed}
 ---
 name: l2_norm_result_embedding_f32
@@ -15,7 +14,6 @@ suite: float
 tensor_dtypes: {input: FP32, output: FP32}
 input_shape: [1, 100]
 required_kernel_symbols: [arm_nn_l2_normalization_f32]
-comparison: {atol: 0.0, rtol: 4.5e-6}
 hint: {pattern: nonnegative}
 ---
 name: l2_norm_multirow_tail_f32

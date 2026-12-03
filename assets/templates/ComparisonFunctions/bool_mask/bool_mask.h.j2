@@ -1,7 +1,0 @@
-#ifndef {{ name|upper }}_H
-#define {{ name|upper }}_H
-#include <stdbool.h>
-#include "arm_nnfunctions.h"
-static const bool {{ name }}_input[] = { {{ input_array_str }} };
-static const {{ output_dtype }} {{ name }}_expected_output[] = { {{ expected_array_str }} };
-#endif
