@@ -732,6 +732,13 @@ typedef struct
     int32_t target;
 } HctFloatActivationTargetParams;
 
+/* ns-cmsis-nn arm_reduce_sum_f32 (named variant): float32 sums from +0 in row-major order. Bit d of axis_mask reduces input dim d. route 0: one running sum (every scalar-target path; Helium's spatial, middle-block and generic paths); route 1: Helium's flatten path, element j in lane j % 4, lanes added left to right. */
+typedef struct
+{
+    int32_t axis_mask;
+    int32_t route;
+} HctReduceSumF32CmsisParams;
+
 /* The float32 leg an ns-cmsis-nn kernel runs (named variants): 0 Helium, 1 scalar with an FPU (fused as GCC -Ofast contracts), 2 soft float (nothing fused). */
 typedef struct
 {
@@ -1308,6 +1315,12 @@ int32_t hct_ref_reduce_sum_f16_f32acc(const HctReduceF16AccParams *params,
     const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
 /* inputs [input:float16] -> outputs [output:float16] */
 int32_t hct_ref_mean_f16_f32acc(const HctReduceF16AccParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input:float32] -> outputs [output:float32] */
+int32_t hct_ref_reduce_sum_f32_cmsis(const HctReduceSumF32CmsisParams *params,
+    const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
+/* inputs [input:float32] -> outputs [output:float32] */
+int32_t hct_ref_l2_normalization_f32_cmsis(const HctCmsisTargetParams *params,
     const HctTensor *inputs, int32_t num_inputs, HctTensor *outputs, int32_t num_outputs);
 /* inputs [input:float16, input_weights:float16, recurrent_weights:float16, bias:float16] -> outputs [output:float16] */
 int32_t hct_ref_lstm_f16_mve(const HctLstmFloatParams *params,

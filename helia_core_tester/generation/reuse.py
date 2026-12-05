@@ -47,6 +47,11 @@ _EXTERNAL_GENERATOR_SOURCES = (
     Path("helia_core_tester") / "core" / "path_layout.py",
 )
 
+# Packages outside generation/ whose every module decides emitted bytes: the
+# contract package binds and renders every kernel call site and checks the
+# prototypes, so an edit there must invalidate reused cases.
+_EXTERNAL_GENERATOR_PACKAGES = (Path("helia_core_tester") / "contract",)
+
 # Subtrees (or single files) of the ns-cmsis-nn checkout that are generation
 # inputs: the public headers drive the temp-sizer probe's choice of template
 # variant, the exported kernel contract (contract/ir.py) is what call-site
@@ -92,6 +97,16 @@ def _iter_generator_sources() -> Iterator[Path]:
     repo_root = find_repo_root()
     for relative in _EXTERNAL_GENERATOR_SOURCES:
         yield repo_root / relative
+    for relative in _EXTERNAL_GENERATOR_PACKAGES:
+        package_root = repo_root / relative
+        if not (package_root / "__init__.py").is_file():
+            raise FileNotFoundError(
+                f"Generator package not found: {package_root}. A reuse stamp computed without it "
+                f"would validate cases whose call sites it rendered differently."
+            )
+        for path in sorted(package_root.rglob("*.py")):
+            if "__pycache__" not in path.parts:
+                yield path
 
     # The C reference library computes goldens and is not Python.
     for path in sorted(_REFERENCE_ROOT.rglob("*")):

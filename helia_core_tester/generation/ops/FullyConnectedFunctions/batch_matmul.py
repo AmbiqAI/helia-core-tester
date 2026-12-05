@@ -304,7 +304,8 @@ class OpBatchMatMul(OperationBase):
 
                 call = faithful_call(input_lhs_data, input_rhs_data)
                 output_data = self.reference_golden(call).reshape(output_shape)
-                kf.check_within_bound(name, output_data, call.inputs["lhs"], call.inputs["rhs"], None, float_dtype)
+                kf.check_within_bound(name, kf.unclamped_output(call), call.inputs["lhs"], call.inputs["rhs"], None,
+                                      float_dtype)
                 probe = lambda ops: faithful_call(ops[0], ops[1]).output().reshape(output_shape)  # noqa: E731
                 comparison = kf.comparison_context(self, float_dtype)
             else:
@@ -315,9 +316,12 @@ class OpBatchMatMul(OperationBase):
                     {"output": output_shape})
                 output_data = self.reference_golden(call)
                 probe = self.reference_probe
-                # Each output is a K-term dot product (K = the LHS inner dimension), no bias.
+                # Each output is a K-term dot product (K = the LHS inner dimension), no bias. Only CMSIS's
+                # non-adjoint path (arm_nn_mat_mult_nt_t_f16) falls back to a float32 sum; its adjoint loops
+                # accumulate in float16 there too.
                 inner = int(input_lhs_shape[-2] if adj_x else input_lhs_shape[-1])
-                comparison = exact_comparison(self, call, inner, float_dtype)
+                comparison = exact_comparison(self, call, inner, float_dtype,
+                                              scalar_float32=not adj_x and adj_y)
             output_data, nonfinite_context = self.apply_nonfinite_policy(
                 output_data, reference=probe, inputs=[input_lhs_data, input_rhs_data]
             )

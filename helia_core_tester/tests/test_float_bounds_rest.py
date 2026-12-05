@@ -228,14 +228,26 @@ def _reduce_bound(call, mean):
     return atol, 2 * U[call.inputs["input"].dtype]
 
 
-@pytest.mark.parametrize("name,mean", [("mean_float_axis_hw_f32", True), ("reduce_sum_float_axis_c_f32", False),
-                                       ("reduce_sum_float_axis_hwc_f32", False)])
 @pytest.mark.parametrize("cpu,numerics", [("cortex-m55", "shipped"), ("cortex-m55", "bounded"),
                                           ("cortex-m0", "shipped")])
-def test_float32_reductions_carry_the_summation_bound_on_every_build(generate, name, mean, cpu, numerics):
-    case = generate(name, cpu, numerics)
-    assert case.entry == ("mean_f32" if mean else "reduce_sum_f32")
-    _assert_widened(case, *_reduce_bound(case.call, mean))
+def test_float32_mean_carries_the_summation_bound_on_every_build(generate, cpu, numerics):
+    case = generate("mean_float_axis_hw_f32", cpu, numerics)
+    assert case.entry == "mean_f32"
+    _assert_widened(case, *_reduce_bound(case.call, True))
+
+
+@pytest.mark.parametrize("name,route", [("reduce_sum_float_axis_c_f32", 1), ("reduce_sum_float_axis_hwc_f32", 1),
+                                        ("reduce_sum_float_axis_hw_f32", 0)])
+@pytest.mark.parametrize("cpu,target", [("cortex-m55", 0), ("cortex-m4", 1), ("cortex-m0", 2)])
+def test_float32_reduce_sum_is_emulated_on_the_shipped_build_and_bounded_elsewhere(generate, name, route, cpu, target):
+    shipped = generate(name, cpu, "shipped")
+    assert shipped.entry == "reduce_sum_f32_cmsis"
+    # Only Helium's flatten path leaves the running order.
+    assert shipped.call.params["route"] == (route if target == 0 else 0)
+    _assert_defaults(shipped)
+    bounded = generate(name, cpu, "bounded")
+    assert bounded.entry == "reduce_sum_f32"
+    _assert_widened(bounded, *_reduce_bound(bounded.call, False))
 
 
 @pytest.mark.parametrize("name,mean", [("mean_float_axis_hwc_f16", True), ("reduce_sum_float_axis_hc_f16", False)])
@@ -251,10 +263,14 @@ def test_float16_reductions_are_emulated_on_the_shipped_build_and_bounded_elsewh
 @pytest.mark.parametrize("numerics", ["shipped", "bounded"])
 def test_a_nonfinite_reduction_keeps_its_probe_and_mask(generate, numerics):
     case = generate("reduce_sum_float_nonfinite_nan_f32", "cortex-m55", numerics)
-    assert case.entry == "reduce_sum_f32"
+    assert case.entry == ("reduce_sum_f32_cmsis" if numerics == "shipped" else "reduce_sum_f32")
     np.testing.assert_array_equal(case.op.reference_probe(list(case.call.inputs.values())), case.golden)
     assert np.isnan(case.golden).any()
-    assert np.isfinite(case.atol) and case.widened_by()[0] > 0
+    assert np.isfinite(case.atol)
+    if numerics == "bounded":
+        assert case.widened_by()[0] > 0
+    else:
+        _assert_defaults(case)
 
 
 # ------------------------------------------------------------------------------------------------- SVDF

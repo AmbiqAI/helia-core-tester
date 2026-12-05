@@ -12,7 +12,7 @@
 {% endfor %}
 {% include "common/standalone/runtime_common.j2" %}
 {% from "common/standalone/runtime_common.j2" import helia_guard_declare %}
-{% from "common/standalone/validation.j2" import validation_outputs with context %}
+{% from "common/standalone/validation.j2" import routed_validation_outputs with context %}
 
 {% if harness_benchmark %}
 {% include "common/standalone/benchmark.j2" %}
@@ -352,7 +352,7 @@ int32_t {{ name }}_test_case_run(void)
 #else
     HELIA_VALIDATE_STATUS("{{ label }}", status);
 
-{{ validation_outputs(validation_mode_token | default("TOLERANT_INT"), validation_tolerance | default(1)) }}
+{{ routed_validation_outputs(validation_mode_token | default("TOLERANT_INT"), validation_tolerance | default(1)) }}
 #endif
     {% elif expected_status | default("ARM_CMSIS_NN_SUCCESS") != "ARM_CMSIS_NN_SUCCESS" %}
     HELIA_GUARD_CHECK_UNTOUCHED({{ name }}_output, "{{ label }} output", failures);
@@ -367,7 +367,7 @@ int32_t {{ name }}_test_case_run(void)
     {% if pool.validation is not none %}
 {{ pool.validation }}
     {% else %}
-{{ validation_outputs(validation_mode_token | default("TOLERANT_INT"), validation_tolerance | default(1)) }}
+{{ routed_validation_outputs(validation_mode_token | default("TOLERANT_INT"), validation_tolerance | default(1)) }}
     {% endif %}
     {% endif %}
     HELIA_VALIDATE_RETURN_FAILURES(failures);

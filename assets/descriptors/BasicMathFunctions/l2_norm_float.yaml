@@ -1,5 +1,6 @@
-# The width-100 rows take the generator's derived bound, (width / 2 + 4) u relative. The narrow
-# and epsilon rows state tighter comparisons; atol zero keeps zero components zero there.
+# The width-100 rows: shipped builds compare the kernel-faithful golden at rtol 1.3e-6, other builds the exact
+# golden widened by (width / 2 + 4) u; both with atol 0. The narrow and epsilon rows state tighter comparisons;
+# atol zero keeps zero components zero there.
 name: l2_norm_query_embedding_f32
 operator: L2Normalization
 suite: float

@@ -134,12 +134,32 @@ def transpose_window_taps(size: int, kernel: int, stride: int, pad: int, out: in
     return int(np.max(counts, initial=0))
 
 
-def exact_comparison(op, call, k: int, dtype) -> Dict[str, Any]:
+def exact_comparison(op, call, k: int, dtype, *, scalar_float32: bool = False) -> Dict[str, Any]:
     """The comparison of an exact accumulating golden: assert_close's defaults widened by kf.linear_bound over
-    the k terms each output sums (bias included), at the unit roundoff of the kernel's dtype."""
+    the k terms each output sums (bias included), at the unit roundoff of the kernel's dtype.
+
+    `scalar_float32` marks a float16 kernel whose scalar fallback (no MVE float, or a float-autovectorize
+    coverage build) sums the exact float16 products in float32 and rounds once. That build gets
+    kf.float32_accumulation_bound instead, chosen in the generated C by the condition the fallback compiles
+    under (validation_scalar_route); the Helium route keeps the float16 bound. Whatever bound accumulates in
+    float32 must still fail an all-zero output (kf.check_discriminating)."""
+    from helia_core_tester.generation.kernel_dispatch import autovectorize_declines_if
     from helia_core_tester.generation.ops._shared import kernel_faithful as kf
 
-    return kf.comparison_context(op, dtype, *kf.linear_bound(operand_magnitude(call), k, dtype))
+    name = str(op.desc.get("name", "<case>"))
+    magnitude = operand_magnitude(call)
+    comparison = kf.comparison_context(op, dtype, *kf.linear_bound(magnitude, k, dtype))
+    stated = kf.descriptor_tightening(op.desc) is not None
+    if np.dtype(dtype) == np.float32 and not stated:
+        kf.check_discriminating(name, call.output(), comparison["validation_atol"], comparison["validation_rtol"])
+    if not scalar_float32 or np.dtype(dtype) != np.float16 or stated:
+        return comparison
+    scalar = kf.comparison_context(op, dtype, *kf.float32_accumulation_bound(magnitude, k, dtype))
+    kf.check_discriminating(f"{name} (float32 scalar fallback)", call.output(), scalar["validation_atol"],
+                            scalar["validation_rtol"])
+    return {**comparison, "validation_scalar_route": {"condition": autovectorize_declines_if("float16_t"),
+                                                      "atol": scalar["validation_atol"],
+                                                      "rtol": scalar["validation_rtol"]}}
 
 
 def weight_rng(op) -> np.random.Generator:
@@ -361,9 +381,11 @@ def conv_reference_case(op, kernel_info: Dict[str, Any], float_kernel: bool, flo
 
             # The kernel's own float16 arithmetic on Helium for this case's route, bit for bit.
             b_or_none = bias if use_bias else None
-            output = op.reference_golden(build(x, weights, b_or_none))
+            call = build(x, weights, b_or_none)
+            output = op.reference_golden(call)
             patches = conv_patches(x, kh, kw, window, output_shape[1:3])
-            kf.check_within_bound(name, output.reshape(n, -1, out_c), patches, np.broadcast_to(
+            # The bound covers the unclamped sum; a fused activation's clamp is not rounding error.
+            kf.check_within_bound(name, kf.unclamped_output(call).reshape(n, -1, out_c), patches, np.broadcast_to(
                 weights.reshape(1, out_c, -1), (n, out_c, patches.shape[-1])), b_or_none, float_dtype)
 
             def probe(ops):
@@ -380,7 +402,8 @@ def conv_reference_case(op, kernel_info: Dict[str, Any], float_kernel: bool, flo
         output = op.reference_golden(call)
         # Each output sums the in-range taps of its group's filt_c channels, plus the bias.
         k = (window_taps(h, kh, sh, ph, dh, oh) * window_taps(w, kw, sw, pw, dw, ow) * filt_c + int(use_bias))
-        return {**result, "output": output, "comparison": exact_comparison(op, call, k, float_dtype)}
+        return {**result, "output": output,
+                "comparison": exact_comparison(op, call, k, float_dtype, scalar_float32=True)}
 
     kind = "s16" if kernel_info["input_c_type"] == "int16_t" else "s8"
     # An s16 case may pin an int32 bias (bias_dtype: S32): int32 accumulation, TFLite's int32 requantization.
@@ -585,7 +608,8 @@ def depthwise_faithful_case(op, x, weights, bias, kh, kw, mult, window, output_s
             return kf.depthwise_f16_mve_call(xx, ww, bb, window=window, out_hw=out_hw, acc16=route["acc16"],
                                              acc32=route.get("acc32", False),
                                              activation=activation)
-    output = op.reference_golden(call_for(x, weights, bias)).reshape(output_shape)
+    call = call_for(x, weights, bias)
+    output = op.reference_golden(call).reshape(output_shape)
 
     # Bound: every output is a dot over its KH * KW taps (padded ones zero) plus the bias as one more tap.
     n, oh, ow, oc = output_shape
@@ -595,7 +619,8 @@ def depthwise_faithful_case(op, x, weights, bias, kh, kw, mult, window, output_s
     b = np.zeros(oc, dtype) if bias is None else np.asarray(bias, dtype)
     rhs = np.concatenate([weights.reshape(kh * kw, oc).T, b[:, None]], axis=-1)[:, None, :]
     with np.errstate(invalid="ignore", over="ignore"):
-        kf.check_within_bound(name, output.transpose(3, 0, 1, 2).reshape(oc, -1, 1), lhs, rhs, None, dtype)
+        unclamped = kf.unclamped_output(call).reshape(output_shape)
+        kf.check_within_bound(name, unclamped.transpose(3, 0, 1, 2).reshape(oc, -1, 1), lhs, rhs, None, dtype)
 
     bias_shape = (0,) if bias is None else np.shape(bias)
 
@@ -670,7 +695,8 @@ def depthwise_reference_case(op, kernel_info: Dict[str, Any], float_kernel: bool
         output = op.reference_golden(call)
         # Channels stay independent: each output sums its in-range taps, plus the bias.
         k = window_taps(h, kh, sh, ph, dh, oh) * window_taps(w, kw, sw, pw, dw, ow) + int(use_bias)
-        return {**result, "output": output, "comparison": exact_comparison(op, call, k, float_dtype)}
+        return {**result, "output": output,
+                "comparison": exact_comparison(op, call, k, float_dtype, scalar_float32=True)}
 
     kind = "s16" if kernel_info["input_c_type"] == "int16_t" else "s8"
     weight_dtype = str(desc.get("weight_dtype", "S8")).upper()
@@ -758,7 +784,9 @@ def transpose_conv_reference_case(op, kernel_info: Dict[str, Any], float_kernel:
     if padding == "same":
         oh, ow = h * sh, w * sw
     elif padding == "valid":
-        oh, ow = (h - 1) * sh + kh, (w - 1) * sw + kw
+        # Keras deconv_output_length: a kernel shorter than its stride still leaves stride - kernel
+        # bias-only rows (columns) after the last scattered window.
+        oh, ow = h * sh + max(kh - sh, 0), w * sw + max(kw - sw, 0)
     else:
         raise ValueError(f"{name}: unknown padding {padding!r}")
     output_shape = (n, oh, ow, out_c)
@@ -830,6 +858,8 @@ def transpose_conv_reference_case(op, kernel_info: Dict[str, Any], float_kernel:
         lo, hi = value_range(desc, "wide_bias", ())
         signs = np.where(wrng.integers(0, 2, size=out_c) == 0, -1.0, 1.0)
         bias_q = np.round(signs * wrng.uniform(lo, hi, size=out_c)).astype(np.int64)
+    # As for FullyConnected: emit NULL for a bias-less case, compute the golden on zeros.
+    emitted_bias = bias_q
     if bias_q is None and kind == "s16":
         bias_q = np.zeros(out_c, np.int64)
     real_bias = (bias_q.astype(np.float64) * in_quant.scale * qfilter.scales.astype(np.float64)
@@ -868,5 +898,5 @@ def transpose_conv_reference_case(op, kernel_info: Dict[str, Any], float_kernel:
     quant_params = {"per_channel": True, "multiplier_array": builder.format_array_as_c_literal(multiplier),
                     "shift_array": builder.format_array_as_c_literal(shift)}
     return {"input_shape": input_shape, "output_shape": output_shape, "input": x_q, "weights": qfilter.values,
-            "biases": bias_q, "output": output, "params": params, "quant_params": quant_params,
+            "biases": emitted_bias, "output": output, "params": params, "quant_params": quant_params,
             "filter_operand": qfilter.values, "bias_operand": bias_operand}
