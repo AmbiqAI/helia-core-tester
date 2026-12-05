@@ -162,3 +162,50 @@ def test_a_custom_validation_block_cannot_drop_the_scalar_route(tmp_path: Path, 
                         lambda pool, *a, **k: replace(real(pool, *a, **k), validation="    /* custom */"))
     with pytest.raises(HarnessError, match="scalar-route tolerance"):
         _generate("fully_connected_float_k1024_n5_f16", "bounded", tmp_path)
+
+
+# ------------------------------------------------------------------- the hardware bridge
+
+@pytest.mark.parametrize("cpu, branch", [("cortex-m55", "helium"), ("cortex-m55-dsp", "scalar")])
+def test_bridge_takes_the_branch_the_board_firmware_compiles(cpu, branch, tmp_path: Path) -> None:
+    from helia_core_tester.hardware import generated_test_bridge as bridge
+
+    _, source = _generate("fully_connected_float_k1024_n5_f16", "bounded", tmp_path)
+    scalar, helium = _branches(source)
+    want = {"scalar": scalar, "helium": helium}[branch]
+    case = next(tmp_path.iterdir())
+    resolved = {"mode": "float", "atol": 1.0, "rtol": 1.0}
+    got = bridge._emitted_float_comparison(case, resolved, cpu)
+    assert (got["atol"], got["rtol"]) == pytest.approx(want, rel=1e-6)
+
+
+@pytest.mark.parametrize("cpu, match", [(None, "needs the board CPU"), ("cortex-m99", "Unsupported CPU")])
+def test_bridge_refuses_a_routed_validation_it_cannot_resolve(cpu, match, tmp_path: Path) -> None:
+    from helia_core_tester.hardware import generated_test_bridge as bridge
+
+    _generate("fully_connected_float_k1024_n5_f16", "bounded", tmp_path)
+    with pytest.raises(ValueError, match=match):
+        bridge._emitted_float_comparison(next(tmp_path.iterdir()), {"mode": "float", "atol": 1.0, "rtol": 1.0}, cpu)
+
+
+def test_bridge_leaves_an_unrouted_source_alone() -> None:
+    from helia_core_tester.hardware import generated_test_bridge as bridge
+
+    source = "#if !defined(ARM_MATH_MVEI)\n    a();\n#else\n    b();\n#endif\n"
+    assert bridge._board_float_route(source, None) == source
+
+
+@pytest.mark.parametrize("cpu, kept", [("cortex-m55", "0.5f"), ("cortex-m55-dsp", "0.25f")])
+def test_bridge_reduces_a_routed_mask_to_one_definition_and_call(cpu, kept) -> None:
+    from helia_core_tester.hardware import generated_test_bridge as bridge
+
+    def masked(atol: str) -> str:
+        return ("    static const uint8_t c_expected_mask[] = {\n0, 1\n    };\n"
+                f"    HELIA_VALIDATE_FLOATS_MASKED(\n        c_output,\n        c_expected_output,\n"
+                f"        c_expected_mask,\n        2,\n        {atol},\n        0.001f,\n        20,\n        failures\n    );\n")
+    source = (f"    HELIA_VALIDATE_STATUS(\"c\", status);\n\n{_SCALAR_IF}\n{masked('0.25f')}#else\n"
+              f"{masked('0.5f')}#endif\n    HELIA_VALIDATE_RETURN_FAILURES(failures);\n")
+    out = bridge._board_float_route(source, cpu)
+    assert out.count("HELIA_VALIDATE_FLOATS_MASKED(") == 1 and out.count("c_expected_mask[] =") == 1
+    assert kept in out and "#if" not in out and "#else" not in out and "#endif" not in out
+    assert out.endswith("    HELIA_VALIDATE_RETURN_FAILURES(failures);\n")

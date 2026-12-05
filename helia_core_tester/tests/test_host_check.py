@@ -436,15 +436,17 @@ def test_scratch_capacity_reason(cpu, mode, output, advisory) -> None:
         assert f"scratch sized for {cpu}" in reason and "arm_avgpool_s8_get_buffer_size asks 256" in reason
 
 
-def _printing_case(root: Path, name: str, text: str, ok: bool) -> Path:
+def _printing_case(root: Path, name: str, text: str, ok: bool, end: str | None = None) -> Path:
+    """`end` replaces the harness finish, e.g. a crash after the output is printed."""
     import yaml
 
     case = root / "Fam" / name
     (case / "includes").mkdir(parents=True)
+    finish = end or f"helia_test_finish({0 if ok else 1});"
     (case / f"{name}.c").write_text(
-        "#include <stdint.h>\n#include <stdio.h>\n"
+        "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
         "extern void helia_test_finish(int32_t failures);\n"
-        f"int main(void) {{ printf(\"%s\", {json.dumps(text)}); helia_test_finish({0 if ok else 1}); return 0; }}\n"
+        f"int main(void) {{ printf(\"%s\", {json.dumps(text)}); fflush(stdout); {finish} return 0; }}\n"
     )
     (case / "descriptor.yaml").write_text(yaml.safe_dump({"name": name, "operator": "AvgPool"}))
     return case
@@ -465,3 +467,13 @@ def test_scratch_over_capacity_on_a_richer_target_is_advisory(tmp_path, cache) -
     _printing_case(m4, "case_scratch", _OVER, ok=False)
     report = hk.run_host_check([m4], tree, mode="dsp", cache_root=cache)
     assert not report.ok and [f["name"] for f in report.failures] == ["case_scratch"] and not report.advisory
+
+
+@pytest.mark.parametrize("end", ["abort();", "exit(2);"])
+def test_scratch_over_capacity_then_a_crash_still_blocks(tmp_path, cache, end) -> None:
+    tree = _checkout(tmp_path)
+    m55 = tmp_path / "gen" / "cortex-m55"
+    _printing_case(m55, "case_scratch_crash", _OVER, ok=False, end=end)
+    report = hk.run_host_check([m55], tree, mode="dsp", cache_root=cache)
+    assert not report.ok and not report.advisory
+    assert [f["name"] for f in report.failures] == ["case_scratch_crash"]

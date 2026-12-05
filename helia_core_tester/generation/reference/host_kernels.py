@@ -517,7 +517,8 @@ def run_host_check(
         if result.passed:
             continue
         cls = classes[case_dir]
-        if cls.status == STATUS_BLOCKING and result.kind == host_build.KIND_CASE_FAIL:
+        # Exit 1 is the harness reporting failures; a crash or other exit stays blocking.
+        if cls.status == STATUS_BLOCKING and result.kind == host_build.KIND_CASE_FAIL and result.exit_code == 1:
             reason = scratch_capacity_reason(target_cpus.get(case_dir), mode, result.stdout)
             if reason is not None:
                 cls = CaseClass(STATUS_ADVISORY, reason)

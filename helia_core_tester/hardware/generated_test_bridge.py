@@ -39,6 +39,7 @@ from .kernel_registry import (
 )
 from .pathutil import display_path
 from helia_core_tester.generation.io.descriptors import descriptor_matches_op
+from helia_core_tester.generation.kernel_dispatch import autovectorize_declines_if
 from helia_core_tester.generation.io.dtypes import (
     default_comparison_for_dtype,
     descriptor_matches_dtype_filter,
@@ -331,16 +332,45 @@ def _comparison_from_generated_source(source_text: str) -> dict[str, int | float
     raise UnsupportedGeneratedTestError("Could not find a concrete HELIA_VALIDATE_OUTPUTS(...) call in generated source")
 
 
-def _emitted_float_comparison(directory: Path, resolved: dict) -> dict:
+_FLOAT_ROUTE_FEATURES = {
+    autovectorize_declines_if("float16_t"): "mve_f16",
+    autovectorize_declines_if("float"): "mvef",
+}
+_ROUTED_VALIDATION = re.compile(
+    r"^[ \t]*#if[ \t]+(?P<cond>" + "|".join(map(re.escape, _FLOAT_ROUTE_FEATURES)) + r")[ \t]*\n"
+    r"(?P<scalar>.*?)^[ \t]*#else[ \t]*\n(?P<vector>.*?)^[ \t]*#endif\b[^\n]*\n?",
+    re.DOTALL | re.MULTILINE,
+)
+
+
+def _board_float_route(source: str, cpu: Optional[str]) -> str:
+    """`source` with each routed validation (validation.j2's routed_validation_outputs) reduced to the
+    branch the board's firmware compiles. Board firmware never defines the coverage-only
+    HELIA_CMSIS_NN_FLOAT_AUTOVECTORIZE, so the scalar branch applies exactly when the CPU lacks the
+    MVE float feature the condition names."""
+    if _ROUTED_VALIDATION.search(source) is None:
+        return source
+    if cpu is None:
+        raise ValueError("a routed float validation needs the board CPU to pick its branch")
+    from helia_core_tester.generation.kernel_gate import cpu_features
+
+    features = cpu_features(cpu)  # ValueError on an unknown CPU
+    return _ROUTED_VALIDATION.sub(
+        lambda m: m.group("vector" if _FLOAT_ROUTE_FEATURES[m.group("cond")] in features else "scalar"), source)
+
+
+def _emitted_float_comparison(directory: Path, resolved: dict, cpu: Optional[str] = None) -> dict:
     """A float case's comparison as its generated source states it: the generator may tighten the
     descriptor's comparison to the kernel-faithful tolerance or widen it by a derived bound, and the
-    hardware leg must judge the case the way the FVP leg does. Non-float cases keep `resolved`."""
+    hardware leg must judge the case the way the FVP leg does. A routed comparison takes the branch
+    `cpu`'s firmware compiles. Non-float cases keep `resolved`."""
     if resolved.get("mode") != "float":
         return resolved
     try:
         source = _find_source_file(directory).read_text(encoding="utf-8")
     except (UnsupportedGeneratedTestError, OSError):
         return resolved
+    source = _board_float_route(source, cpu)
     try:
         emitted = _comparison_from_generated_source(source)
         if emitted.get("mode") == "float":
@@ -708,6 +738,7 @@ def discover_generated_tests(
         descriptor["resolved_comparison"] = _emitted_float_comparison(
             directory,
             resolve_comparison(descriptor, descriptor.get("resolved_tensor_dtypes")),
+            cpu,
         )
         results.append(GeneratedTestCase(name=name, cpu=cpu, family=family, directory=directory, descriptor=descriptor, suite=suite))
         if limit is not None and len(results) >= limit:
@@ -722,6 +753,7 @@ def _persist_nonfinite_mask(generated_test: GeneratedTestCase, bundle: CaseBundl
     try:
         source = _find_source_file(generated_test.directory).read_text(encoding="utf-8")
         source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source, flags=re.DOTALL)
+        source = _board_float_route(source, generated_test.cpu)
         header = _find_header_file(generated_test.directory).read_text(encoding="utf-8")
         if len(re.findall(r"\bHELIA_VALIDATE_FLOATS_MASKED\s*\(", source)) != 1:
             raise ValueError("missing or ambiguous masked validation calls")

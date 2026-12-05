@@ -513,8 +513,16 @@ def test_sigmoid_restatement_is_the_checkouts_sigmoid(tmp_path: Path) -> None:
     except HostCompilerMissing:
         pytest.skip("no host C compiler")
     (tmp_path / "probe.c").write_text(_SIGMOID_PROBE)
-    # GCC -Ofast on cortex-m55 fuses the table interpolation; contract it on the host too.
-    fma = ["-mfma"] if platform.machine().lower() in {"x86_64", "amd64"} else []
+    # GCC -Ofast on cortex-m55 fuses the table interpolation; contract it on the host too. An x86-64 host
+    # needs -mfma for that, and a CPU without FMA would then die on SIGILL.
+    fma = []
+    if platform.machine().lower() in {"x86_64", "amd64"}:
+        (tmp_path / "has_fma.c").write_text('int main(void) { return __builtin_cpu_supports("fma") ? 0 : 1; }\n')
+        subprocess.run([cc, str(tmp_path / "has_fma.c"), "-o", str(tmp_path / "has_fma")], check=True,
+                       capture_output=True, text=True)
+        if subprocess.run([str(tmp_path / "has_fma")]).returncode != 0:
+            pytest.skip("the host CPU has no FMA, which the kernel's fused interpolation needs")
+        fma = ["-mfma"]
     subprocess.run([cc, "-O2", "-ffp-contract=fast", *fma, "-DARM_NN_ENABLE_F16=1", "-DARM_NN_ENABLE_F32=1",
                     f"-I{Path(root) / 'Include'}", str(tmp_path / "probe.c"), str(tables), "-o",
                     str(tmp_path / "probe")], check=True, capture_output=True, text=True)
