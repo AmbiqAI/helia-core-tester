@@ -90,6 +90,8 @@ class CaseResult:
     kind: str = KIND_CASE_FAIL
     exit_code: Optional[int] = None
     stderr: str = ""
+    # Head of a failing run's stdout: the harness prints its diagnostics before its verdict line.
+    stdout: str = ""
 
     @property
     def killed(self) -> bool:
@@ -303,6 +305,7 @@ def build_and_run_case(
             kind=KIND_CASE_FAIL,
             exit_code=run_proc.returncode,
             stderr=(run_proc.stderr or "")[-2000:],
+            stdout=(run_proc.stdout or "")[:8000],
         )
     return CaseResult(name, family, True, kind=KIND_PASS, exit_code=0)
 

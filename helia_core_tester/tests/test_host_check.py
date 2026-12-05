@@ -404,3 +404,76 @@ def test_target_cpu_comes_from_the_manifest(tmp_path, cache) -> None:
     (cases / "manifest.json").write_text(json.dumps({"run_seed": 3, "tests": tests}))
     report = hk.run_host_check([cases], tree, mode="m0", cache_root=cache)
     assert not report.ok and [f["name"] for f in report.failures] == ["case_entry_bad"]
+
+
+# ---- scratch reserved for the target CPU's kernels ----
+
+_OVER = "HELIA_SIZER_OVER_CAPACITY[arm_avgpool_s8_get_buffer_size]: 256 > 0\r\nAvgpool failed with status -1\r\n1 Failures\r\n"
+
+
+@pytest.mark.parametrize(
+    "cpu, mode, output, advisory",
+    [
+        ("cortex-m55", "dsp", _OVER, True),
+        ("cortex-m55", "m0", _OVER, True),
+        ("cortex-m4", "m0", _OVER, True),
+        # The host build has every capability the target has: its own sizer was under-reserved.
+        ("cortex-m4", "dsp", _OVER, False),
+        ("cortex-m0", "m0", _OVER, False),
+        # Unknown target: nothing is relaxed.
+        (None, "dsp", _OVER, False),
+        ("cortex-m99", "dsp", _OVER, False),
+        # Any other failure still blocks.
+        ("cortex-m55", "dsp", "Output mismatch at 3\r\n1 Failures\r\n", False),
+        ("cortex-m55", "dsp", "", False),
+        ("cortex-m55", "dsp", "HELIA_SIZER_OVER_CAPACITY[]: 256 > 0\r\n", False),
+    ],
+)
+def test_scratch_capacity_reason(cpu, mode, output, advisory) -> None:
+    reason = hk.scratch_capacity_reason(cpu, mode, output)
+    assert (reason is not None) == advisory
+    if advisory:
+        assert f"scratch sized for {cpu}" in reason and "arm_avgpool_s8_get_buffer_size asks 256" in reason
+
+
+def _printing_case(root: Path, name: str, text: str, ok: bool, end: str | None = None) -> Path:
+    """`end` replaces the harness finish, e.g. a crash after the output is printed."""
+    import yaml
+
+    case = root / "Fam" / name
+    (case / "includes").mkdir(parents=True)
+    finish = end or f"helia_test_finish({0 if ok else 1});"
+    (case / f"{name}.c").write_text(
+        "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+        "extern void helia_test_finish(int32_t failures);\n"
+        f"int main(void) {{ printf(\"%s\", {json.dumps(text)}); fflush(stdout); {finish} return 0; }}\n"
+    )
+    (case / "descriptor.yaml").write_text(yaml.safe_dump({"name": name, "operator": "AvgPool"}))
+    return case
+
+
+def test_scratch_over_capacity_on_a_richer_target_is_advisory(tmp_path, cache) -> None:
+    tree = _checkout(tmp_path)
+    m55 = tmp_path / "gen" / "cortex-m55"
+    _printing_case(m55, "case_scratch", _OVER, ok=False)
+    _printing_case(m55, "case_mismatch", "Output mismatch at 3\n1 Failures\n", ok=False)
+    report = hk.run_host_check([m55], tree, mode="dsp", cache_root=cache)
+    assert [a["name"] for a in report.advisory] == ["case_scratch"]
+    assert "scratch sized for cortex-m55 (mve)" in report.advisory[0]["reason"]
+    assert [f["name"] for f in report.failures] == ["case_mismatch"] and not report.ok
+
+    # The same over-capacity on a tree generated for the host build's own capabilities blocks.
+    m4 = tmp_path / "gen" / "cortex-m4"
+    _printing_case(m4, "case_scratch", _OVER, ok=False)
+    report = hk.run_host_check([m4], tree, mode="dsp", cache_root=cache)
+    assert not report.ok and [f["name"] for f in report.failures] == ["case_scratch"] and not report.advisory
+
+
+@pytest.mark.parametrize("end", ["abort();", "exit(2);"])
+def test_scratch_over_capacity_then_a_crash_still_blocks(tmp_path, cache, end) -> None:
+    tree = _checkout(tmp_path)
+    m55 = tmp_path / "gen" / "cortex-m55"
+    _printing_case(m55, "case_scratch_crash", _OVER, ok=False, end=end)
+    report = hk.run_host_check([m55], tree, mode="dsp", cache_root=cache)
+    assert not report.ok and not report.advisory
+    assert [f["name"] for f in report.failures] == ["case_scratch_crash"]

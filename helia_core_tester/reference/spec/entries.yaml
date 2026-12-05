@@ -660,6 +660,15 @@ structs:
       - [activation_type, int32]
       - [act_param, float32]
       - [target, int32]
+  HctReduceSumF32CmsisParams:
+    doc: >-
+      ns-cmsis-nn arm_reduce_sum_f32 (named variant): float32 sums from +0 in row-major order. Bit d of axis_mask
+      reduces input dim d. route 0: one running sum (every scalar-target path; Helium's spatial, middle-block and
+      generic paths); route 1: Helium's flatten path, element j in lane j % 4, lanes added left to right.
+    fields:
+      - [axis_mask, int32]
+      - [route, int32]
+
   HctCmsisTargetParams:
     doc: >-
       The float32 leg an ns-cmsis-nn kernel runs (named variants): 0 Helium, 1 scalar with an FPU (fused as GCC
@@ -1462,6 +1471,14 @@ kernels:
     params: HctReduceF16AccParams
     inputs: {input: float16}
     outputs: {output: float16}
+  reduce_sum_f32_cmsis:
+    params: HctReduceSumF32CmsisParams
+    inputs: {input: float32}
+    outputs: {output: float32}
+  l2_normalization_f32_cmsis:
+    params: HctCmsisTargetParams
+    inputs: {input: float32}
+    outputs: {output: float32}
 
   # Kernel-faithful float16 recurrent kernels on Helium (rnn_f16_mve.c).
   lstm_f16_mve:

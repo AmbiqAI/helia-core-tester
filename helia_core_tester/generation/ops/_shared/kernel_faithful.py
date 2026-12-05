@@ -143,6 +143,36 @@ def linear_bound(magnitude: np.ndarray, k: int, dtype) -> Tuple[float, float]:
     return (k + 2) * u * float(np.max(finite, initial=0.0)), 2.0 * u
 
 
+# An exact golden's comparison must still tell a working kernel from one that writes zeros: on at least this
+# share of the nonzero finite golden lanes, |golden| has to exceed the tolerance.
+ZERO_OUTPUT_PASS_LIMIT = 0.5
+
+
+class LooseToleranceError(ValueError):
+    """A case's derived tolerance would pass an all-zero output."""
+
+
+def zero_output_pass_fraction(golden: np.ndarray, atol: float, rtol: float) -> float:
+    """The share of nonzero finite golden lanes an all-zero output passes: |0 - g| <= atol + rtol |g|, the
+    harness's comparison (helia_test_runtime.c)."""
+    g = np.abs(np.asarray(golden, dtype=np.float64)).ravel()
+    g = g[np.isfinite(g) & (g > 0.0)]
+    if g.size == 0:
+        return 0.0
+    return float(np.mean(g <= float(atol) + float(rtol) * g))
+
+
+def check_discriminating(name: str, golden: np.ndarray, atol: float, rtol: float) -> None:
+    """Refuse a comparison under which an all-zero output passes ZERO_OUTPUT_PASS_LIMIT of the golden."""
+    if not (np.isfinite(atol) and np.isfinite(rtol)) or atol < 0 or rtol < 0:
+        raise LooseToleranceError(f"{name}: tolerance must be finite and non-negative, got atol {atol!r}, "
+                                  f"rtol {rtol!r}")
+    share = zero_output_pass_fraction(golden, atol, rtol)
+    if share >= ZERO_OUTPUT_PASS_LIMIT:
+        raise LooseToleranceError(f"{name}: atol {atol:.3g}, rtol {rtol:.3g} pass an all-zero output on "
+                                  f"{share:.0%} of the golden's nonzero lanes")
+
+
 def check_close_to_exact(name: str, call: ReferenceCall, exact: ReferenceCall, atol: float) -> None:
     """An approximating variant (kernel activation tables) must stay within `atol` of the exact
     reference on every finite lane, or the emulation itself is wrong."""
@@ -395,6 +425,40 @@ def reduce_f16_f32acc_call(x: np.ndarray, axes, *, mean: bool, route: int) -> Re
     out = tuple(1 if d in axes else int(s) for d, s in enumerate(x.shape))
     return ReferenceCall("mean_f16_f32acc" if mean else "reduce_sum_f16_f32acc",
                          {"axis_mask": sum(1 << a for a in axes), "route": int(route)}, {"input": x}, {"output": out})
+
+
+def reduce_sum_f32_cmsis_call(x: np.ndarray, axes, target: int) -> ReferenceCall:
+    """arm_reduce_sum_f32 on float target `target`. It shares arm_reduce_sum_f16's path selection
+    (reduce_f16_route), but only Helium's flatten path leaves the running order: four float32 lanes."""
+    if target not in (0, 1, 2):
+        raise ValueError(f"unknown float32 target {target!r}")
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    axes = sorted(set(int(a) for a in axes))
+    route = reduce_f16_route("sum", x.shape, axes) if target == 0 else 0
+    out = tuple(1 if d in axes else int(s) for d, s in enumerate(x.shape))
+    return ReferenceCall("reduce_sum_f32_cmsis", {"axis_mask": sum(1 << a for a in axes), "route": int(route)},
+                         {"input": x}, {"output": out})
+
+
+def l2_normalization_f32_cmsis_call(x: np.ndarray, target: int) -> ReferenceCall:
+    """arm_nn_l2_normalization_f32 on float target `target` over the last dim."""
+    if target not in (0, 1, 2):
+        raise ValueError(f"unknown float32 target {target!r}")
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    return ReferenceCall("l2_normalization_f32_cmsis", {"target": int(target)}, {"input": x}, {"output": x.shape})
+
+
+def check_relative_to_exact(name: str, emulated: np.ndarray, exact: np.ndarray, rtol: float) -> None:
+    """|emulated - exact| <= rtol |exact| on every lane where both are finite, or the emulation is wrong."""
+    a = np.asarray(emulated, np.float64)
+    b = np.asarray(exact, np.float64)
+    finite = np.isfinite(a) & np.isfinite(b)
+    with np.errstate(invalid="ignore"):
+        excess = np.where(finite, np.abs(a - b) - rtol * np.abs(b), -np.inf)
+    if np.any(excess > 0):
+        i = np.unravel_index(int(np.argmax(excess)), excess.shape)
+        raise KernelDeviationError(f"{name}: emulated route result {a[i]!r} at {i} is {abs(a[i] - b[i]):.3e} from "
+                                   f"the exact {b[i]!r}, beyond {rtol:.2e} relative")
 
 
 def reduce_operands(x: np.ndarray, axes, *, mean: bool) -> Tuple[np.ndarray, np.ndarray]:

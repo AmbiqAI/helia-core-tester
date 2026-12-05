@@ -102,6 +102,48 @@ def test_generator_version_hash_covers_templates_and_sources(monkeypatch, tmp_pa
     assert reuse.generator_version_hash() != baseline
 
 
+def test_generator_sources_include_the_contract_package() -> None:
+    sources = {path.resolve() for path in reuse._iter_generator_sources()}
+    contract_root = Path(reuse.__file__).resolve().parents[1] / "contract"
+    expected = {path.resolve() for path in contract_root.rglob("*.py") if "__pycache__" not in path.parts}
+
+    assert {contract_root / "render.py", contract_root / "bind.py"} <= expected
+    assert expected <= sources
+
+
+def _external_package(tmp_path: Path) -> Path:
+    package = tmp_path / "contract_pkg"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "render.py").write_text("CALL = 'arm_fn(a, b)'\n")
+    return package
+
+
+def test_editing_a_contract_module_changes_the_generator_hash(monkeypatch, tmp_path: Path) -> None:
+    package = _external_package(tmp_path)
+    monkeypatch.setattr(reuse, "_EXTERNAL_GENERATOR_PACKAGES", (package,))
+    monkeypatch.setattr(reuse, "_environment_identity", lambda: {"lock_sha256": "aa"})
+
+    monkeypatch.setattr(reuse, "_version_hash_cache", None, raising=False)
+    baseline = reuse.generator_version_hash()
+
+    (package / "render.py").write_text("CALL = 'arm_fn(b, a)'\n")
+    monkeypatch.setattr(reuse, "_version_hash_cache", None, raising=False)
+    assert reuse.generator_version_hash() != baseline
+
+    (package / "render.py").unlink()
+    monkeypatch.setattr(reuse, "_version_hash_cache", None, raising=False)
+    assert reuse.generator_version_hash() != baseline
+
+
+def test_a_missing_contract_package_refuses_to_stamp(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(reuse, "_EXTERNAL_GENERATOR_PACKAGES", (tmp_path / "absent",))
+    monkeypatch.setattr(reuse, "_version_hash_cache", None, raising=False)
+
+    with pytest.raises(FileNotFoundError, match="Generator package not found"):
+        reuse.generator_version_hash()
+
+
 def test_stamp_round_trip_and_invalidation(tmp_path: Path) -> None:
     case_dir = _make_case(tmp_path, "BasicMathFunctions", "Add_s8_basic", stamp="abc")
 

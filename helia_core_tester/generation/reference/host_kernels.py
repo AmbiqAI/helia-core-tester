@@ -22,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -403,6 +404,34 @@ def classify_case(case_dir: Path, target_cpu: Optional[str], mode: str) -> CaseC
     return CaseClass(STATUS_BLOCKING)
 
 
+_SIZER_OVER_CAPACITY = re.compile(r"HELIA_SIZER_OVER_CAPACITY\[(\w+)\]: (-?\d+) > (-?\d+)")
+
+
+def scratch_capacity_reason(target_cpu: Optional[str], mode: str, output: str) -> Optional[str]:
+    """Why a failure is advisory when the host kernels need more scratch than the case reserved.
+
+    A case generated for a CPU with kernel capabilities the host build lacks sizes its scratch for
+    that CPU's kernels (cortex-m55's MVE sizers); the host build's other route needing more is a
+    property of the host build, not a defect the case can show. Returns None for any other failure,
+    or when the target CPU is unknown or has nothing the host build lacks, so those still block.
+    """
+    from helia_core_tester.core.cpu_targets import get_cpu_profile
+
+    match = _SIZER_OVER_CAPACITY.search(output or "")
+    if match is None or target_cpu is None:
+        return None
+    try:
+        target_caps = get_cpu_profile(target_cpu).capabilities & _KERNEL_CAPABILITIES
+    except (KeyError, ValueError):
+        return None
+    extra = sorted(target_caps - HOST_MODE_CAPABILITIES[mode])
+    if not extra:
+        return None
+    sizer, needed, reserved = match.groups()
+    return (f"scratch sized for {target_cpu} ({', '.join(extra)}) kernels: the host build's {sizer} "
+            f"asks {needed} bytes, the case reserves {reserved}")
+
+
 def headline(detail: str) -> str:
     """The most telling line of a failure detail: the first compiler/linker
     error or undefined symbol, else the last line (the harness's verdict)."""
@@ -440,6 +469,7 @@ def run_host_check(
     listed, recorded_seed = int_case_dirs(cases_roots)
     seed = seed if seed is not None else recorded_seed
     classes = {case: classify_case(case, cpu, mode) for case, cpu in listed}
+    target_cpus = dict(listed)
     cases = [case for case, cls in classes.items() if cls.status != STATUS_NOT_APPLICABLE]
     library = ensure_host_kernels(tree, mode, cache_root=cache_root, cc=cc, jobs=jobs)
     report = HostCheckReport(
@@ -487,6 +517,11 @@ def run_host_check(
         if result.passed:
             continue
         cls = classes[case_dir]
+        # Exit 1 is the harness reporting failures; a crash or other exit stays blocking.
+        if cls.status == STATUS_BLOCKING and result.kind == host_build.KIND_CASE_FAIL and result.exit_code == 1:
+            reason = scratch_capacity_reason(target_cpus.get(case_dir), mode, result.stdout)
+            if reason is not None:
+                cls = CaseClass(STATUS_ADVISORY, reason)
         record = {
             "family": result.family,
             "name": result.name,

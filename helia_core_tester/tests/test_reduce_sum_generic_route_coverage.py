@@ -154,10 +154,11 @@ def _c_floats(source: str, symbol: str) -> np.ndarray:
         "reduce_sum_float_axis_w_rows_tail_f32",
     ),
 )
-def test_shipped_golden_is_the_exact_sum_rounded_once(tmp_path, name):
+def test_shipped_golden_is_the_kernels_running_float32_sum(tmp_path, name):
     """Pins the artefact the suite ships, at the seed the suite generates with
-    (default_seed_for_case): each emitted golden is the exact sum of its emitted inputs over the
-    reduced axes, rounded once to float32."""
+    (default_seed_for_case): on the spatial path every target sums each kept element's reduced
+    inputs in one running float32 sum, in row-major order, so each emitted golden is that sum; it
+    stays within the float32 summation bound of the exact sum."""
     import math
 
     from helia_core_tester.generation.ops.BasicMathFunctions.reduce_sum import OpReduceSum
@@ -174,6 +175,14 @@ def test_shipped_golden_is_the_exact_sum_rounded_once(tmp_path, name):
     axes = tuple(a % inputs.ndim for a in np.atleast_1d(desc["axes"] if "axes" in desc else desc["axis"]))
     moved = np.moveaxis(inputs, axes, tuple(range(inputs.ndim - len(axes), inputs.ndim)))
     rows = moved.reshape(-1, int(np.prod([inputs.shape[a] for a in axes])))
-    want = np.array([math.fsum(r.tolist()) for r in rows]).astype(np.float32)
+    want = np.zeros(rows.shape[0], np.float32)
+    for i, row in enumerate(rows.astype(np.float32)):
+        acc = np.float32(0.0)
+        for v in row:
+            acc = np.float32(acc + v)
+        want[i] = acc
     assert want.size == golden.size
     np.testing.assert_array_equal(golden.astype(np.float32), want)
+    exact = np.array([math.fsum(r.tolist()) for r in rows])
+    bound = (rows.shape[1] + 2) * 2.0 ** -24 * np.abs(rows).sum(axis=1)
+    assert np.all(np.abs(golden.astype(np.float64) - exact) <= bound)

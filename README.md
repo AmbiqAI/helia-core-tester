@@ -1198,7 +1198,9 @@ uv run helia_core_tester full --cpu cortex-m55 --skip-host-check         # bypas
   per case: a case whose `required_capabilities` the host build lacks is *not applicable* and
   not run; a case the generator specialised for the target CPU (an `entry:` or `fault:` case, or
   FullyConnected s8 folding its bias into the MVE-only kernel sums) still runs, but its failure is
-  *advisory* (reported, not blocking); everything else blocks. The report lists all three.
+  *advisory* (reported, not blocking). So is a run that stops on `HELIA_SIZER_OVER_CAPACITY`: the
+  case reserved scratch for the target CPU's kernels and the host build's route asks for more.
+  Everything else blocks. The report lists all three.
 - `m0` kernels come from the checkout's own host reference build when it offers one
   (`NS_CMSIS_NN_HOST_REFERENCE=ON`: the library's CMake, every float width, `-O2
   -ffp-contract=off -fno-fast-math`, no DSP/MVE path). hct configures and builds it with the
@@ -1314,7 +1316,7 @@ Seeds:
   and `score` refuses to compare bundles drawn from different seeds.
 
 Generation reuse:
-- each generated case carries a `.stamp` over its descriptor document, the case name, target CPU, suite, seed, the identity of the ns-cmsis-nn checkout (commit when the checkout is a clean git tree, a content digest of its `Include/`, UnitTest TestData and `Tests/KernelContracts` export otherwise), and a generator-version hash (the generation sources, `core/cpu_targets.py`, `core/path_layout.py`, the templates under `assets/templates`, the C reference library under `helia_core_tester/reference`, a SHA-256 of `uv.lock` for the resolved dependency set, the Python version and machine architecture, and the host C compiler identity). Float precision is not a stamp input: it selects which descriptors a run generates, not what any one of them emits.
+- each generated case carries a `.stamp` over its descriptor document, the case name, target CPU, suite, seed, the identity of the ns-cmsis-nn checkout (commit when the checkout is a clean git tree, a content digest of its `Include/`, UnitTest TestData and `Tests/KernelContracts` export otherwise), and a generator-version hash (the generation sources, the `contract/` package that binds and renders every kernel call, `core/cpu_targets.py`, `core/path_layout.py`, the templates under `assets/templates`, the C reference library under `helia_core_tester/reference`, a SHA-256 of `uv.lock` for the resolved dependency set, the Python version and machine architecture, and the host C compiler identity). Float precision is not a stamp input: it selects which descriptors a run generates, not what any one of them emits.
 - a case whose stamp still matches is reused: no reference call, no file emission. Its manifest entry is rebuilt from the on-disk sidecar, so build and run see the same tree either way.
 - a case whose stamp does not match has its directory removed before regeneration, so output a previous descriptor emitted under a different file name cannot survive into the new build.
 - capability and kernel-symbol skips are re-evaluated every run, because a different ns-cmsis-nn checkout can add or remove a symbol.

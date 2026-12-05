@@ -62,7 +62,7 @@ def fc_reference_case(op, kernel_info: Dict[str, Any], float_kernel: bool, float
             call = kf.matmul_f16_mve_call(lhs, weights.reshape(1, out_units, features), bias if use_bias else None,
                                           route=0, acc16=acc16, activation=(lo, hi))
             output = op.reference_golden(call).reshape(output_shape)
-            kf.check_within_bound(name, output, call.inputs["lhs"], call.inputs["rhs"],
+            kf.check_within_bound(name, kf.unclamped_output(call), call.inputs["lhs"], call.inputs["rhs"],
                                   bias if use_bias else None, float_dtype)
             return {**sh, "input": x, "weights": weights, "biases": bias if use_bias else None, "output": output,
                     "params": {"input_offset": 0, "filter_offset": 0, "output_offset": 0, "activation_min": lo,
@@ -78,7 +78,8 @@ def fc_reference_case(op, kernel_info: Dict[str, Any], float_kernel: bool, float
         return {**sh, "input": x, "weights": weights, "biases": bias if use_bias else None, "output": output,
                 "params": params, "multiplier": None, "shift": None, "per_channel": False,
                 "filter_operand": weights, "bias_operand": bias,
-                "comparison": exact_comparison(op, call, features + int(use_bias), float_dtype)}
+                "comparison": exact_comparison(op, call, features + int(use_bias), float_dtype,
+                                              scalar_float32=True)}
 
     kind = "s16" if kernel_info["input_c_type"] == "int16_t" else "s8"
     weight_dtype = str(desc.get("weight_dtype", "S8")).upper()
@@ -107,6 +108,9 @@ def fc_reference_case(op, kernel_info: Dict[str, Any], float_kernel: bool, float
                                          qfilter.scales, wide=kind == "s16") if use_bias else None)
         x_float = _uniform_input(op, in_range)
         per_channel = not force_per_tensor
+    # A bias-less case calls the kernel with a NULL bias, which the s16 kernel accepts; the
+    # golden still runs on zeros because the s16 reference reads its bias unconditionally.
+    emitted_bias = bias_q
     if bias_q is None and kind == "s16":
         bias_q = np.zeros(out_units, np.int64)
     x_q = policy.quantize(x_float, in_quant)
@@ -136,6 +140,6 @@ def fc_reference_case(op, kernel_info: Dict[str, Any], float_kernel: bool, float
                "filter_scales": [float(v) for v in qfilter.scales]}))
     weights_out = weighted.pack_int4(qfilter.values) if weight_dtype == "S4" else qfilter.values
     return {**sh, "input": x_q, "input_zero_point": in_quant.zero_point, "weights": weights_out,
-            "weights_unpacked": qfilter.values, "biases": bias_q, "output": output, "params": params,
+            "weights_unpacked": qfilter.values, "biases": emitted_bias, "output": output, "params": params,
             "multiplier": multiplier, "shift": shift, "per_channel": per_channel,
             "filter_operand": qfilter.values, "bias_operand": bias_operand}

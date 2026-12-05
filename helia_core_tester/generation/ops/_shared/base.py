@@ -953,6 +953,9 @@ class OperationBase(ABC):
             if expected != "ARM_CMSIS_NN_SUCCESS":
                 raise HarnessError(f"{context['name']}: output slots validate every slice, so expected_status "
                                    f"{expected} is not supported")
+        if context.get("validation_scalar_route") and (plan.outputs or pool.validation is not None):
+            raise HarnessError(f"{context['name']}: a scalar-route tolerance needs the shared output validation; "
+                               f"{'output slots' if plan.outputs else 'a custom validation block'} would drop it")
         render_context = TemplateContextBuilder.build_validation_context(validation_key, dict(context), self.desc)
         # The build condition under which an `autovectorize_declines` entry declines (by precision).
         render_context.setdefault("autovectorize_declines_if",

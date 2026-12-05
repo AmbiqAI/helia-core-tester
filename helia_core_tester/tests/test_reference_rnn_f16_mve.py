@@ -88,7 +88,7 @@ def exp_lut(x) -> float:
     idx = min(max(int(idx_f), 0), 255)
     frac = s(f32(idx_f) - f32(idx))
     y = fma(frac, s(f32(EXP2[idx + 1]) - f32(EXP2[idx])), EXP2[idx], f32)
-    n = min(max(n, -14), 15)
+    n = min(max(n, -126), 15)
     return h(s(f32(y) * f32(2.0 ** n)))
 
 
@@ -273,6 +273,25 @@ def test_lstm_hand_checked_first_step(lib) -> None:
     assert abs(float(got[0, 0, 0]) - 0.5 * np.tanh(0.5 * np.tanh(1.0))) < 1e-3
 
 
+def test_sigmoid_keeps_small_results_below_the_float16_normal_range() -> None:
+    """arm_nn_softmax_exp2i_wide_f16 clamps the exponent at -126, not float16's -14: exp(-10.5) needs 2^-16."""
+    for x in (-9.0, -10.5, -12.0, -16.0):
+        want = np.exp(x) / (1.0 + np.exp(x))
+        assert abs(sigmoid(x) - want) <= 0.02 * want + 6e-8, x
+
+
+def test_lstm_input_gate_far_below_zero(lib) -> None:
+    """Input gate (gate 1) bias -10.5: sigmoid 2.75e-5 (a float16 subnormal); with the exponent clamped at -14 the
+    emulator returned about four times that."""
+    ops = {"input": np.zeros((1, 1, 2), f16), "input_weights": np.zeros((4, 1, 2), f16),
+           "recurrent_weights": np.zeros((4, 1, 1), f16), "bias": np.array([[0], [-10.5], [1], [0]], f16)}
+    got = float(lib.run("lstm_f16_mve", {"time_major": 0, "cell_clip": 0.0}, ops, {"output": (1, 1, 1)})["output"][0, 0, 0])
+    want = 0.5 * np.tanh(np.exp(-10.5) / (1.0 + np.exp(-10.5)) * np.tanh(1.0))
+    assert abs(got - want) <= 0.03 * want
+    assert got == float(lstm_model(ops["input"], ops["input_weights"], ops["recurrent_weights"], ops["bias"], 0.0,
+                                   False)[0, 0, 0])
+
+
 def test_lstm_stays_close_to_the_exact_lstm(lib) -> None:
     rng = np.random.default_rng(7)
     ops = _lstm_ops(rng, 2, 6, 4, 5, True, False)
@@ -453,6 +472,70 @@ def test_stored_tables_are_the_checkouts_tables() -> None:
         pytest.skip("no ns-cmsis-nn checkout")
     assert _stored(src, "arm_nn_exp2_lut_f16") == EXP2
     assert _stored(src, "arm_nn_tanh_lut_f16") == TANH
+
+
+_SIGMOID_PROBE = r"""
+#include <stdio.h>
+#include <string.h>
+#include "arm_nnsupportfunctions.h"
+#include "Internal/arm_nn_activation_flt.h"
+int main(void)
+{
+    for (unsigned b = 0; b <= 0xFFFFu; ++b)
+    {
+        const uint16_t bits = (uint16_t)b;
+        float16_t x, y;
+        uint16_t out;
+        memcpy(&x, &bits, sizeof(x));
+        y = arm_nn_sigmoid_scalar_f16(x);
+        memcpy(&out, &y, sizeof(out));
+        printf("%04x %04x\n", bits, out);
+    }
+    return 0;
+}
+"""
+
+
+def test_sigmoid_restatement_is_the_checkouts_sigmoid(tmp_path: Path) -> None:
+    """The kernel's own arm_nn_sigmoid_scalar_f16, built for the host, against the restatement on every finite
+    float16 input: below -9.7 this is the exponent clamp of arm_nn_softmax_exp2i_wide_f16."""
+    import platform
+    import subprocess
+
+    from helia_core_tester.utils.host_compiler import HostCompilerMissing, find_host_cc
+
+    root = os.environ.get("CMSIS_NN_ROOT")
+    tables = Path(root) / "Source" / "NNSupportFunctions" / "arm_nntables_flt.c" if root else None
+    if tables is None or not tables.exists():
+        pytest.skip("no ns-cmsis-nn checkout")
+    try:
+        cc = find_host_cc()
+    except HostCompilerMissing:
+        pytest.skip("no host C compiler")
+    (tmp_path / "probe.c").write_text(_SIGMOID_PROBE)
+    # GCC -Ofast on cortex-m55 fuses the table interpolation; contract it on the host too. An x86-64 host
+    # needs -mfma for that, and a CPU without FMA would then die on SIGILL.
+    fma = []
+    if platform.machine().lower() in {"x86_64", "amd64"}:
+        (tmp_path / "has_fma.c").write_text('int main(void) { return __builtin_cpu_supports("fma") ? 0 : 1; }\n')
+        subprocess.run([cc, str(tmp_path / "has_fma.c"), "-o", str(tmp_path / "has_fma")], check=True,
+                       capture_output=True, text=True)
+        if subprocess.run([str(tmp_path / "has_fma")]).returncode != 0:
+            pytest.skip("the host CPU has no FMA, which the kernel's fused interpolation needs")
+        fma = ["-mfma"]
+    subprocess.run([cc, "-O2", "-ffp-contract=fast", *fma, "-DARM_NN_ENABLE_F16=1", "-DARM_NN_ENABLE_F32=1",
+                    f"-I{Path(root) / 'Include'}", str(tmp_path / "probe.c"), str(tables), "-o",
+                    str(tmp_path / "probe")], check=True, capture_output=True, text=True)
+    lines = subprocess.run([str(tmp_path / "probe")], check=True, capture_output=True, text=True).stdout.split()
+    pairs = np.array([int(v, 16) for v in lines], np.uint16).reshape(-1, 2)
+    assert len(pairs) == 0x10000
+    x = pairs[:, 0].view(f16)
+    finite = np.isfinite(x)
+    want = pairs[finite, 1]
+    got = np.array([sigmoid(float(v)) for v in x[finite]], f16).view(np.uint16)
+    bad = np.flatnonzero(got != want)
+    assert bad.size == 0, [(float(x[finite][i]), float(got.view(f16)[i]), float(want.view(f16)[i])) for i in bad[:5]]
+    assert np.any(x[finite] < -9.7)
 
 
 # -------------------------------------------------------- route selection
