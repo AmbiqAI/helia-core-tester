@@ -93,7 +93,8 @@ static float exp_lut16(float x)
     const float frac = idx_f - (float)idx;
     const float y0 = hct_f16_to_f32(hct_cmsis_exp2_lut_f16[idx]);
     const float y1 = hct_f16_to_f32(hct_cmsis_exp2_lut_f16[idx + 1]);
-    n = n > 15 ? 15 : (n < -14 ? -14 : n);
+    /* arm_nn_softmax_exp2i_wide_f16: the scale stays float32, so the exponent clamps at float32's -126. */
+    n = n > 15 ? 15 : (n < -126 ? -126 : n);
     return h16(fmaf(frac, y1 - y0, y0) * ldexpf(1.0f, n));
 }
 

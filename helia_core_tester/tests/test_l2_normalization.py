@@ -42,7 +42,8 @@ def test_l2_reference(desc, tmp_path):
         # A stated comparison only tightens.
         assert (atol, rtol) == (desc["comparison"]["atol"], desc["comparison"]["rtol"])
     else:
-        assert (atol, rtol) == (1e-5, pytest.approx(1.3e-6 + l2_relative_bound(shape[-1])))
+        # The shipped golden is the kernel's own arithmetic: assert_close's rtol, and no absolute slack.
+        assert (atol, rtol) == (0.0, pytest.approx(1.3e-6))
 
 
 def test_reference_matches_the_definition_on_hard_rows():

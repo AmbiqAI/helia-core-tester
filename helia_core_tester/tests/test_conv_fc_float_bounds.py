@@ -39,9 +39,33 @@ def _generate(desc, tmp_path: Path, numerics: str, cpu: str = "cortex-m55"):
     out = tmp_path / f"{desc['name']}_{cpu}_{numerics}"
     out.mkdir()
     op.generate_c_files(out)
-    found = _VALIDATION.findall("\n".join(p.read_text() for p in out.glob("*.c")))
+    source = "\n".join(p.read_text() for p in out.glob("*.c"))
+    found = _VALIDATION.findall(source)
+    call = op.reference
+    if _scalar_routed(desc, call):
+        # The float32-accumulating scalar fallback's call first, under its build condition; the Helium one after.
+        assert len(found) == 2 and source.count("#if !defined(ARM_MATH_MVE_FLOAT16)") >= 1, found
+        _assert_scalar_bound(call, float(found[0][0]), float(found[0][1]))
+        found = found[1:]
     assert len(found) == 1, found
-    return op.reference, float(found[0][0]), float(found[0][1])
+    return call, float(found[0][0]), float(found[0][1])
+
+
+def _scalar_routed(desc, call) -> bool:
+    """A float16 exact golden of a kernel whose scalar fallback sums in float32 (exact_comparison's scalar_float32)."""
+    if not call.entry.endswith("_f16") or "comparison" in desc:
+        return False
+    if desc["operator"] == "BatchMatMul":
+        return not desc.get("adj_x", False) and bool(desc.get("adj_y", False))
+    return desc["operator"] in ("Convolve", "DepthwiseConv", "FullyConnected")
+
+
+def _assert_scalar_bound(call, atol: float, rtol: float):
+    mag, k = TERMS[call.entry.rsplit("_", 1)[0]](call)
+    finite = mag[np.isfinite(mag)]
+    want = (k + 2) * U["f32"] * float(finite.max(initial=0.0))
+    assert atol - DEFAULTS["f16"][0] == pytest.approx(want, rel=2 * U["f16"] + 1e-9)
+    assert rtol == pytest.approx(DEFAULTS["f16"][1] + 2 * U["f16"], rel=1e-6)
 
 
 def _abs(call: ReferenceCall, name: str) -> np.ndarray:

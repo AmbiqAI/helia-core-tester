@@ -61,8 +61,23 @@ class OpL2Normalization(OperationBase):
         name = self.desc["name"]
         shape = tuple(int(d) for d in self.desc["input_shape"])
         data = l2_input(self.desc.get("hint", {}).get("pattern", "signed"), shape, np.random.default_rng(self.seed))
-        expected = self.reference_golden(ReferenceCall("l2_normalization_f32", {"unused": 0}, {"input": data},
-                                                       {"output": shape}))
+        exact = ReferenceCall("l2_normalization_f32", {"unused": 0}, {"input": data}, {"output": shape})
+        bound = l2_relative_bound(shape[-1])
+        target = kf.float_route(self)
+        if target is not None:
+            # The kernel's own float32 arithmetic on this target, bit for bit; the exact quotient stays the
+            # oracle within the bound any summation order allows.
+            call = kf.l2_normalization_f32_cmsis_call(data, target)
+            expected = self.reference_golden(call)
+            kf.check_relative_to_exact(name, expected, exact.output(), bound)
+            comparison = kf.comparison_context(self, np.float32)
+        else:
+            expected = self.reference_golden(exact)
+            comparison = kf.comparison_context(self, np.float32, rtol_extra=bound)
+        if kf.descriptor_tightening(self.desc) is None:
+            # Every output is x / ||x||, so an error scales with it: the absolute default would admit a 1e-5
+            # error on a component of 0.1.
+            comparison = {**comparison, "validation_atol": 0.0}
         builder = TemplateContextBuilder()
         context: Dict[str, Any] = {
             "name": name, "kernel_fn": "arm_nn_l2_normalization_f32", "input_dtype": "float32_t",
@@ -70,7 +85,7 @@ class OpL2Normalization(OperationBase):
             "width": shape[-1], "input_data_array": builder.format_array_as_c_literal(data.ravel()),
             "expected_output_array": builder.format_array_as_c_literal(np.asarray(expected).ravel()),
             "validation_mode": "float",
-            **kf.comparison_context(self, np.float32, rtol_extra=l2_relative_bound(shape[-1])),
+            **comparison,
         }
         self._write_op_outputs(output_dir, "l2_normalization", "",
                                "BasicMathFunctions/l2_normalization/l2_normalization.c.j2", context,

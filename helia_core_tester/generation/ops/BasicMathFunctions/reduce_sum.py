@@ -79,10 +79,19 @@ class OpReduceSum(OperationBase):
 
         input_q = self._sample_uniform(input_shape, dtype=float_dtype)
 
-        # Helium float16: the kernel's float32 accumulation; elsewhere the exact sum rounded once.
+        # Shipped builds: the kernel's own accumulation order (float32 on every target, float16 on Helium);
+        # elsewhere the exact sum rounded once.
         normalized_axes = builder.normalize_reduction_axes(len(input_shape), axes)
         faithful = float_dtype == np.float16 and kf.mve_float16_route(self)
-        if faithful:
+        target = kf.float_route(self) if float_dtype == np.float32 else None
+        if target is not None:
+            # arm_reduce_sum_f32's own float32 order on this target, bit for bit.
+            call = kf.reduce_sum_f32_cmsis_call(input_q, normalized_axes, target)
+            output_data = self.reference_golden(call)
+            rows, weights = kf.reduce_operands(input_q, normalized_axes, mean=False)
+            kf.check_within_bound(name, output_data, rows, weights, None, float_dtype)
+            comparison = kf.comparison_context(self, float_dtype)
+        elif faithful:
             # The kernel's own float32 accumulation order on Helium, rounded as the kernel rounds it.
             route = kf.reduce_f16_route("sum", input_q.shape, normalized_axes)
             output_data = self.reference_golden(
