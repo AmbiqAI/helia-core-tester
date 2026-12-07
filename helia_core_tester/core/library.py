@@ -30,7 +30,8 @@ Fields (schema ``hct/library-profile/1``):
   ns-cmsis-nn descriptors; any other library has none and cannot generate tests.
 - ``build``: how the FVP tests build the library (``core/library_build.py``): ``project``, the CMake
   project hct adds (default ``.``, relative to ``source_root``); ``target``, the library target the tests
-  link; ``definitions`` and ``cpu_definitions``, its cache values. ns-cmsis-nn builds from hct's own rules
+  link; ``definitions`` and ``cpu_definitions``, its cache values; ``cpu_removed_capabilities``, what a
+  CPU's build leaves out, which generation skips on it. ns-cmsis-nn builds from hct's own rules
   and its profile names none; any other library without it cannot build FVP tests.
 
 An ns-cmsis-nn checkout without a profile still loads, as the built-in ``legacy`` ns-cmsis-nn profile,

@@ -149,9 +149,16 @@ def known_capabilities() -> frozenset[str]:
     return frozenset(names)
 
 
-def missing_required_capabilities(cpu: str, required_capabilities: Sequence[str]) -> list[str]:
+def missing_required_capabilities(cpu: str, required_capabilities: Sequence[str],
+                                  removed: Iterable[str] = ()) -> list[str]:
+    """The required capabilities `cpu` lacks; `removed` are capabilities the library's build leaves out."""
     profile = get_cpu_profile(cpu)
     known = known_capabilities()
+    removed = {str(name).strip().lower() for name in removed}
+    unknown_removed = sorted(removed - known)
+    if unknown_removed:
+        raise ValueError(f"Unknown removed capability {unknown_removed[0]!r}; "
+                         f"known capabilities are {sorted(known)}")
     missing: list[str] = []
     for capability in required_capabilities:
         capability_name = str(capability).strip().lower()
@@ -165,6 +172,6 @@ def missing_required_capabilities(cpu: str, required_capabilities: Sequence[str]
                 f"Unknown required capability {capability_name!r}; "
                 f"known capabilities are {sorted(known)}"
             )
-        if not profile.supports_capability(capability_name):
+        if not profile.supports_capability(capability_name) or capability_name in removed:
             missing.append(capability_name)
     return missing

@@ -199,6 +199,14 @@ def _required_capabilities(desc: Dict[str, Any]) -> list[str]:
     return normalized
 
 
+def _library_removed_capabilities(cpu: str) -> frozenset[str]:
+    """The capabilities of `cpu` the profile of the library generation runs against removes."""
+    from helia_core_tester.core.harness import current_library
+
+    build = getattr(current_library(), "build", None)
+    return frozenset() if build is None else build.removed_capabilities_for(cpu)
+
+
 def _required_kernel_symbols(desc: Dict[str, Any]) -> list[str]:
     """Public ns-cmsis-nn kernel symbols a descriptor's generated test calls.
 
@@ -571,6 +579,7 @@ def test_generation(test_filters):
     generation_failures: List[Dict[str, Any]] = []
     contracts = contract_render.load_current_contracts()
     symbol_source_cache: Dict[str, bool] = {}
+    removed_capabilities = _library_removed_capabilities(target_cpu) if pack is not None else frozenset()
     for desc in filtered_descriptors:
         if desc.get("conformance") and not contracts.present:
             # Conformance checks the library against the checkout's planner; a checkout without the
@@ -593,18 +602,18 @@ def test_generation(test_filters):
             print(f"ERROR: {error}")
             generation_failures.append(_entry_manifest_failure(desc, error))
             continue
-        missing_capabilities = missing_required_capabilities(target_cpu, _required_capabilities(desc))
+        missing_capabilities = missing_required_capabilities(target_cpu, _required_capabilities(desc),
+                                                             removed_capabilities)
         if missing_capabilities:
-            skipped_entries.append(
-                _skip_manifest_entry(
-                    desc,
-                    cpu=target_cpu,
-                    missing_capabilities=missing_capabilities,
-                )
-            )
+            entry = _skip_manifest_entry(desc, cpu=target_cpu, missing_capabilities=missing_capabilities)
+            removed = sorted(removed_capabilities & set(missing_capabilities))
+            if removed:
+                entry["removed_by_library"] = removed
+            skipped_entries.append(entry)
             print(
                 f"Skipping {desc['name']} on {target_cpu}: missing capabilities "
                 f"{', '.join(missing_capabilities)}"
+                + (f" (the library profile removes {', '.join(removed)})" if removed else "")
             )
             continue
         gate = gate_kernel_symbols(contracts, _required_kernel_symbols(desc), target_cpu,
