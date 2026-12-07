@@ -386,3 +386,40 @@ def test_a_library_target_the_options_cannot_reach_is_refused(tmp_path: Path, ta
     done = _configure_library(tmp_path, targets + "set(LIB real)\nset(REAL real)\n")
     assert done.returncode != 0
     assert said in done.stderr
+
+
+# --- capabilities a CPU's build leaves out -----------------------------------------------------
+
+def test_removed_capabilities_load_by_canonical_cpu(tmp_path) -> None:
+    build = _load(tmp_path, "build:\n  target: dsplib\n  cpu_removed_capabilities: {m55-dsp: [fp16_execution]}\n").build
+    assert build.cpu_removed_capabilities == (("cortex-m55-dsp", ("fp16_execution",)),)
+    assert build.removed_capabilities_for("cortex-m55-dsp") == {"fp16_execution"}
+    assert build.removed_capabilities_for("m55-dsp") == {"fp16_execution"}
+    assert build.removed_capabilities_for("cortex-m55") == frozenset()
+
+
+def test_a_build_without_removals_removes_nothing(tmp_path) -> None:
+    build = load_profile(_dsp(tmp_path)).build
+    assert build.cpu_removed_capabilities == ()
+    assert build.removed_capabilities_for("cortex-m55-dsp") == frozenset()
+    with pytest.raises(ValueError, match="Unsupported CPU"):
+        build.removed_capabilities_for("cortex-m99")
+
+
+@pytest.mark.parametrize("removed, message", [
+    ("{cortex-m99: [fp16_execution]}", "'cortex-m99' is not a CPU hct builds for"),
+    ("{m55-dsp: [fp16_execution], cortex-m55-dsp: [fp16_execution]}", "names cortex-m55-dsp again"),
+    ("{cortex-m4: [fp16_execution]}", "cortex-m4 has no fp16_execution to remove"),
+    ("{cortex-m0: [fp16_execution]}", "cortex-m0 has no fp16_execution to remove"),
+    ("{cortex-m55: [mve]}", "'mve' cannot be removed; a profile removes only fp16_execution"),
+    ("{cortex-m55: [fp32_execution]}", "'fp32_execution' cannot be removed"),
+    ("{cortex-m55: [FP16_EXECUTION]}", "'FP16_EXECUTION' cannot be removed"),
+    ("{cortex-m55: [fp16_execution, fp16_execution]}", "fp16_execution is named twice"),
+    ("{cortex-m55: []}", "should be non-empty|is too short"),
+    ("{cortex-m55: fp16_execution}", "is not of type 'array'"),
+    ("{cortex-m55: [1]}", "is not of type 'string'"),
+    ("[cortex-m55]", "is not of type 'object'"),
+])
+def test_removed_capability_problems(tmp_path, removed, message) -> None:
+    with pytest.raises(LibraryProfileError, match=message):
+        _load(tmp_path, f"build:\n  target: dsplib\n  cpu_removed_capabilities: {removed}\n")

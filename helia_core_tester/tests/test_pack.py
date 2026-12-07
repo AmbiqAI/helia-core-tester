@@ -2603,3 +2603,50 @@ def test_struct_pointer_output_capacity_is_allocated_separately(monkeypatch, tmp
     _, source, _ = _render(monkeypatch, tmp_path, module=module, entry="arm_mat_add_f32")
     assert "float32_t body[6];" in source
     assert "#define CASE_A_PDST_PDATA_OUTPUT_SIZE (4)" in source
+
+
+_PACK_BLOCK = "pack:\n  api: \"1.0\"\n  descriptors: descriptors\n  modules: [basic]\n"
+
+
+def _generate_on(monkeypatch, tmp_path, cpu: str, build: str) -> dict:
+    from helia_core_tester.generation import test_ops
+
+    (tmp_path / "CMakeLists.txt").write_text("add_library(dsplib STATIC probe.c)\n")
+    profile = _library(tmp_path, pack=_PACK_BLOCK + build, descriptors={
+        "BasicMath/a.yaml": _doc("add_f32", "arm_add_f32") + "---\n" + _doc("mix_f16", "arm_mix16_f32")})
+    _use(monkeypatch, profile)
+    monkeypatch.setattr(test_ops, "find_repo_root", lambda: tmp_path)
+
+    def fake_generate(desc, out_dir, **_):
+        case_dir = Path(out_dir) / desc["_family"] / desc["name"]
+        case_dir.mkdir(parents=True, exist_ok=True)
+        (case_dir / "CMakeLists.txt").write_text("")
+        (case_dir / f"{desc['name']}.c").write_text("")
+
+    monkeypatch.setattr(test_ops, "generate_test", fake_generate)
+    out = tmp_path / "gen" / cpu
+    test_ops.test_generation({"cpu": cpu, "suite": "float", "float_precision": "both", "seed": 7,
+                              "generated_tests_dir": str(out)})
+    return json.loads((out / "manifest.json").read_text())
+
+
+_REMOVE_F16 = "build:\n  target: dsplib\n  cpu_removed_capabilities: {cortex-m55-dsp: [fp16_execution]}\n"
+
+
+def test_a_capability_the_profile_removes_skips_its_cases_on_that_cpu(monkeypatch, tmp_path) -> None:
+    manifest = _generate_on(monkeypatch, tmp_path, "cortex-m55-dsp", _REMOVE_F16)
+    assert [t["name"] for t in manifest["tests"]] == ["add_f32"]
+    (skip,) = manifest["skipped"]
+    assert (skip["name"], skip["status"]) == ("mix_f16", "skipped_capability")
+    assert skip["missing_capabilities"] == ["fp16_execution"]
+    assert skip["removed_by_library"] == ["fp16_execution"]
+
+
+@pytest.mark.parametrize("cpu, build", [
+    ("cortex-m55", _REMOVE_F16),
+    ("cortex-m55-dsp", "build:\n  target: dsplib\n"),
+])
+def test_a_cpu_the_profile_does_not_remove_from_keeps_its_cases(monkeypatch, tmp_path, cpu, build) -> None:
+    manifest = _generate_on(monkeypatch, tmp_path, cpu, build)
+    assert sorted(t["name"] for t in manifest["tests"]) == ["add_f32", "mix_f16"]
+    assert manifest["skipped"] == []

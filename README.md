@@ -831,6 +831,7 @@ build:
 
 - `{cmsis_path}` is the CMSIS_5 checkout the build uses; it is the only placeholder.
 - A value is a string without `;`, `"`, `$`, a backslash or a newline. hct refuses a name it sets itself (`CMAKE_*`, `HCT_*`, `HELIA_*`, `ENABLE_COVERAGE*`, `ARM_NN_*`, `CMSIS_PATH`, `CMSIS_NN_ROOT`, `TARGET_CPU`, ...) and a name set both for every CPU and for one.
+- `cpu_removed_capabilities` names capabilities a CPU has that the library's build for it leaves out, as `cortex-m55-dsp: [fp16_execution]` for a library built there with float16 off. Generation then skips a case that needs one on that CPU (`skipped_capability` in the generation manifest), as on a CPU without it; other CPUs, and their golden recording, are unchanged. Only `fp16_execution` can be removed, and only from a CPU that has it.
 - hct builds each CPU with its own definitions and compiles the target at `--optimization`. `--coverage` instruments ns-cmsis-nn only, so it is refused for another library.
 
 ## Canonical Artifacts

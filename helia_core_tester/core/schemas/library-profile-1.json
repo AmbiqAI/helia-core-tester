@@ -313,6 +313,21 @@
             "$ref": "#/$defs/definitions"
           },
           "description": "More cache values for one CPU, by CPU name."
+        },
+        "cpu_removed_capabilities": {
+          "type": "object",
+          "maxProperties": 16,
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_.+-]+$",
+            "maxLength": 64
+          },
+          "additionalProperties": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {"type": "string", "minLength": 1, "maxLength": 64}
+          },
+          "description": "Capabilities of a CPU, by CPU name, that the library's build for it leaves out; generation skips a case that needs one there."
         }
       }
     }

@@ -63,3 +63,15 @@ def test_an_undeclared_required_capability_is_a_generation_error():
             missing_required_capabilities(cpu, ["soft-float"])
 
     assert known_capabilities() >= {"dsp", "mve", "fp32_execution", "fp16_execution", "soft_float"}
+
+
+def test_a_removed_capability_is_missing_on_that_cpu_only_for_the_call():
+    assert missing_required_capabilities("cortex-m55-dsp", ["fp16_execution"], removed=["fp16_execution"]) == [
+        "fp16_execution"]
+    assert missing_required_capabilities("cortex-m55-dsp", ["fp32_execution"], removed=["fp16_execution"]) == []
+    assert missing_required_capabilities("cortex-m55-dsp", ["fp16_execution"]) == []
+
+
+def test_an_unknown_removed_capability_is_refused():
+    with pytest.raises(ValueError, match="Unknown removed capability 'fp16'"):
+        missing_required_capabilities("cortex-m55", [], removed=["fp16"])
