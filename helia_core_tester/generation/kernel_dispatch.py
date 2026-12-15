@@ -39,12 +39,17 @@ class DirectEntry:
     buffer_size_needs_layout: bool = False
     # Second scratch query, from (input_dims); scratch takes the larger.
     entry_buffer_size_fn: str = ""
+    # Preprocessor condition under which the library builds the entry without its implementation, so
+    # it returns ARM_CMSIS_NN_NO_IMPL_ERROR for every shape. Its cases expect that there and the full
+    # result elsewhere, with no descriptor flag.
+    declines_if: str = ""
 
 
 # Public entries that no wrapper routes to. The depthwise_s8 family takes
 # arm_depthwise_conv_wrapper_s8's arguments; convolve_s8 takes arm_convolve_s8's
 # (upscale_dims passed as NULL, as arm_convolve_wrapper_s8 does); convolve_1x1_s8 takes
-# arm_convolve_1x1_s8_fast's and sizes scratch from the input dims alone. All take weight sums.
+# arm_convolve_1x1_s8_fast's and sizes scratch from the input dims alone. All take weight sums,
+# except convolve_1x1_s8_dsp: arm_convolve_1x1_s8_fast's arguments without the weight-sum context.
 # fully_connected_packed_s8 takes one stream in place of the weights, kernel sums and
 # quantization; the case builds it once with <entry>_pack, as an ahead-of-time caller does.
 DIRECT_ENTRIES: Dict[str, DirectEntry] = {
@@ -72,6 +77,17 @@ DIRECT_ENTRIES: Dict[str, DirectEntry] = {
     # arm_convolve_1x1_s8_fast with the same arguments, so scratch is sized for that.
     "arm_convolve_1x1_s8_short_k": DirectEntry(
         "Convolve", "S8", "S8", "convolve_1x1_s8", "arm_convolve_1x1_s8_fast_get_buffer_size"
+    ),
+    # DSP builds without MVE (Cortex-M4, M7, M33); declines a shape outside its gate. Its build condition
+    # (arm_convolve_1x1_s8_dsp.c) needs unaligned access, little-endian data, a free r9 and no branch
+    # target enforcement besides.
+    "arm_convolve_1x1_s8_dsp": DirectEntry(
+        "Convolve", "S8", "S8", "convolve_1x1_s8_dsp", "arm_convolve_1x1_s8_dsp_get_buffer_size",
+        declines_if=(
+            "!defined(ARM_MATH_DSP) || defined(ARM_MATH_MVEI) || defined(CMSIS_NN_USE_SINGLE_ROUNDING) || "
+            "!defined(__ARM_FEATURE_UNALIGNED) || defined(__ARM_BIG_ENDIAN) || defined(__APCS_RWPI) || "
+            "defined(__ARM_RWPI) || defined(__ARM_FEATURE_BTI_DEFAULT)"
+        ),
     ),
     # Reads a weight stream packed ahead of the call; per-channel quantization only.
     "arm_fully_connected_per_channel_packed_s8": DirectEntry(
@@ -252,9 +268,14 @@ DEPTHWISE_CONV_S8_PLANAR_RULE = "arm_depthwise_conv_s8_opt_planar_supported"
 
 
 def entry_scratch_bytes(entry: str | None, input_dims: Dict[str, int]) -> int:
-    """Mirror an entry's second scratch query."""
+    """Mirror an entry's scratch query where the operator's default bound can fall short of it."""
     spec = DIRECT_ENTRIES.get(str(entry))
-    if spec is None or spec.entry_buffer_size_fn != "arm_depthwise_conv_s8_opt_3x3_get_buffer_size":
+    if spec is None:
+        return 0
+    if spec.buffer_size_fn == "arm_convolve_1x1_s8_dsp_get_buffer_size":
+        # 16 bytes per group of four input channels, the 32-pair parameter table, align.
+        return 16 * ((int(input_dims["c"]) + 3) // 4) + 24 * 32 + 4
+    if spec.entry_buffer_size_fn != "arm_depthwise_conv_s8_opt_3x3_get_buffer_size":
         return 0
     # 16 groups x (3 x 52 + 32), pad row, align.
     return 16 * (3 * 52 + 32) + int(input_dims["w"]) * int(input_dims["c"]) + 16
@@ -275,6 +296,28 @@ def autovectorize_declines_if(input_c_type: str) -> str:
     if input_c_type == "float":
         return "!defined(ARM_MATH_MVEF) || defined(HELIA_CMSIS_NN_FLOAT_AUTOVECTORIZE)"
     return "defined(HELIA_CMSIS_NN_INT_AUTOVECTORIZE)"
+
+
+def entry_declines_if(desc: Dict[str, Any], resolved: Dict[str, Any], input_c_type: str) -> str:
+    """The condition under which the case expects its entry to decline, or "" when it always runs.
+
+    An entry with a build condition of its own (DirectEntry.declines_if) declines by it; otherwise
+    `autovectorize_declines` selects autovectorize_declines_if(). A descriptor may not set the flag
+    on an entry whose row already says when it declines.
+    """
+    spec = DIRECT_ENTRIES.get(str(resolved.get("kernel_fn")))
+    flagged = bool(desc.get("autovectorize_declines", False))
+    if spec is not None and spec.declines_if:
+        if flagged:
+            raise ValueError(
+                f"{desc.get('name')}: entry {resolved['kernel_fn']!r} declines by its own build condition; "
+                "drop autovectorize_declines"
+            )
+        # A case outside the entry's gate expects the decline on every build (expected_status).
+        if str(desc.get("expected_status", "ARM_CMSIS_NN_SUCCESS")) != "ARM_CMSIS_NN_SUCCESS":
+            return ""
+        return spec.declines_if
+    return autovectorize_declines_if(input_c_type) if flagged else ""
 
 
 def resolve_direct_entry(operator: str, entry: str, activation_dtype: str, weight_dtype: str) -> Dict[str, str]:

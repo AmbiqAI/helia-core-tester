@@ -127,3 +127,49 @@ def test_in_gate_entry_case_expects_a_decline_on_an_autovectorize_build(tmp_path
     )[-1]
     assert "ARM_CMSIS_NN_NO_IMPL_ERROR" in declined and "HELIA_GUARD_CHECK_UNTOUCHED(" in declined
     assert "HELIA_VALIDATE_OUTPUTS(" in full and "HELIA_VALIDATE_STATUS(" in full
+
+
+def test_dsp_1x1_entry_resolves_to_its_own_family() -> None:
+    assert resolve_direct_entry("Convolve", "arm_convolve_1x1_s8_dsp", "S8", "S8") == {
+        "kernel_fn": "arm_convolve_1x1_s8_dsp",
+        "kernel_get_buffer_size_fn": "arm_convolve_1x1_s8_dsp_get_buffer_size",
+        "entry_family": "convolve_1x1_s8_dsp",
+    }
+
+
+def test_dsp_1x1_entry_case_calls_the_entry_without_weight_sums(tmp_path: Path) -> None:
+    name = "convolve_entry_1x1_dsp_c13_1x1_co7_s8"
+    assert _required_kernel_symbols(_descriptor(name)) == ["arm_convolve_1x1_s8_dsp"]
+    source = _source(name, tmp_path)
+
+    call = re.search(r"return (arm_convolve_1x1_s8_dsp)\(\s*&\w+_ctx,\s*&\w+_conv_params,(.*?)\);", source, re.S)
+    assert call and re.search(r"_biases,\s*&\w+_output_dims,", call.group(2))
+    assert re.search(r"arm_convolve_1x1_s8_dsp_get_buffer_size\(&\w+_input_dims\)", source)
+    assert "weight_sum" not in source
+    assert "arm_convolve_wrapper_s8(" not in source
+    # The static scratch holds the entry's query: 16 * ceil(13 / 4) + 24 * 32 + 4.
+    size = int(re.search(r"_BUFFER_SIZE_MAX (\d+)", source).group(1))
+    assert size >= 16 * 4 + 24 * 32 + 4
+
+
+def test_dsp_1x1_in_gate_case_declines_where_the_library_builds_no_implementation(tmp_path: Path) -> None:
+    source = _source("convolve_entry_1x1_dsp_c8_3x5_co16_s8", tmp_path)
+    run = source[source.index("_test_case_run(void)"):]
+
+    declined, full = re.findall(r"#if (!defined\(ARM_MATH_DSP\) \|\| defined\(ARM_MATH_MVEI\).*?)\n(.*?)#else(.*?)#endif", run, re.S)[-1][1:]
+    assert "ARM_CMSIS_NN_NO_IMPL_ERROR" in declined and "HELIA_GUARD_CHECK_UNTOUCHED(" in declined
+    assert "HELIA_VALIDATE_OUTPUTS(" in full and "HELIA_VALIDATE_STATUS(" in full
+    assert "HELIA_CMSIS_NN_INT_AUTOVECTORIZE" not in source
+
+
+def test_dsp_1x1_out_of_gate_case_expects_the_decline_on_every_build(tmp_path: Path) -> None:
+    source = _source("convolve_entry_1x1_dsp_declines_c3_4x4_co8_s8", tmp_path)
+
+    assert "#if !defined(ARM_MATH_DSP)" not in source
+    assert re.search(r"HELIA_VALIDATE_EXPECTED_STATUS\([^;]*ARM_CMSIS_NN_NO_IMPL_ERROR", source)
+    assert "HELIA_VALIDATE_OUTPUTS(" not in source
+
+
+def test_dsp_1x1_entry_rejects_the_autovectorize_flag(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="drop autovectorize_declines"):
+        _source("convolve_entry_1x1_dsp_c8_3x5_co16_s8", tmp_path, autovectorize_declines=True)
