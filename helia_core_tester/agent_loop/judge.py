@@ -1,4 +1,4 @@
-"""Trusted judge: check, submit and disasm for the agent."""
+"""Trusted judge: check, disasm and leg runs."""
 
 from __future__ import annotations
 
@@ -9,11 +9,12 @@ import shutil
 import signal
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
 from helia_core_tester.hardware.candidate_check import _git
-from helia_core_tester.hardware.candidate_eval import SNAPSHOT_TREES, VERDICT_EXITS, CopyBudget, TooLarge, copy_tree
+from helia_core_tester.hardware.candidate_eval import SNAPSHOT_TREES, CopyBudget, TooLarge, copy_tree
 from helia_core_tester.hardware.candidate_scan import run_binutil
 from helia_core_tester.hardware.session_runner import store_env_args
 
@@ -21,8 +22,7 @@ from helia_core_tester.hardware.nsx_app import PLACEMENTS
 from helia_core_tester.hardware.toolchain import toolchain_spec
 
 from .config import Campaign
-from .ledger import EXIT_BUDGET, Ledger, agent_view, ledger_row, next_note, passing_evals
-from .legs import SKIPPED, LockBusy, file_lock, is_infra, merge_legs, skip_reason
+from .legs import SKIPPED, file_lock, is_infra, merge_legs, skip_reason
 from .workspace import Workspace, kernel_lib
 
 EDIT_TREES = ("Source", "Include")
@@ -176,13 +176,11 @@ def _build_one(ws: Workspace, campaign: Campaign, tree: Path, area: Path, toolch
         return "ok", {"error": str(exc)}
 
 
-def check(ws: Workspace) -> int:
-    """Print the no-board check view."""
+def check(ws: Workspace) -> dict[str, Any]:
+    """The no-board check view."""
     campaign, facts = ws.load()
     ok, out = run_check(ws, campaign, facts["base_commit"], ws.check_dir)
-    out = {"result": "ok" if ok else "not_ok", "evals_used": 0, **out}
-    print(json.dumps(out, indent=1))
-    return 0 if ok else 1
+    return {"result": "ok" if ok else "not_ok", **out}
 
 
 def disasm(ws: Workspace, name: str, toolchain: str = "") -> int:
@@ -227,9 +225,9 @@ def toolchain_drift(campaign: Campaign, facts: dict) -> bool:
     return False
 
 
-def leg_command(ws: Workspace, campaign: Campaign, eid: str, leg: str, lock_s: int, eval_s: int) -> list[str]:
+def leg_command(ws: Workspace, campaign: Campaign, label: str, leg: str, lock_s: int, eval_s: int) -> list[str]:
     """farm-agent wrapped `candidate eval`."""
-    cmd = ["farm-agent", "run", campaign.bench_id, "--reason", f"agent-loop {campaign.name} {eid} {leg}",
+    cmd = ["farm-agent", "run", campaign.bench_id, "--reason", f"agent-loop {campaign.name} {label} {leg}",
            "--timeout", str(lock_s), "--", *store_env_args(), "timeout", str(eval_s), *ws.tester_cmd(), "candidate", "eval",
            "--kernels", str(ws.submit_dir / "tree"), "--baseline", str(ws.baseline(leg))]
     if campaign.min_score is not None:
@@ -246,7 +244,7 @@ def _budget(campaign: Campaign, deadline: float) -> Optional[tuple[int, int]]:
     return min(campaign.lock_timeout_s, left - eval_s), eval_s
 
 
-def run_leg(ws: Workspace, campaign: Campaign, eid: str, leg: str, deadline: float,
+def run_leg(ws: Workspace, campaign: Campaign, label: str, leg: str, out: Path, deadline: float,
             runner=subprocess.run) -> tuple[dict, int]:
     """One leg; retry errors while time lasts."""
     verdict: Optional[dict] = None
@@ -259,11 +257,11 @@ def run_leg(ws: Workspace, campaign: Campaign, eid: str, leg: str, deadline: flo
         times = _budget(campaign, deadline)
         if times is None:
             break
-        err = ws.ledger / f"{eid}.{leg}.err"
+        err = out / f"{label}.{leg}.err"
         with err.open("a", encoding="utf-8") as handle:
-            proc = runner(leg_command(ws, campaign, eid, leg, *times), cwd=ws.tester, stdout=subprocess.PIPE,
+            proc = runner(leg_command(ws, campaign, label, leg, *times), cwd=ws.tester, stdout=subprocess.PIPE,
                           stderr=handle, text=True)
-        (ws.ledger / f"{eid}.{leg}.{attempt}.json").write_text(proc.stdout or "", encoding="utf-8")
+        (out / f"{label}.{leg}.{attempt}.json").write_text(proc.stdout or "", encoding="utf-8")
         try:
             verdict = json.loads(proc.stdout)
         except (TypeError, ValueError):
@@ -283,90 +281,48 @@ def run_leg(ws: Workspace, campaign: Campaign, eid: str, leg: str, deadline: flo
     return {k: verdict.get(k) for k in ("verdict", "stage", "reason") if verdict.get(k)}, attempt
 
 
-def _emit(ws: Workspace, eid: str, view: dict) -> int:
-    text = json.dumps(view, indent=1)
-    ws.results.mkdir(parents=True, exist_ok=True)
-    (ws.results / f"{eid}.json").write_text(text + "\n", encoding="utf-8")
-    print(text)
-    return view["exit_code"]
+@dataclass
+class Judged:
+    """One judged tree, before any bookkeeping."""
+
+    # Check and build passed.
+    ok: bool
+    checked: dict[str, Any]
+    size: dict[str, Any]
+    diff: bytes
+    legs: dict[str, dict]
+    attempts: dict[str, int]
+    # The board or setup failed.
+    infra: bool
+    overall: str
 
 
-def submit(ws: Workspace, runner=subprocess.run, checker=run_check) -> int:
-    """Freeze, check, run every leg, record."""
-    campaign, facts = ws.load()
-    deadline = time.monotonic() + campaign.submit_deadline_s
-    ledger = Ledger(ws.ledger)
-    try:
-        return _submit_locked(ws, campaign, facts, ledger, deadline, runner, checker)
-    except LockBusy:
-        # Another submit holds the lock.
-        ledger.append({"eval": None, "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "verdict": "error",
-                       "charged": False, "infra": True, "note": "submit lock busy"})
-        print(json.dumps({"verdict": "error", "exit_code": VERDICT_EXITS["error"],
-                          "evals_left": campaign.evals - ledger.charged(),
-                          "note": "Another submit is running; not charged."}))
-        return VERDICT_EXITS["error"]
-
-
-def _submit_locked(ws: Workspace, campaign: Campaign, facts: dict, ledger: Ledger, deadline: float, runner,
-                   checker) -> int:
-    with file_lock(ws.root / ".submit.lock", deadline - MIN_EVAL_S):
-        if ledger.charged() >= campaign.evals:
-            print(json.dumps({"verdict": "budget_spent", "exit_code": EXIT_BUDGET, "evals_left": 0}))
-            return EXIT_BUDGET
-        if ledger.infra_streak() >= campaign.max_infra_errors:
-            print(json.dumps({"verdict": "error", "exit_code": VERDICT_EXITS["error"],
-                              "note": "The board keeps failing. Stop and write your summary."}))
-            return VERDICT_EXITS["error"]
-        if facts.get("toolchains") and toolchain_drift(campaign, facts):
-            ledger.append({"eval": None, "time": time.strftime("%Y-%m-%dT%H:%M:%S"), "verdict": "error",
-                           "charged": False, "infra": True, "note": "toolchain changed"})
-            print(json.dumps({"verdict": "error", "exit_code": VERDICT_EXITS["error"],
-                              "note": "Compiler changed since init; not charged. Stop."}))
-            return VERDICT_EXITS["error"]
-        eid = ledger.next_id()
-        # Legs judge this frozen copy.
-        ok, checked = checker(ws, campaign, facts["base_commit"], ws.submit_dir, deadline)
-        diff = tree_diff(ws, ws.submit_dir / "tree")
-        (ws.ledger / f"{eid}.diff").write_bytes(diff)
-        size = checked.get("code_size") or {"error": "no build"}
-        if not ok:
-            ledger.append(ledger_row(eid, "rejected", {}, charged=False, infra=False, size=size, diff=diff, attempts={},
-                                     runs=campaign.runs))
-            view = {"verdict": "rejected", "exit_code": VERDICT_EXITS["rejected"],
-                    "evals_left": campaign.evals - ledger.charged(),
-                    "note": "Failed check before the board; not charged.", **checked}
-            return _emit(ws, eid, view)
-        legs: dict[str, Optional[dict]] = {}
-        attempts: dict[str, int] = {}
-        infra = False
-        # tcm, mram, sram: each gates the next.
-        order = sorted(campaign.runs, key=lambda r: (campaign.toolchains.index(r.toolchain), PLACEMENTS.index(r.placement)))
-        for run in order:
-            reason = skip_reason(run, legs, campaign.runs)
-            if reason:
-                legs[run.name] = {"verdict": SKIPPED, "reason": reason}
-                continue
-            legs[run.name], attempts[run.name] = run_leg(ws, campaign, eid, run.name, deadline, runner)
-            if is_infra(legs[run.name]) or legs[run.name].get("stage") == "board":
-                infra = True
-                break
-        overall = "error" if infra else merge_legs(legs, campaign.leg_names)
-        ledger.append(ledger_row(eid, overall, legs, charged=not infra, infra=infra, size=size, diff=diff,
-                                 attempts=attempts, runs=campaign.runs))
-        note = None
-        if infra:
-            # No free scores from earlier legs.
-            legs = {}
-            note = "Board busy or failing; not charged. Submit again."
-        elif overall == "error":
-            note = "The board run failed; check for faults or hangs."
-        left = campaign.evals - ledger.charged()
-        next_step = None if infra else next_note(passing_evals(ledger.rows(), campaign.runs), left,
-                                                 campaign.size_budget, overall == "pass")
-        view = agent_view(overall, legs, evals_left=left, size=size,
-                          runs=campaign.runs, note=note, next_step=next_step)
-        return _emit(ws, eid, view)
+def judge_tree(ws: Workspace, campaign: Campaign, facts: dict, label: str, out: Path, deadline: float,
+               runner=subprocess.run, checker=run_check) -> Judged:
+    """Freeze, check, run every leg, merge."""
+    # Legs judge this frozen copy.
+    ok, checked = checker(ws, campaign, facts["base_commit"], ws.submit_dir, deadline)
+    diff = tree_diff(ws, ws.submit_dir / "tree")
+    (out / f"{label}.diff").write_bytes(diff)
+    size = checked.get("code_size") or {"error": "no build"}
+    if not ok:
+        return Judged(ok, checked, size, diff, legs={}, attempts={}, infra=False, overall="rejected")
+    legs: dict[str, dict] = {}
+    attempts: dict[str, int] = {}
+    infra = False
+    # tcm, mram, sram: each gates the next.
+    order = sorted(campaign.runs, key=lambda r: (campaign.toolchains.index(r.toolchain), PLACEMENTS.index(r.placement)))
+    for run in order:
+        reason = skip_reason(run, legs, campaign.runs)
+        if reason:
+            legs[run.name] = {"verdict": SKIPPED, "reason": reason}
+            continue
+        legs[run.name], attempts[run.name] = run_leg(ws, campaign, label, run.name, out, deadline, runner)
+        if is_infra(legs[run.name]) or legs[run.name].get("stage") == "board":
+            infra = True
+            break
+    overall = "error" if infra else merge_legs(legs, campaign.leg_names)
+    return Judged(ok, checked, size, diff, legs, attempts, infra, overall)
 
 
 HUNK_RE = re.compile(rb"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")

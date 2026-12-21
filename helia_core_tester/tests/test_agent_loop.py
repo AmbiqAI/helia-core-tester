@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
-from helia_core_tester.agent_loop import agent, judge, ledger
+from helia_core_tester.agent_loop import agent, judge, ledger, loop
 from helia_core_tester.agent_loop.config import Campaign, ConfigError, from_json, parse_campaign
 from helia_core_tester.agent_loop.legs import CASE_COLUMNS, gate_leg, is_infra, leg_view, merge_legs
 from helia_core_tester.agent_loop.prompt import render_prompt, route_facts
@@ -226,7 +228,7 @@ def _leg(verdict: str, stage: str = "score") -> dict:
 
 
 def _submit(ws: Workspace, board: FakeBoard, capsys, checker=_ok_check) -> tuple[int, dict]:
-    rc = judge.submit(ws, runner=board, checker=checker)
+    rc = loop.submit(ws, runner=board, checker=checker)
     return rc, json.loads(capsys.readouterr().out)
 
 
@@ -294,7 +296,7 @@ def test_submit_candidate_errors_are_charged(ws: Workspace, capsys, monkeypatch)
     rc, view = _submit(ws, board, capsys)
     assert rc == 5 and view["evals_left"] == 1 and "faults or hangs" in view["note"] and len(board.calls) == 2
     hang = subprocess.CompletedProcess([], judge.TIMED_OUT, stdout="")
-    rc, view = judge.submit(ws, runner=lambda cmd, **kw: hang, checker=_ok_check), json.loads(capsys.readouterr().out)
+    rc, view = loop.submit(ws, runner=lambda cmd, **kw: hang, checker=_ok_check), json.loads(capsys.readouterr().out)
     assert view["evals_left"] == 0 and "timed out" in view["legs"]["tcm"]["reason"]
 
 
@@ -378,6 +380,73 @@ def test_submit_stops_after_infra_streak(ws: Workspace, capsys) -> None:
         led.append({"eval": f"x{n}", "charged": False, "infra": True})
     rc, view = _submit(ws, FakeBoard([]), capsys)
     assert rc == 5 and "Stop" in view["note"]
+
+
+def _judge(ws: Workspace, out: Path, board: FakeBoard, checker=_ok_check) -> judge.Judged:
+    campaign, facts = ws.load()
+    out.mkdir()
+    return judge.judge_tree(ws, campaign, facts, "x1", out, time.monotonic() + 500, board, checker)
+
+
+@pytest.mark.parametrize("outputs, overall, infra, files", [
+    ([_leg("pass"), _leg("no_gain")], "no_gain", False, ["mram.1.json", "mram.err", "tcm.1.json", "tcm.err"]),
+    ([_leg("fail")], "fail", False, ["tcm.1.json", "tcm.err"]),
+    # Raw legs stay after infra failures.
+    ([_leg("pass"), "", ""], "error", True,
+     ["mram.1.json", "mram.2.json", "mram.err", "tcm.1.json", "tcm.err"]),
+])
+def test_judge_tree_matches_submit(ws: Workspace, tmp_path: Path, capsys, monkeypatch, outputs, overall, infra,
+                                   files) -> None:
+    monkeypatch.setattr(judge, "RETRY_PAUSE_S", 0)
+    out, board = tmp_path / "out", FakeBoard(outputs)
+    judged = _judge(ws, out, board)
+    assert (judged.ok, judged.overall, judged.infra) == (True, overall, infra)
+    assert judged.legs["tcm"] == outputs[0] and list(judged.legs) == ["tcm", "mram"]
+    assert judged.size == {"delta_bytes": 64} and b"int a = 1;" in judged.diff
+    assert sorted(p.name for p in out.iterdir()) == sorted(["x1.diff", *(f"x1.{name}" for name in files)])
+    assert (out / "x1.diff").read_bytes() == judged.diff
+    reasons = [c[c.index("--reason") + 1] for c in board.calls]
+    assert reasons[0] == "agent-loop dw-s8 x1 tcm"
+    # No bookkeeping, and nothing printed.
+    assert not ws.ledger.exists() and not ws.results.exists() and capsys.readouterr().out == ""
+    _submit(ws, FakeBoard(outputs), capsys)
+    row = ledger.Ledger(ws.ledger).rows()[0]
+    assert (row["verdict"], row["infra"], row["attempts"]) == (judged.overall, judged.infra, judged.attempts)
+    same = ledger.ledger_row("001", judged.overall, judged.legs, charged=not infra, infra=infra, size=judged.size,
+                             diff=judged.diff, attempts=judged.attempts, runs=ws.load()[0].runs)
+    assert {**row, "time": ""} == {**same, "time": ""}
+
+
+def test_judge_tree_rejected(ws: Workspace, tmp_path: Path) -> None:
+    checked = {"check": {"ok": False}, "build": "skipped: check failed"}
+    judged = _judge(ws, tmp_path / "out", FakeBoard([]), checker=lambda *args: (False, checked))
+    assert judged == judge.Judged(ok=False, checked=checked, size={"error": "no build"}, diff=judged.diff, legs={},
+                                  attempts={}, infra=False, overall="rejected")
+    assert [p.name for p in (tmp_path / "out").iterdir()] == ["x1.diff"]
+
+
+def test_judge_skips_the_ledger() -> None:
+    assert "ledger" not in inspect.getsource(judge)
+
+
+@pytest.mark.parametrize("ok, checked, code, text", [
+    (True, {"check": {"ok": True}, "build": "ok", "code_size": {"delta_bytes": 64}}, 0,
+     '{\n "result": "ok",\n "evals_used": 0,\n "check": {\n  "ok": true\n },\n "build": "ok",\n'
+     ' "code_size": {\n  "delta_bytes": 64\n }\n}\n'),
+    (False, {"check": {"ok": False}, "build": "skipped: check failed"}, 1,
+     '{\n "result": "not_ok",\n "evals_used": 0,\n "check": {\n  "ok": false\n },\n'
+     ' "build": "skipped: check failed"\n}\n'),
+])
+def test_check_prints_exact_text(ws: Workspace, monkeypatch, ok, checked, code, text) -> None:
+    from typer.testing import CliRunner
+
+    from helia_core_tester.cli import app
+
+    campaign, facts = ws.load()
+    ws.save(campaign, {**facts, "ready": True})
+    monkeypatch.setattr(judge, "run_check", lambda *args: (ok, checked))
+    result = CliRunner().invoke(app, ["agent-loop", "check", "-w", str(ws.root)])
+    assert (result.exit_code, result.output) == (code, text)
 
 
 # --- patches ----------------------------------------------------------------------------
