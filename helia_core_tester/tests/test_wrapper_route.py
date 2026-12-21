@@ -19,6 +19,8 @@ from helia_core_tester.hardware.wrapper_route import (
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CMSIS_NN_ROOT = Path(os.environ.get("CMSIS_NN_ROOT") or PROJECT_ROOT.parent.parent)
 HARNESS = Path(__file__).parent / "fixtures" / "wrapper_route" / "route_harness.c"
+PLANAR_SOURCE = Path("Source/NNSupportFunctions/arm_nn_depthwise_conv_s8_planar.c")
+OPT_SELECTOR = "arm_nn_depthwise_conv_s8_opt_select("
 
 
 def _rows(seed: int = 7, count: int = 20000) -> list[tuple]:
@@ -97,10 +99,13 @@ def test_mirror_matches_c_wrappers(tmp_path: Path, mve: bool) -> None:
         pytest.skip(f"no real ns-cmsis-nn checkout found at {CMSIS_NN_ROOT}")
     gate_1xn = tree_gate(CMSIS_NN_ROOT)
     assert gate_1xn is not None, "unknown 1xN gate; update GATES_1XN"
+    dispatch = CMSIS_NN_ROOT / DISPATCH_HEADER
+    opt_select = dispatch.is_file() and OPT_SELECTOR in dispatch.read_text(encoding="utf-8")
     binary = tmp_path / "route_harness"
+    defines = [*(["-DHCT_ROUTE_MVE"] if mve else []), *(["-DHCT_ROUTE_OPT_SELECT"] if opt_select else [])]
     subprocess.run(
-        [cc, "-std=c99", *(["-DHCT_ROUTE_MVE"] if mve else []), "-I", str(CMSIS_NN_ROOT / "Include"),
-         "-I", str(CMSIS_NN_ROOT / "Source"), str(HARNESS), "-o", str(binary)],
+        [cc, "-std=c99", *defines, "-I", str(CMSIS_NN_ROOT / "Include"), "-I", str(CMSIS_NN_ROOT / "Source"),
+         str(HARNESS), str(CMSIS_NN_ROOT / PLANAR_SOURCE), "-o", str(binary)],
         check=True,
     )
     rows = _rows()
