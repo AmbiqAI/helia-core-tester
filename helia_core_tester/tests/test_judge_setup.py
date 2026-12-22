@@ -72,8 +72,6 @@ class Bench:
         # Log names of the steps run.
         self.steps: list[str] = []
         self.fail = ""
-        # Hidden cases each baseline measures.
-        self.measured = 4
         self.generated = 4
         self.write_spec()
 
@@ -108,10 +106,12 @@ class Bench:
             for session in ("s0", "s1"):
                 bundle = out / "bundles" / session
                 bundle.mkdir(parents=True)
-                hidden = self.measured if "--hidden-set" in cmd else 0
+                hidden = self.generated if "--hidden-set" in cmd else 0
                 rows = [("v0", "false"), *((f"{CASE_ID}{n}", "true") for n in range(hidden))]
                 (bundle / "case_summary.csv").write_text(
                     "case_id,hidden,median_cycles\n" + "".join(f"{case},{flag},10\n" for case, flag in rows))
+                (bundle / "outputs").mkdir()
+                (bundle / "outputs" / "v0.bin").write_text("golden")
                 (bundle / "cases.json").write_text(json.dumps([{"case_id": c, "input_digest": "d"} for c, _ in rows]))
                 (bundle / "session_summary.json").write_text(json.dumps({"case_count": len(rows), "selection": {
                     "hidden_set": {"seed_commitment": "", "cases": hidden}} if hidden else {}}))
@@ -189,7 +189,7 @@ def test_setup_records_ready(bench: Bench) -> None:
     }
     assert bench.steps == ALL_STEPS and "Recording the tcm baseline" in bench.stderr
     state, spec, facts = load_ready(bench.state)
-    assert facts.pop("created_at") and len(facts["hidden"].pop("digest")) == 64
+    assert facts.pop("created_at") and len(facts.pop("digests")) == 4
     assert facts == {
         "base_commit": bench.base, "tester": {"commit": COMMIT, "root": str(repo_root())}, "toolchains": {"gcc": GCC},
         "hidden": {"dir": str(bench.hidden), "seed_commitment": commitment, "cases": 4}, "ready": True}
@@ -488,12 +488,40 @@ def test_partly_lost_hidden_set_is_redone(bench: Bench) -> None:
     assert out["extras"]["hidden"]["cases"] == 4 and bench.steps == ["hidden.log"]
 
 
-def test_baseline_with_fewer_hidden_is_redone(bench: Bench) -> None:
-    bench.measured = 3
-    assert bench.setup()["status"] == "error" and bench.saved()["ready"] is False
-    bench.measured = 4
+def test_another_hidden_set_redoes_baselines(bench: Bench) -> None:
+    bench.setup()
+    next(bench.hidden.rglob("descriptor.yaml")).unlink()
+    bench.generated = 3
+    out = bench.setup()
+    assert out["extras"]["hidden"]["cases"] == 3 and bench.steps == ALL_STEPS
+
+
+@pytest.mark.parametrize("step", ["tcm", "size-ref.json"])
+def test_unsealed_step_is_redone(bench: Bench, monkeypatch, step: str) -> None:
+    real = judge_cli.seal_step
+
+    def stop(run, path: Path) -> None:
+        if path.name == step:
+            raise OSError(28, "disk full")
+        real(run, path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(judge_cli, "seal_step", stop)
+        assert bench.setup()["status"] == "error"
     assert bench.setup()["status"] == "ready"
-    assert bench.steps == ["baseline-tcm.log", "baseline-mram.log", "size-ref.log"]
+    # Sealed steps are kept.
+    assert bench.steps == (ALL_STEPS[1:] if step == "tcm" else ["size-ref.log"])
+
+
+def test_eval_leftovers_change_nothing(bench: Bench) -> None:
+    bench.setup()
+    out = bench.state / "baselines/tcm"
+    for name in ("logs", "snapshot"):
+        (out / name).mkdir()
+        (out / name / "eval").write_text("")
+    # A candidate may hold links.
+    (out / "snapshot" / "Source").symlink_to(bench.repo)
+    assert bench.setup()["status"] == "ready" and bench.steps == []
 
 
 @pytest.mark.parametrize("name", ["case_summary.csv", "cases.json", "session_manifest.json", "session_summary.json"])
@@ -507,17 +535,25 @@ def test_damaged_bundle_is_redone(bench: Bench, name: str, cut: str) -> None:
     assert bench.steps == ["baseline-tcm.log", "size-ref.log"] and path.read_text() == good
 
 
-@pytest.mark.parametrize("text", [
-    "{}", "[]", "null", '{"target": {}}',
-    '{"target": {"board": "apollo330mP_evb", "placement": {"name": "tcm"}}}',
-    '{"target": {"board": "apollo330mP_evb", "placement": {"name": "mram"}}, "build": {"kernels": {"commit": "BASE"}}}',
-    '{"target": {"board": "apollo330mP_evb", "placement": {"name": "tcm"}}, "build": {"kernels": {"commit": "other"}}}',
+@pytest.mark.parametrize("name, old, new", [
+    ("bundles/{}/session_manifest.json", None, "{}"),
+    ("bundles/{}/session_summary.json", '"seed_commitment": ""', '"seed_commitment": "x"'),
+    ("bundles/{}/case_summary.csv", ",10", ",NaN"),
+    ("baseline.json", '["s0", "s1"]', '["s0", "s0"]'),
+    ("baseline.json", '["s0", "s1"]', '["s0"]'),
+    ("bundles/{}/outputs/v0.bin", None, None),
 ])
-def test_unscorable_manifest_is_redone(bench: Bench, text: str) -> None:
+def test_changed_baseline_is_redone(bench: Bench, name: str, old: str | None, new: str | None) -> None:
     bench.setup()
     # Every repeat alike, so none disagree.
-    for path in bench.state.glob("baselines/tcm/bundles/*/session_manifest.json"):
-        path.write_text(text.replace("BASE", bench.base))
+    for session in ("s0", "s1"):
+        path = bench.state / "baselines/tcm" / name.format(session)
+        if new is None:
+            path.unlink()
+        else:
+            text = path.read_text()
+            assert old is None or old in text or session == "s1"
+            path.write_text(new if old is None else text.replace(old, new))
     assert bench.setup()["status"] == "ready"
     assert bench.steps == ["baseline-tcm.log", "size-ref.log"]
 

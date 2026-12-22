@@ -276,15 +276,21 @@ def prepare_workspace(ws: Workspace, campaign: Campaign, echo: Echo = print) -> 
 
 
 def setup_judge(ws: JudgePaths, campaign: AnySpec, facts: dict, hidden: Path | None, seed: Path | None,
-                echo: Echo = print, *, reason_prefix: str = "agent-loop") -> None:
-    """Judge setup steps; done steps are skipped."""
+                echo: Echo = print, *, reason_prefix: str = "agent-loop",
+                on_done: Callable[[Path], None] = lambda path: None) -> None:
+    """Judge setup steps; done steps are skipped.
+
+    `on_done` gets each step's output path.
+    """
     if bool(campaign.hidden_shapes) != (hidden is not None):
         raise InitError("Hidden folder must match hidden_shapes")
     if hidden is not None:
         make_hidden(ws, campaign, hidden, seed)
+        on_done(hidden)
     for leg in campaign.runs:
         echo(f"Recording the {leg.name} baseline on {campaign.bench_id}...")
         make_baseline(ws, campaign, leg, hidden, echo, reason_prefix=reason_prefix)
+        on_done(ws.baseline(leg.name))
     # Submit refuses if these change.
     firsts: dict[str, str] = {}
     for leg in campaign.runs:
@@ -294,3 +300,4 @@ def setup_judge(ws: JudgePaths, campaign: AnySpec, facts: dict, hidden: Path | N
     for toolchain in campaign.toolchains:
         echo(f"Building the {toolchain} size reference...")
         make_size_ref(ws, campaign, toolchain)
+        on_done(ws.size_ref_of(toolchain))
