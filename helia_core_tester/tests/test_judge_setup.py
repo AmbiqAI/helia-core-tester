@@ -507,14 +507,15 @@ def test_empty_hidden_set_is_not_ready(bench: Bench, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("dry", [[], ["--dry-run"]])
+@pytest.mark.parametrize("hard", [False, True])
 @pytest.mark.parametrize("name", ["judge.tmp", "judge.json", ".setup.lock", "logs/hidden.log", "baselines/tcm", "base",
                                   "size-ref-build/nsx_app/nsx.yml", "baselines/tcm/bundles/s0/x"])
-def test_linked_records_are_refused(bench: Bench, dry: list[str], name: str) -> None:
+def test_linked_records_are_refused(bench: Bench, dry: list[str], name: str, hard: bool) -> None:
     target = bench.tmp / "precious"
     target.write_text("keep")
     link = bench.state / name
     link.parent.mkdir(parents=True)
-    link.symlink_to(target)
+    link.hardlink_to(target) if hard else link.symlink_to(target)
     out = bench.setup(*dry)
     assert out["status"] == "refused" and out["reason"] == f"{link} is a link; remove it"
     assert target.read_text() == "keep" and not bench.steps

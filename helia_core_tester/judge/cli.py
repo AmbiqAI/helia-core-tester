@@ -146,8 +146,10 @@ def refuse_links(state: JudgeState) -> None:
     """Setup would write through a link."""
     for folder, dirs, files in os.walk(state.root):
         for name in (*dirs, *files):
-            if os.path.islink(os.path.join(folder, name)):
-                raise StateError(f"{Path(folder) / name} is a link; remove it")
+            path = Path(folder) / name
+            # Hard links reach other files too.
+            if path.is_symlink() or path.is_file() and path.stat().st_nlink > 1:
+                raise StateError(f"{path} is a link; remove it")
         # A commit may hold links; git checks base.
         dirs[:] = [name for name in dirs if Path(folder) / name != state.base]
 
