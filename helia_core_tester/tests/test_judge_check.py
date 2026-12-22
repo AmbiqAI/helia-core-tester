@@ -465,8 +465,10 @@ def test_linked_folder_leads_nowhere(desk: Desk, monkeypatch) -> None:
 def test_unreadable_candidate(desk: Desk, path: str) -> None:
     (desk.candidate / "Source" / "sub").mkdir()
     (desk.candidate / path).chmod(0)
-    out = desk.check(code=1)
-    (desk.candidate / path).chmod(0o755)
+    try:
+        out = desk.check(code=1)
+    finally:
+        (desk.candidate / path).chmod(0o755)
     assert out["stage"] == "check" and "Permission denied" in out["extras"]["check"]["error"]
 
 
