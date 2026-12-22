@@ -121,7 +121,8 @@ class Bench:
                     "build": {"toolchain": GCC, "kernels": {"commit": base}}}))
             copy = out / "kernels.git"
             _git(self.tmp, "init", "-q", "--bare", str(copy))
-            _git(copy, "fetch", "-q", "--depth", "1", f"file://{self.state}/base", f"{base}:refs/heads/base")
+            # Background upkeep would change the digest.
+            _git(copy, "-c", "maintenance.auto=false", "fetch", "-q", "--depth", "1", f"file://{self.state}/base", f"{base}:refs/heads/base")
             (out / "baseline.json").write_text(json.dumps({
                 "schema": "hct.candidate_baseline", "schema_version": 1, "base_commit": base,
                 "sessions": ["s0", "s1"], "run": RunSpec("apollo330mP_evb", self.repo).to_json()}))
