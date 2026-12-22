@@ -6,16 +6,18 @@ import hashlib
 import itertools
 import json
 import os
+import stat
 import time
 import traceback
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import typer
 
-from helia_core_tester.agent_loop.judge import disasm_text, run_check
+from helia_core_tester.agent_loop.judge import disasm_text, run_check, toolchain_drift
 from helia_core_tester.agent_loop.legs import LockBusy, file_lock
 from helia_core_tester.agent_loop.setup import (
     OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree, tree_at,
@@ -146,22 +148,34 @@ def error_text(run: Setup, exc: OSError) -> str:
     return f"{public_path(Path(exc.filename), run.state, run.hidden)}: {cause}"
 
 
-def refuse_links(state: JudgeState) -> None:
-    """Setup would write through a link."""
+def first_link(root: Path, skip: Callable[[Path], bool]) -> Optional[Path]:
+    """A symlink or hard link under root."""
     def unread(exc: OSError) -> None:
-        # A new state has no folder yet.
+        # A new folder may not exist yet.
         if not isinstance(exc, FileNotFoundError):
             raise exc
 
-    for folder, dirs, files in os.walk(state.root, onerror=unread):
-        for name in (*dirs, *files):
-            path = Path(folder) / name
+    for folder, dirs, files in os.walk(root, onerror=unread):
+        for path in (Path(folder) / name for name in (*dirs, *files)):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                # A running build removes files.
+                continue
             # Hard links reach other files too.
-            if path.is_symlink() or path.is_file() and path.stat().st_nlink > 1:
-                raise StateError(f"Remove the link in {public_path(path.parent, state, None)}")
-        # Commits and candidates may hold links.
-        dirs[:] = [name for name in dirs if Path(folder) / name != state.base
-                   and not (name == "snapshot" and Path(folder).parent == state.root / "baselines")]
+            if stat.S_ISLNK(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                return path
+        dirs[:] = [name for name in dirs if not skip(Path(folder) / name)]
+    return None
+
+
+def refuse_links(state: JudgeState) -> None:
+    """Setup would write through a link."""
+    # Commits and candidates may hold links.
+    link = first_link(state.root, lambda path: path == state.base or (
+        path.name == "snapshot" and path.parent.parent == state.root / "baselines"))
+    if link:
+        raise StateError(f"Remove the link in {public_path(link.parent, state, None)}")
 
 
 def saved_facts(run: Setup) -> Optional[dict[str, Any]]:
@@ -406,6 +420,8 @@ def check_files(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> No
         same = False
     if not same:
         raise StateError("Judge files changed since setup; run setup again")
+    if toolchain_drift(spec, facts):
+        raise StateError("Compiler changed since setup; run setup again")
 
 
 def check_places(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, out: Path) -> None:
@@ -458,6 +474,9 @@ def check_command(
         claim_out(area, create=disasm is None)
         if disasm is None:
             with file_lock(area / CHECK_FILE, deadline):
+                # The tree is deleted, never written through.
+                if first_link(area, lambda path: path == area / "tree"):
+                    raise typer.BadParameter("Folder holds links", param_hint="--out")
                 # Disassembly needs a finished check.
                 (area / CHECK_FILE).write_text("")
                 ok, extras = run_check(paths, spec, facts["base_commit"], candidate.resolve(), area, deadline)
@@ -466,8 +485,11 @@ def check_command(
                 result = check_result(extras, spec)
                 stage, reason, code = result["stage"], result["reason"], 1
         else:
-            code, text = disasm_text(spec, area, disasm, toolchain or "")
-            if code != 2 and (area / CHECK_FILE).read_text() != "ok":
+            marker = area / CHECK_FILE
+            with file_lock(marker, deadline) if marker.exists() else nullcontext():
+                code, text = disasm_text(spec, area, disasm, toolchain or "")
+                old = code != 2 and marker.read_text() != "ok"
+            if old:
                 # The build is an older candidate's.
                 code, text = 2, "no build yet: run check first"
             if code:

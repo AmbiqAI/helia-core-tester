@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from importlib import resources
 from pathlib import Path
 
+import click
 import pytest
 from jsonschema import Draft202012Validator
 from typer.testing import CliRunner
@@ -19,6 +21,7 @@ from helia_core_tester.agent_loop.workspace import LIB_REL
 from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.candidate_check import check_candidate
+from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import cli as judge_cli
 from helia_core_tester.judge import state as judge_state
 from helia_core_tester.judge.spec import parse_spec
@@ -108,7 +111,7 @@ class Desk:
         result = self.invoke(*extra, **paths)
         assert result.exit_code == 2 and result.stdout == "" and self.calls == []
         # Rich may wrap and box the text.
-        return " ".join(result.stderr.replace("│", " ").split())
+        return " ".join(click.unstyle(result.stderr).replace("│", " ").split())
 
 
 @pytest.fixture
@@ -218,6 +221,14 @@ def test_unready_state(desk: Desk, damage, reason: str) -> None:
     assert out["judge"]["commit"] == COMMIT and not desk.out.exists() and desk.calls == []
 
 
+def test_changed_compiler(desk: Desk, monkeypatch) -> None:
+    desk.save(toolchains={"gcc": {"name": "gcc", "version": "14.2.1"}})
+    monkeypatch.setattr(ToolchainSpec, "installed", lambda self: {"name": "gcc", "version": "15.1.0"})
+    out = desk.check(code=3)
+    assert (out["stage"], out["reason"]) == ("setup", "Compiler changed since setup; run setup again")
+    assert not desk.out.exists() and desk.calls == []
+
+
 @pytest.mark.parametrize("target, stage", [("load_ready", "setup"), ("run_check", "check"), ("disasm_text", "disasm")])
 def test_crash_hides_message(desk: Desk, monkeypatch, target: str, stage: str) -> None:
     def crash(*args, **kwargs):
@@ -273,6 +284,14 @@ def test_disasm_skips_old_builds(desk: Desk, monkeypatch, failure: str) -> None:
     assert desk.check("--disasm", "arm_fn", code=2)["reason"] == "no build yet: run check first"
 
 
+def test_disasm_waits_for_checks(desk: Desk, monkeypatch) -> None:
+    desk.check()
+    monkeypatch.setattr(judge_cli, "CHECK_DEADLINE_S", 0)
+    with file_lock(desk.out / judge_cli.CHECK_FILE):
+        out = desk.check("--disasm", "arm_fn", code=1)
+    assert (out["stage"], out["reason"]) == ("disasm", "Another check is using this folder")
+
+
 def test_disasm_text_is_cut(desk: Desk, monkeypatch) -> None:
     desk.check()
     monkeypatch.setattr(judge, "DISASM_LINES", 1)
@@ -287,7 +306,7 @@ def test_flags_are_required(desk: Desk, missing: str) -> None:
     args = {"--state": desk.root, "--candidate": desk.candidate, "--out": desk.out}
     flags = [part for name, path in args.items() if name != missing for part in (name, str(path))]
     result = CliRunner().invoke(app, ["judge", "check", *flags])
-    assert result.exit_code == 2 and result.stdout == "" and missing in result.stderr
+    assert result.exit_code == 2 and result.stdout == "" and missing in click.unstyle(result.stderr)
 
 
 def test_bad_flags(desk: Desk) -> None:
@@ -373,6 +392,32 @@ def test_out_links_refused(desk: Desk, name: str) -> None:
     assert _files(victim) == {"a": b"keep"}
 
 
+def test_nested_links_refused(desk: Desk) -> None:
+    victim = desk.tmp / "victim"
+    victim.write_text("keep")
+    desk.check()
+    desk.calls.clear()
+    for make, place in ((os.symlink, "build/deep.yml"), (os.link, "build/deep.yml"), (os.link, judge_cli.CHECK_FILE)):
+        path = desk.out / place
+        path.unlink(missing_ok=True)
+        make(victim, path)
+        assert "Folder holds links" in desk.refused()
+        path.unlink()
+        (desk.out / judge_cli.CHECK_FILE).touch()
+    assert victim.read_text() == "keep"
+
+
+def test_staged_links_allow_retry(desk: Desk) -> None:
+    link = desk.candidate / "Source" / "link.c"
+    link.symlink_to("/nowhere")
+    desk.report = {"ok": False, "findings": [{"rule": "symlink"}]}
+    desk.check(code=1)
+    assert (desk.out / "tree" / "Source" / "link.c").is_symlink()
+    desk.report = {"ok": True, "findings": []}
+    link.unlink()
+    desk.check()
+
+
 # --- hostile candidates -----------------------------------------------------------------
 
 
@@ -393,7 +438,8 @@ def test_linked_folder_leads_nowhere(desk: Desk, monkeypatch) -> None:
     monkeypatch.setattr(judge, "run_bounded", real)
     out = desk.check(code=1)
     assert out["reason"] == "Candidate broke a check rule"
-    assert {f["path"] for f in out["extras"]["check"]["findings"]} == {"Source"}
+    # No compiler adds a finding without a path.
+    assert {f["path"] for f in out["extras"]["check"]["findings"]} - {""} == {"Source"}
     assert "s3cret_case" not in json.dumps(out)
 
 
