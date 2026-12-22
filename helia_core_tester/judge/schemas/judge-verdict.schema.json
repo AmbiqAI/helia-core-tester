@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "judge verdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "status", "exit_code", "stage", "source", "reason", "judge", "decision",
+               "legs", "metrics", "inputs", "extras"],
+  "properties": {
+    "schema": {"const": "judge-verdict"},
+    "schema_version": {"const": 1},
+    "status": {"enum": ["pass", "fail", "refused", "no_gain", "error"]},
+    "exit_code": {"type": "integer"},
+    "stage": {"$ref": "#/$defs/text_or_null"},
+    "source": {"enum": ["candidate", "infra", null]},
+    "reason": {"$ref": "#/$defs/text_or_null"},
+    "judge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "commit"],
+      "properties": {
+        "name": {"$ref": "#/$defs/text"},
+        "version": {"$ref": "#/$defs/text"},
+        "commit": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"}
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["metric", "direction", "threshold", "rule"],
+      "properties": {
+        "metric": {"$ref": "#/$defs/text"},
+        "direction": {"$ref": "#/$defs/direction"},
+        "threshold": {"type": ["number", "null"]},
+        "rule": {"$ref": "#/$defs/text"}
+      }
+    },
+    "legs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "status", "stage", "reason", "rule", "settings"],
+        "properties": {
+          "name": {"$ref": "#/$defs/text"},
+          "status": {"enum": ["pass", "fail", "refused", "no_gain", "error", "skipped"]},
+          "stage": {"$ref": "#/$defs/text_or_null"},
+          "reason": {"$ref": "#/$defs/text_or_null"},
+          "rule": {
+            "type": "object",
+            "required": ["correctness"],
+            "properties": {"correctness": {"$ref": "#/$defs/text"}}
+          },
+          "settings": {"type": "object"}
+        },
+        "if": {"properties": {"status": {"const": "pass"}}},
+        "then": {"properties": {"reason": {"type": "null"}}},
+        "else": {"properties": {"reason": {"type": "string"}}}
+      }
+    },
+    "metrics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "leg", "group", "unit", "candidate", "baseline", "ratio", "noise_band_pct", "direction"],
+        "properties": {
+          "name": {"$ref": "#/$defs/text"},
+          "leg": {"$ref": "#/$defs/text_or_null"},
+          "group": {"$ref": "#/$defs/text_or_null"},
+          "unit": {"$ref": "#/$defs/text"},
+          "candidate": {"type": ["number", "null"]},
+          "baseline": {"type": ["number", "null"]},
+          "ratio": {"type": ["number", "null"]},
+          "noise_band_pct": {"type": ["number", "null"], "minimum": 0},
+          "direction": {"$ref": "#/$defs/direction"}
+        }
+      }
+    },
+    "inputs": {"type": "object"},
+    "extras": {"type": "object"}
+  },
+  "if": {"properties": {"status": {"const": "pass"}}},
+  "then": {"properties": {"stage": {"type": "null"}, "source": {"type": "null"}, "reason": {"type": "null"}}},
+  "else": {"properties": {"stage": {"type": "string"}, "source": {"type": "string"}, "reason": {"type": "string"}}},
+  "oneOf": [
+    {"properties": {"status": {"const": "pass"}, "exit_code": {"const": 0}}},
+    {"properties": {"status": {"const": "fail"}, "exit_code": {"const": 1}}},
+    {"properties": {"status": {"const": "refused"}, "exit_code": {"const": 3}}},
+    {"properties": {"status": {"const": "no_gain"}, "exit_code": {"const": 4}}},
+    {"properties": {"status": {"const": "error"}, "exit_code": {"const": 5}}}
+  ],
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "text_or_null": {"type": ["string", "null"], "minLength": 1},
+    "direction": {"enum": ["higher", "lower"]}
+  }
+}

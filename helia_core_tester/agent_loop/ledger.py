@@ -12,7 +12,7 @@ from typing import Any, Optional
 from helia_core_tester.hardware.candidate_eval import EXIT_ERROR, VERDICT_EXITS
 
 from .config import Leg
-from .legs import CASE_COLUMNS, family_geomeans, leg_view, size_deltas, skipped, toolchain_gains, toolchain_names
+from .legs import eval_view, family_geomeans, size_deltas, skipped, toolchain_gains, toolchain_names
 
 EXIT_BUDGET = 6
 
@@ -179,10 +179,4 @@ def agent_view(overall: str, legs: dict, *, evals_left: int, size: dict, runs: t
         out["note"] = note
     if next_step:
         out["next"] = next_step
-    out["code_size"] = size
-    gains = toolchain_gains(legs, runs, size)
-    if gains:
-        out["toolchains"] = gains
-    out["cases_columns"] = CASE_COLUMNS
-    out["legs"] = {k: leg_view(v, hints=(k == runs[0].name)) for k, v in legs.items() if v}
-    return out
+    return {**out, **eval_view(legs, runs, size)}
