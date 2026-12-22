@@ -62,7 +62,7 @@ class Setup:
         """The judge-setup document."""
         hidden, baselines = self.facts.get("hidden"), None
         if self.facts:
-            baselines = {leg: count_sessions(self.state.baseline(leg)) for leg in self.spec.leg_names}
+            baselines = {leg: count_sessions(self, self.state.baseline(leg)) for leg in self.spec.leg_names}
         return {
             "schema": "judge-setup", "schema_version": 1, "status": self.status, "reason": reason,
             "judge": {"name": "hct-kernel", "version": __version__, "commit": self.commit},
@@ -75,11 +75,11 @@ class Setup:
         }
 
 
-def count_sessions(out: Path) -> Optional[dict[str, int]]:
-    """Recorded sessions, or None."""
+def count_sessions(run: Setup, out: Path) -> Optional[dict[str, int]]:
+    """Recorded sessions; None if missing or changed."""
     try:
-        return {"sessions": len(read_baseline(out)["sessions"])}
-    except ValueError:
+        return None if step_changed(run, out) else {"sessions": len(read_baseline(out)["sessions"])}
+    except (OSError, ValueError):
         return None
 
 
@@ -242,6 +242,11 @@ def step_digest(run: Setup, path: Path) -> str:
     return tree_digest([path])
 
 
+def step_changed(run: Setup, path: Path) -> bool:
+    """Differs from its digest, or has none."""
+    return run.facts["digests"].get(str(path)) != step_digest(run, path)
+
+
 def drop_baseline(run: Setup, leg: Leg) -> None:
     """Record this leg again."""
     (run.state.baseline(leg.name) / BASELINE_FILE).unlink(missing_ok=True)
@@ -251,16 +256,13 @@ def drop_baseline(run: Setup, leg: Leg) -> None:
 
 def drop_changed(run: Setup) -> None:
     """Undo steps that changed or never finished."""
-    def changed(path: Path) -> bool:
-        return run.facts["digests"].get(str(path)) != step_digest(run, path)
-
-    if run.hidden is not None and changed(run.hidden):
+    if run.hidden is not None and step_changed(run, run.hidden):
         (run.hidden / "done").unlink(missing_ok=True)
     for leg in run.spec.runs:
-        if changed(run.state.baseline(leg.name)):
+        if step_changed(run, run.state.baseline(leg.name)):
             drop_baseline(run, leg)
     for toolchain in run.spec.toolchains:
-        if changed(run.state.size_ref_of(toolchain)):
+        if step_changed(run, run.state.size_ref_of(toolchain)):
             run.state.size_ref_of(toolchain).unlink(missing_ok=True)
 
 
@@ -278,7 +280,13 @@ def seal_step(run: Setup, path: Path) -> None:
             # They measured another set.
             for leg in run.spec.runs:
                 drop_baseline(run, leg)
-    elif path.is_file() and not json.loads(path.read_text(encoding="utf-8")):
+    elif path.parent == run.state.root / "baselines":
+        # A run may exit 0 without one.
+        try:
+            read_baseline(path)
+        except ValueError:
+            raise StateError(f"The {path.name} baseline is unusable") from None
+    elif not json.loads(path.read_text(encoding="utf-8")):
         raise StateError("Size reference is empty")
     digests[str(path)] = digest
     run.state.save(run.spec, run.facts)
@@ -291,6 +299,11 @@ def record_state(run: Setup) -> None:
     drop_changed(run)
     setup_judge(state, spec, facts, run.hidden, run.seed, lambda text: typer.echo(text, err=True),
                 reason_prefix="judge", on_done=lambda path: seal_step(run, path))
+    # Board runs are long; files may have changed.
+    steps = [*map(state.baseline, spec.leg_names), *map(state.size_ref_of, spec.toolchains)]
+    for path in steps if run.hidden is None else [run.hidden, *steps]:
+        if step_changed(run, path):
+            raise StateError(f"{path} changed during setup")
     # What load_ready will ask for.
     check_tester(facts)
     if not _facts_ok(spec, facts):

@@ -513,6 +513,38 @@ def test_unsealed_step_is_redone(bench: Bench, monkeypatch, step: str) -> None:
     assert bench.steps == (ALL_STEPS[1:] if step == "tcm" else ["size-ref.log"])
 
 
+@pytest.mark.parametrize("lost", ["st/baselines/tcm/bundles/s1/cases.json", "h/artifacts"])
+def test_loss_during_setup_is_not_ready(bench: Bench, monkeypatch, lost: str) -> None:
+    real = judge_cli.seal_step
+
+    def lose(run, path: Path) -> None:
+        real(run, path)
+        if path.name == "mram":
+            target = bench.tmp / lost
+            shutil.rmtree(target) if target.is_dir() else target.unlink()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(judge_cli, "seal_step", lose)
+        out = bench.setup()
+    assert out["status"] == "error" and out["reason"].endswith("changed during setup")
+    assert bench.saved()["ready"] is False and bench.setup()["status"] == "ready"
+
+
+def test_baseline_run_without_output(bench: Bench, monkeypatch) -> None:
+    real = bench.fake_run
+    monkeypatch.setattr(setup, "_run", lambda cmd, log, **kw: None if "baseline" in cmd else real(cmd, log, **kw))
+    out = bench.setup()
+    assert (out["status"], out["reason"]) == ("error", "The tcm baseline is unusable")
+    assert bench.saved()["ready"] is False
+
+
+def test_dry_run_shows_damage(bench: Bench) -> None:
+    bench.setup()
+    (bench.state / "baselines/tcm/bundles/s1/case_summary.csv").write_text("")
+    baselines = bench.setup("--dry-run")["extras"]["baselines"]
+    assert baselines == {"tcm": None, "mram": {"sessions": 2}} and not bench.steps
+
+
 def test_eval_leftovers_change_nothing(bench: Bench) -> None:
     bench.setup()
     out = bench.state / "baselines/tcm"
