@@ -147,14 +147,14 @@ def _document(result: dict[str, Any], source: Optional[str], commit: Optional[st
     threshold = None
     if spec is not None:
         threshold = DEFAULT_MIN_SCORE if spec.min_score is None else spec.min_score
-    return {
+    return _finite({
         "schema": "judge-verdict", "schema_version": 1, "status": result["status"],
         "exit_code": VERDICT_EXITS[result["status"]], "stage": result["stage"], "source": source,
         "reason": result["reason"], "judge": judge_identity(commit),
         "decision": {"metric": "score", "direction": "higher", "threshold": threshold,
                      "rule": "every leg passes; each leg's score beats threshold"},
         "legs": [], "metrics": [], "inputs": {}, "extras": {}, **parts,
-    }
+    })
 
 
 def kernel_core(judged: Judged, spec: JudgeSpec, facts: dict[str, Any]) -> dict[str, Any]:

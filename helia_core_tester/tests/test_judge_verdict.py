@@ -279,6 +279,14 @@ def test_no_size_no_metric(size: dict) -> None:
     assert not any(m["name"] == "code_bytes" for m in doc["metrics"]) and doc["extras"]["code_size"] == size
 
 
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_odd_sizes(bad: float) -> None:
+    doc = _core(_judged({"tcm": _leg("fail")}, size={"kernel_text_bytes": [1000, bad], "delta_bytes": bad}))
+    assert doc["extras"]["code_size"] == {"kernel_text_bytes": [1000, None], "delta_bytes": None}
+    size = next(m for m in doc["metrics"] if m["name"] == "code_bytes")
+    assert (size["baseline"], size["candidate"], size["ratio"]) == (1000, None, None)
+
+
 @pytest.mark.parametrize("facts", [{}, {"tester": None, "toolchains": None}, {"toolchains": {"gcc": None}}])
 def test_unknown_facts(facts: dict) -> None:
     doc = _core(_judged({"tcm": _leg("fail")}), facts=facts)
