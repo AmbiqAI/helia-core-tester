@@ -19,7 +19,11 @@ SPEC = {"name": "dw-s8", "board": "apollo330mP_evb", "target": {"op": "Depthwise
 
 
 @pytest.mark.parametrize("path", EXAMPLES, ids=lambda p: p.name)
-def test_spec_matches_campaign(path: Path) -> None:
+def test_spec_matches_campaign(path: Path, tmp_path: Path, monkeypatch) -> None:
+    # Some examples need an ATfE clang.
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "clang").touch(mode=0o755)
+    monkeypatch.setenv("ATFE_ROOT", str(tmp_path))
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     spec = parse_spec({k: v for k, v in data.items() if k in SPEC_KEYS}, path.parent)
     campaign = config.load_campaign(path)
