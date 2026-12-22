@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -23,7 +24,7 @@ from helia_core_tester.hardware.toolchain import toolchain_spec
 from helia_core_tester.judge.state import JudgePaths
 
 from .config import AnySpec, Campaign
-from .legs import SKIPPED, file_lock, is_infra, merge_legs, skip_reason
+from .legs import SKIPPED, LockBusy, file_lock, is_infra, merge_legs, skip_reason
 from .workspace import Workspace, kernel_lib
 
 EDIT_TREES = ("Source", "Include")
@@ -33,6 +34,8 @@ BUILD_ERRORS = 40
 RETRY_PAUSE_S = 30
 # `timeout` exits 124 on expiry.
 TIMED_OUT = 124
+# Copy errors only a candidate causes.
+COPY_ERRORS = (errno.EACCES, errno.ENAMETOOLONG)
 # Least lock wait and eval time.
 MIN_LOCK_S = 10
 MIN_EVAL_S = 60
@@ -80,8 +83,8 @@ def stage_tree(paths: JudgePaths, base_sha: str, candidate: Path, area: Path) ->
         src, dst = candidate / name, tree / name
         shutil.rmtree(dst, ignore_errors=True)
         if src.is_symlink():
-            # candidate check flags it.
-            dst.symlink_to(src.readlink())
+            # Flagged later; never leads anywhere.
+            dst.symlink_to("link")
         elif src.is_dir():
             copy_tree(src, dst, budget)
     return tree
@@ -99,18 +102,22 @@ class OutOfTime(Exception):
 
 
 def run_bounded(cmd: list[str], deadline: float, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd: Optional[Path] = None) -> subprocess.CompletedProcess:
+                cwd: Optional[Path] = None, lock: Optional[int] = None) -> subprocess.CompletedProcess:
     """Run until deadline; kill the whole group."""
     left = deadline - time.monotonic()
     if left <= 0:
         raise OutOfTime
-    proc = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, text=True, start_new_session=True, cwd=cwd)
+    # If we die, the child keeps the lock.
+    proc = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, text=True, start_new_session=True, cwd=cwd,
+                            pass_fds=() if lock is None else (lock,))
     try:
         out, err = proc.communicate(timeout=left)
-    except subprocess.TimeoutExpired:
+    except BaseException as exc:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.communicate()
-        raise OutOfTime from None
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise OutOfTime from None
+        raise
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
@@ -119,21 +126,26 @@ def run_check(paths: JudgePaths, spec: AnySpec, base_sha: str, candidate: Path, 
     """Stage area/tree; rules, build, size."""
     try:
         return _check_steps(paths, spec, base_sha, candidate, area, deadline)
-    except OutOfTime:
+    except (LockBusy, OutOfTime):
         return False, {"check": {"ok": False, "error": "check or build timed out"}, "build": "timed out"}
 
 
 def _check_steps(paths: JudgePaths, spec: AnySpec, base_sha: str, candidate: Path, area: Path, deadline: float
                  ) -> tuple[bool, dict[str, Any]]:
     out: dict[str, Any] = {}
-    with file_lock(area / ".tree.lock"):
+    with file_lock(area / ".tree.lock", deadline) as lock:
         try:
             tree = stage_tree(paths, base_sha, candidate, area)
         except TooLarge as exc:
             out["check"] = {"ok": False, "error": str(exc)}
             return False, out
+        except OSError as exc:
+            if exc.errno not in COPY_ERRORS:
+                raise
+            out["check"] = {"ok": False, "error": f"Cannot copy the tree: {exc.strerror}"}
+            return False, out
         proc = run_bounded([*paths.tester_cmd(), "candidate", "check", str(tree), "--base", base_sha], deadline,
-                           cwd=paths.tester)
+                           cwd=paths.tester, lock=lock)
         (area / "check.err").write_text(proc.stderr, encoding="utf-8")
         try:
             report = json.loads(proc.stdout)
@@ -147,7 +159,7 @@ def _check_steps(paths: JudgePaths, spec: AnySpec, base_sha: str, candidate: Pat
             return False, out
         builds, sizes = {}, {}
         for toolchain in spec.toolchains:
-            builds[toolchain], sizes[toolchain] = _build_one(paths, spec, tree, area, toolchain, deadline)
+            builds[toolchain], sizes[toolchain] = _build_one(paths, spec, tree, area, toolchain, deadline, lock)
         # One toolchain keeps the flat shape.
         keyed = len(spec.toolchains) > 1
         out["build"] = builds if keyed else builds[spec.toolchains[0]]
@@ -157,8 +169,8 @@ def _check_steps(paths: JudgePaths, spec: AnySpec, base_sha: str, candidate: Pat
     return False, out
 
 
-def _build_one(paths: JudgePaths, spec: AnySpec, tree: Path, area: Path, toolchain: str, deadline: float
-               ) -> tuple[Any, dict]:
+def _build_one(paths: JudgePaths, spec: AnySpec, tree: Path, area: Path, toolchain: str, deadline: float,
+               lock: int) -> tuple[Any, dict]:
     """Build with one toolchain; size vs its ref."""
     compiler = toolchain_spec(toolchain)
     build_dir = compiler.build_dir(area / "build")
@@ -167,7 +179,7 @@ def _build_one(paths: JudgePaths, spec: AnySpec, tree: Path, area: Path, toolcha
         build = run_bounded(
             [*paths.tester_cmd(), "hardware", "build", "--board", spec.board, "--cmsis-nn-root", str(tree),
              "--toolchain", toolchain, "--build-dir", str(build_dir)], deadline, stdout=handle, stderr=subprocess.STDOUT,
-            cwd=paths.tester,
+            cwd=paths.tester, lock=lock,
         )
     if build.returncode != 0:
         lines = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()

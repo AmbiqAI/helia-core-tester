@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
+import shutil
 import subprocess
 from importlib import resources
 from pathlib import Path
@@ -18,22 +18,17 @@ from helia_core_tester.agent_loop.legs import file_lock
 from helia_core_tester.agent_loop.workspace import LIB_REL
 from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
+from helia_core_tester.hardware.candidate_check import check_candidate
 from helia_core_tester.judge import cli as judge_cli
 from helia_core_tester.judge import state as judge_state
 from helia_core_tester.judge.spec import parse_spec
 from helia_core_tester.judge.state import JudgeState
+from helia_core_tester.tests.test_judge_setup import _git
 
 SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-check.schema.json").read_text())
 COMMIT = "c" * 40
 ASM = "00000000 <arm_fn>:\n   0:\tbx lr\n\n00000002 <arm_other>:\n   2:\tnop\n"
 SIZES = "text data bss dec hex filename\n{} 0 0 0 0 a.o\n"
-
-
-def _git(repo: Path, *args: str) -> str:
-    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
-           "GIT_COMMITTER_EMAIL": "t@t"}
-    return subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True,
-                          text=True).stdout.strip()
 
 
 def _files(root: Path) -> dict[str, bytes]:
@@ -71,15 +66,18 @@ class Desk:
             "kernels": {"repo": str(self.repo), "ref": "main"}, "toolchains": list(toolchains) or ["gcc"]}, self.tmp)
         for key in spec.toolchains:
             self.state.size_ref_of(key).write_text('{"a.o": 100}')
-        self.state.save(spec, {
+        facts = {
             "base_commit": self.base, "tester": {"commit": COMMIT, "root": str(repo_root())},
             "toolchains": {key: None for key in spec.toolchains}, "ready": True,
-            "hidden": {"dir": str(self.hidden), "seed_commitment": "ab" * 32, "cases": 4}, **facts})
+            "hidden": {"dir": str(self.hidden), "seed_commitment": "ab" * 32, "cases": 4}, "digests": {}, **facts}
+        run = judge_cli.Setup(True, state=self.state, hidden=Path(facts["hidden"]["dir"]), spec=spec, facts=facts)
+        facts["digests"] = {str(path): judge_cli.step_digest(run, path) for path in judge_cli.setup_steps(run)}
+        self.state.save(spec, facts)
 
-    def run_tester(self, cmd, deadline, stdout=None, stderr=None, cwd=None) -> subprocess.CompletedProcess:
+    def run_tester(self, cmd, deadline, stdout=None, stderr=None, cwd=None, lock=None) -> subprocess.CompletedProcess:
         """Stands in for every tester subprocess."""
         self.calls.append(cmd)
-        assert cwd == repo_root()
+        assert cwd == repo_root() and lock is not None
         if "check" in cmd:
             return subprocess.CompletedProcess(cmd, 0 if self.report["ok"] else 1, json.dumps(self.report), "")
         if cmd[cmd.index("--toolchain") + 1] in self.failing:
@@ -191,6 +189,16 @@ def test_busy_folder(desk: Desk, monkeypatch) -> None:
     assert (out["stage"], out["reason"], desk.calls) == ("check", "Another check is using this folder", [])
 
 
+def test_busy_build_times_out(desk: Desk, monkeypatch) -> None:
+    # A killed check's build holds this lock.
+    desk.check()
+    desk.calls.clear()
+    monkeypatch.setattr(judge_cli, "CHECK_DEADLINE_S", 0)
+    with file_lock(desk.out / ".tree.lock"):
+        assert desk.check(code=1)["reason"] == "Check or build timed out"
+    assert desk.calls == []
+
+
 # --- unusable state and crashes ---------------------------------------------------------
 
 
@@ -199,6 +207,9 @@ def test_busy_folder(desk: Desk, monkeypatch) -> None:
     (lambda desk: desk.state.state.unlink(), "Cannot read"),
     (lambda desk: desk.state.state.write_text("{"), "is not valid JSON"),
     (lambda desk: desk.tester.update(dirty=True), "is dirty or unknown"),
+    (lambda desk: desk.state.size_ref_of("gcc").unlink(), "changed since setup"),
+    (lambda desk: desk.state.size_ref_of("gcc").write_text("[]"), "changed since setup"),
+    (lambda desk: shutil.rmtree(desk.state.base), "changed since setup"),
 ])
 def test_unready_state(desk: Desk, damage, reason: str) -> None:
     damage(desk)
@@ -247,6 +258,19 @@ def test_disasm_problems(desk: Desk, args: list[str], code: int, reason: str) ->
 def test_disasm_needs_a_build(desk: Desk) -> None:
     out = desk.check("--disasm", "arm_fn", code=2)
     assert (out["stage"], out["reason"]) == ("disasm", "no build yet: run check first") and not desk.out.exists()
+
+
+@pytest.mark.parametrize("failure", ["check", "build", "crash"])
+def test_disasm_skips_old_builds(desk: Desk, monkeypatch, failure: str) -> None:
+    desk.check()
+    if failure == "check":
+        desk.report = {"ok": False, "findings": []}
+    elif failure == "build":
+        desk.failing = {"gcc"}
+    else:
+        monkeypatch.setattr(judge, "run_bounded", lambda *args, **kwargs: 1 / 0)
+    desk.check(code=5 if failure == "crash" else 1)
+    assert desk.check("--disasm", "arm_fn", code=2)["reason"] == "no build yet: run check first"
 
 
 def test_disasm_text_is_cut(desk: Desk, monkeypatch) -> None:
@@ -307,6 +331,8 @@ def test_out_holds_no_other(desk: Desk, monkeypatch, name: str) -> None:
     elif name == "st":
         inner.parent.mkdir()
         desk.root = desk.root.rename(inner)
+        desk.state = JudgeState(inner)
+        desk.save()
     elif name == "h":
         desk.save(hidden={"dir": str(inner), "seed_commitment": "ab" * 32, "cases": 4})
     else:
@@ -322,8 +348,69 @@ def test_candidate_in_private_folder(desk: Desk, name: str) -> None:
     link = desk.tmp / "link"
     link.symlink_to(folder / "sub")
     for place in (folder, folder / "sub", link):
-        assert "Must sit outside the" in desk.refused(candidate=place)
+        assert "Must not overlap the" in desk.refused(candidate=place)
     assert not desk.out.exists()
+
+
+def test_candidate_holds_private_folder(desk: Desk) -> None:
+    inner = desk.candidate / "Source" / "h"
+    inner.mkdir()
+    desk.save(hidden={"dir": str(inner), "seed_commitment": "ab" * 32, "cases": 4})
+    assert "Must not overlap the hidden folder" in desk.refused()
+
+
+@pytest.mark.parametrize("name", ["tree", "build", "check.err", "build.log", ".tree.lock", judge_cli.CHECK_FILE])
+def test_out_links_refused(desk: Desk, name: str) -> None:
+    victim = desk.tmp / "victim"
+    victim.mkdir()
+    (victim / "a").write_text("keep")
+    desk.out.mkdir()
+    if name != judge_cli.CHECK_FILE:
+        (desk.out / judge_cli.CHECK_FILE).touch()
+    (desk.out / name).symlink_to(victim / "a" if "." in name else victim)
+    for extra in ([], ["--disasm", "arm_fn"]):
+        assert "Folder holds links" in desk.refused(*extra)
+    assert _files(victim) == {"a": b"keep"}
+
+
+# --- hostile candidates -----------------------------------------------------------------
+
+
+def test_linked_folder_leads_nowhere(desk: Desk, monkeypatch) -> None:
+    # The real rule check scans it.
+    outside = desk.tmp / "outside"
+    outside.mkdir()
+    (outside / "s3cret_case.c").write_text("#error stop\n")
+    (desk.candidate / "Source" / "a.c").unlink()
+    (desk.candidate / "Source").rmdir()
+    (desk.candidate / "Source").symlink_to(outside)
+
+    def real(cmd, deadline, **kwargs):
+        tree = Path(cmd[-3])
+        report = check_candidate(tree, desk.base)
+        return subprocess.CompletedProcess(cmd, 1, json.dumps(report), "")
+
+    monkeypatch.setattr(judge, "run_bounded", real)
+    out = desk.check(code=1)
+    assert out["reason"] == "Candidate broke a check rule"
+    assert {f["path"] for f in out["extras"]["check"]["findings"]} == {"Source"}
+    assert "s3cret_case" not in json.dumps(out)
+
+
+@pytest.mark.parametrize("path", ["Source/a.c", "Source"])
+def test_unreadable_candidate(desk: Desk, path: str) -> None:
+    (desk.candidate / path).chmod(0)
+    out = desk.check(code=1)
+    (desk.candidate / path).chmod(0o755)
+    assert out["stage"] == "check" and "Permission denied" in out["extras"]["check"]["error"]
+
+
+def test_other_copy_errors_crash(desk: Desk, monkeypatch) -> None:
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(judge, "copy_tree", full)
+    assert desk.check(code=5)["reason"] == "Unexpected OSError"
 
 
 @pytest.mark.parametrize("extra", [[], ["--disasm", "arm_fn"]])

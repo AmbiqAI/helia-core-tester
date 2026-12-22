@@ -321,6 +321,44 @@ def test_run_bounded_kills_on_deadline() -> None:
     assert judge.run_bounded(["pwd"], time.monotonic() + 5, cwd=Path("/")).stdout == "/\n"
 
 
+def test_dead_parent_keeps_the_lock(tmp_path: Path) -> None:
+    import signal
+    import sys
+    import time
+
+    path = tmp_path / "lock"
+    code = ("import sys, time; from pathlib import Path\n"
+            "from helia_core_tester.agent_loop import judge\n"
+            "with judge.file_lock(Path(sys.argv[1])) as lock:\n"
+            "    judge.run_bounded(['sh', '-c', 'echo up; sleep 2'], time.monotonic() + 30, stdout=sys.stdout, lock=lock)\n")
+    parent = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE, text=True)
+    assert parent.stdout.readline() == "up\n"
+    parent.send_signal(signal.SIGKILL)
+    parent.wait()
+    with pytest.raises(judge.LockBusy), judge.file_lock(path, time.monotonic()):
+        pass
+    # Free once the orphan ends.
+    with judge.file_lock(path, time.monotonic() + 20):
+        pass
+
+
+def test_run_bounded_kills_when_interrupted(tmp_path: Path, monkeypatch) -> None:
+    import time
+
+    real, calls = subprocess.Popen.communicate, []
+
+    def interrupted(self, *args, **kwargs):
+        calls.append(self)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        judge.run_bounded(["sleep", "30"], time.monotonic() + 20)
+    assert calls[0].returncode == -9
+
+
 def test_run_check_times_out(ws: Workspace, monkeypatch) -> None:
     campaign, _ = ws.load()
 

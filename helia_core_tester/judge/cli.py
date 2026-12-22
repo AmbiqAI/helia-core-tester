@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import time
@@ -17,7 +18,7 @@ import typer
 from helia_core_tester.agent_loop.judge import disasm_text, run_check
 from helia_core_tester.agent_loop.legs import LockBusy, file_lock
 from helia_core_tester.agent_loop.setup import (
-    OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree,
+    OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree, tree_at,
 )
 from helia_core_tester.agent_loop.workspace import InitError
 from helia_core_tester.core.path_layout import artifacts_root
@@ -270,6 +271,12 @@ def drop_changed(run: Setup) -> None:
             run.state.size_ref_of(toolchain).unlink(missing_ok=True)
 
 
+def setup_steps(run: Setup) -> list[Path]:
+    """Output path of every step."""
+    steps = [*map(run.state.baseline, run.spec.leg_names), *map(run.state.size_ref_of, run.spec.toolchains)]
+    return steps if run.hidden is None else [run.hidden, *steps]
+
+
 def seal_step(run: Setup, path: Path) -> None:
     """Record a finished step's digest."""
     digests, digest = run.facts["digests"], step_digest(run, path)
@@ -304,8 +311,7 @@ def record_state(run: Setup) -> None:
     setup_judge(state, spec, facts, run.hidden, run.seed, lambda text: typer.echo(text, err=True),
                 reason_prefix="judge", on_done=lambda path: seal_step(run, path))
     # Board runs are long; files may have changed.
-    steps = [*map(state.baseline, spec.leg_names), *map(state.size_ref_of, spec.toolchains)]
-    for path in steps if run.hidden is None else [run.hidden, *steps]:
+    for path in setup_steps(run):
         if step_changed(run, path):
             raise StateError(f"{path} changed during setup")
     # What load_ready will ask for.
@@ -389,20 +395,29 @@ def setup_command(
     raise typer.Exit(EXIT[run.status])
 
 
+def check_files(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> None:
+    """Refuse a state that changed since setup."""
+    hidden = facts["hidden"] and Path(facts["hidden"]["dir"])
+    run = Setup(dry_run=True, state=state, hidden=hidden, spec=spec, facts={"digests": {}, **facts})
+    try:
+        same = tree_at(state.base, facts["base_commit"], tag=False)
+        same = same and not any(step_changed(run, path) for path in setup_steps(run))
+    except OSError:
+        same = False
+    if not same:
+        raise StateError("Judge files changed since setup; run setup again")
+
+
 def check_places(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, out: Path) -> None:
     """Refuse folders that overlap."""
     private = {"the state folder": state.root}
     if facts["hidden"]:
         private["the hidden folder"] = Path(facts["hidden"]["dir"]).resolve()
-    for name, folder in private.items():
-        if any(_inside(place, folder) for place in path_places(candidate.absolute())):
-            raise typer.BadParameter(f"Must sit outside {name}", param_hint="--candidate")
     others = {**private, "the candidate": candidate, "the tester": repo_root(), "the kernels repo": spec.kernels_repo}
-    for name, folder in others.items():
-        real = folder.resolve()
-        for place in path_places(out.absolute()):
-            if _inside(place, real) or _inside(real, place):
-                raise typer.BadParameter(f"Must not overlap {name}", param_hint="--out")
+    for flag, given, folders in (("--candidate", candidate, private), ("--out", out, others)):
+        for (name, folder), place in itertools.product(folders.items(), path_places(given.absolute())):
+            if _inside(place, folder.resolve()) or _inside(folder.resolve(), place):
+                raise typer.BadParameter(f"Must not overlap {name}", param_hint=flag)
 
 
 def claim_out(out: Path, create: bool) -> None:
@@ -410,6 +425,8 @@ def claim_out(out: Path, create: bool) -> None:
     try:
         if out.exists() and any(out.iterdir()) and not (out / CHECK_FILE).is_file():
             raise typer.BadParameter("Folder holds files judge check did not make", param_hint="--out")
+        if out.exists() and any(path.is_symlink() for path in out.iterdir()):
+            raise typer.BadParameter("Folder holds links", param_hint="--out")
         if create:
             out.mkdir(mode=0o700, parents=True, exist_ok=True)
             out.chmod(0o700)
@@ -434,18 +451,25 @@ def check_command(
     try:
         commit = tester_state(repo_root())["commit"]
         paths, spec, facts = load_ready(state.resolve())
+        check_files(paths, spec, facts)
         stage = "check" if disasm is None else "disasm"
         check_places(paths, spec, facts, candidate, out)
         area = out.resolve()
         claim_out(area, create=disasm is None)
         if disasm is None:
             with file_lock(area / CHECK_FILE, deadline):
+                # Disassembly needs a finished check.
+                (area / CHECK_FILE).write_text("")
                 ok, extras = run_check(paths, spec, facts["base_commit"], candidate.resolve(), area, deadline)
+                (area / CHECK_FILE).write_text("ok" if ok else "")
             if not ok:
                 result = check_result(extras, spec)
                 stage, reason, code = result["stage"], result["reason"], 1
         else:
             code, text = disasm_text(spec, area, disasm, toolchain or "")
+            if code != 2 and (area / CHECK_FILE).read_text() != "ok":
+                # The build is an older candidate's.
+                code, text = 2, "no build yet: run check first"
             if code:
                 reason = text
             else:
