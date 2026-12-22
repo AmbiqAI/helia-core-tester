@@ -122,13 +122,20 @@ def check_folders(run: Setup) -> None:
         check_seed_path(run.hidden, run.seed)
 
 
+def refuse_links(state: JudgeState) -> None:
+    """Setup would write through a link."""
+    for folder, dirs, files in os.walk(state.root):
+        for name in (*dirs, *files):
+            if os.path.islink(os.path.join(folder, name)):
+                raise StateError(f"{Path(folder) / name} is a link; remove it")
+        # A commit may hold links; git checks base.
+        dirs[:] = [name for name in dirs if Path(folder) / name != state.base]
+
+
 def saved_facts(run: Setup) -> Optional[dict[str, Any]]:
     """Facts to resume; None starts fresh."""
     root = run.state.root
-    # Setup would write through a link.
-    for folder in (root, root / "baselines", run.state.logs):
-        if folder.is_dir() and any(path.is_symlink() for path in folder.iterdir()):
-            raise StateError(f"{folder} holds a link")
+    refuse_links(run.state)
     if run.state.state.is_file():
         spec, facts = run.state.load()
         if spec != run.spec:

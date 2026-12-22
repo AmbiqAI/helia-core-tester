@@ -473,7 +473,8 @@ def test_empty_hidden_set_is_not_ready(bench: Bench, monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("dry", [[], ["--dry-run"]])
-@pytest.mark.parametrize("name", ["judge.tmp", "judge.json", ".setup.lock", "logs/hidden.log", "baselines/tcm"])
+@pytest.mark.parametrize("name", ["judge.tmp", "judge.json", ".setup.lock", "logs/hidden.log", "baselines/tcm", "base",
+                                  "size-ref-build/nsx_app/nsx.yml", "baselines/tcm/bundles/s0/x"])
 def test_linked_records_are_refused(bench: Bench, dry: list[str], name: str) -> None:
     target = bench.tmp / "precious"
     target.write_text("keep")
@@ -481,8 +482,15 @@ def test_linked_records_are_refused(bench: Bench, dry: list[str], name: str) -> 
     link.parent.mkdir(parents=True)
     link.symlink_to(target)
     out = bench.setup(*dry)
-    assert out["status"] == "refused" and out["reason"].endswith("holds a link")
+    assert out["status"] == "refused" and out["reason"] == f"{link} is a link; remove it"
     assert target.read_text() == "keep" and not bench.steps
+
+
+def test_kernels_may_hold_links(bench: Bench) -> None:
+    (bench.repo / "alias.c").symlink_to("k.c")
+    _commit(bench.repo, "two")
+    assert bench.setup()["status"] == "ready" and (bench.state / "base" / "alias.c").is_symlink()
+    assert bench.setup()["status"] == "ready" and not bench.steps
 
 
 def test_state_save_ignores_links(tmp_path: Path) -> None:
