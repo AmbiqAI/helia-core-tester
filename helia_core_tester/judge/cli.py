@@ -144,6 +144,23 @@ def check_folders(run: Setup) -> None:
         check_seed_path(run.hidden, run.seed)
 
 
+def public_path(path: Path, state: Optional[JudgeState], hidden: Optional[Path]) -> Path:
+    """Shortened where file names hold case ids."""
+    if hidden is not None and _inside(path, hidden):
+        return hidden
+    if state is not None and _inside(path, state.root / "baselines"):
+        return state.root / "baselines"
+    return path
+
+
+def error_text(run: Setup, exc: OSError) -> str:
+    """Cause and place, without case ids."""
+    cause = exc.strerror or type(exc).__name__
+    if not isinstance(exc.filename, (str, Path)):
+        return cause
+    return f"{public_path(Path(exc.filename), run.state, run.hidden)}: {cause}"
+
+
 def refuse_links(state: JudgeState) -> None:
     """Setup would write through a link."""
     for folder, dirs, files in os.walk(state.root):
@@ -151,7 +168,7 @@ def refuse_links(state: JudgeState) -> None:
             path = Path(folder) / name
             # Hard links reach other files too.
             if path.is_symlink() or path.is_file() and path.stat().st_nlink > 1:
-                raise StateError(f"{path} is a link; remove it")
+                raise StateError(f"Remove the link in {public_path(path.parent, state, None)}")
         # A commit may hold links; git checks base.
         dirs[:] = [name for name in dirs if Path(folder) / name != state.base]
 
@@ -362,8 +379,10 @@ def setup_command(
         run.status = "ready"
     except LockBusy:
         reason = "Another setup is using this state"
-    except (ConfigError, InitError, OSError, RunRefused, StateError) as exc:
+    except (ConfigError, InitError, RunRefused, StateError) as exc:
         reason = str(exc)
+    except OSError as exc:
+        reason = error_text(run, exc)
     except Exception as exc:
         # Its message could hold a secret.
         run.status, reason = "error", f"Unexpected {type(exc).__name__}"

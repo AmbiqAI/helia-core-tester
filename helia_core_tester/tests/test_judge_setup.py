@@ -420,7 +420,7 @@ def test_hidden_folder_has_one_owner(bench: Bench) -> None:
 
 def test_unrecorded_claim_is_never_wiped(bench: Bench, monkeypatch) -> None:
     def crash(*args) -> None:
-        raise OSError("disk full")
+        raise OSError(28, "disk full")
 
     with monkeypatch.context() as patch:
         patch.setattr(judge_state.JudgeState, "save", crash)
@@ -436,7 +436,7 @@ def test_unrecorded_claim_is_never_wiped(bench: Bench, monkeypatch) -> None:
 def test_failed_first_save_resumes(bench: Bench, monkeypatch) -> None:
     def full(path, data) -> None:
         path.with_suffix(".tmp").write_text("{")
-        raise OSError("disk full")
+        raise OSError(28, "disk full")
 
     with monkeypatch.context() as patch:
         patch.setattr(judge_state, "write_state", full)
@@ -448,7 +448,7 @@ def test_failed_resume_save_keeps_hidden(bench: Bench, monkeypatch) -> None:
     bench.setup()
 
     def full(*args) -> None:
-        raise OSError("disk full")
+        raise OSError(28, "disk full")
 
     with monkeypatch.context() as patch:
         patch.setattr(judge_state, "write_state", full)
@@ -556,7 +556,7 @@ def test_linked_records_are_refused(bench: Bench, dry: list[str], name: str, har
     link.parent.mkdir(parents=True)
     link.hardlink_to(target) if hard else link.symlink_to(target)
     out = bench.setup(*dry)
-    assert out["status"] == "refused" and out["reason"] == f"{link} is a link; remove it"
+    assert out["status"] == "refused" and out["reason"].startswith(f"Remove the link in {bench.state}")
     assert target.read_text() == "keep" and not bench.steps
 
 
@@ -771,6 +771,40 @@ def test_unexpected_error_hides_its_text(bench: Bench, monkeypatch) -> None:
     out = bench.setup()
     assert (out["status"], out["reason"]) == ("error", "Unexpected ValueError")
     assert "in broken" in bench.stderr
+
+
+@pytest.mark.parametrize("error", [PermissionError(13, "Permission denied"), shutil.Error([("a", "b", CASE_ID)])])
+def test_file_errors_hide_case_ids(bench: Bench, monkeypatch, error: OSError) -> None:
+    bench.setup()
+    real = Path.read_bytes
+
+    def denied(path: Path) -> bytes:
+        if CASE_ID in str(path):
+            error.filename = str(path) if error.errno else None
+            raise error
+        return real(path)
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    # The call checks both streams for ids.
+    out = bench.setup()
+    assert out["status"] == "error"
+    assert out["reason"] == (f"{bench.hidden}: Permission denied" if error.errno else "Error")
+
+
+def test_link_refusal_hides_case_ids(bench: Bench) -> None:
+    bench.setup()
+    folder = bench.state / "baselines/tcm/bundles/s0/outputs" / CASE_ID
+    folder.mkdir(parents=True)
+    (folder / "x").symlink_to(bench.seed)
+    out = bench.setup()
+    assert (out["status"], out["reason"]) == ("refused", f"Remove the link in {bench.state / 'baselines'}")
+
+
+def test_other_file_errors_name_the_file(bench: Bench) -> None:
+    (bench.tmp / "file").write_text("")
+    bench.state = bench.tmp / "file" / "st"
+    out = bench.setup()
+    assert out["status"] == "refused" and str(bench.tmp / "file") in out["reason"]
 
 
 def test_interrupt_is_left_alone(bench: Bench, monkeypatch) -> None:
