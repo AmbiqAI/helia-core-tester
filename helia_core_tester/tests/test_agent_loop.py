@@ -922,7 +922,8 @@ def test_setup_judge_uses_given_paths(tmp_path: Path, monkeypatch, given: bool) 
     monkeypatch.setattr(setup, "make_hidden", lambda ws, c, hidden, seed: sets.append((hidden, seed)))
     monkeypatch.setattr(setup, "make_baseline", make_baseline)
     monkeypatch.setattr(setup, "_run", lambda cmd, log, cwd=None: cmds.append(cmd))
-    ws, camp = Workspace(tmp_path / "ws"), _campaign(hidden_shapes=4, secrets_dir=str(tmp_path / "s"))
+    ws = Workspace(tmp_path / "ws")
+    camp = _campaign(hidden_shapes=4 if given else 0, secrets_dir=str(tmp_path / "s"))
     ws.root.mkdir()
     # Neither path sits in secrets_dir.
     paths = (tmp_path / "h", tmp_path / "elsewhere") if given else (None, None)
@@ -931,6 +932,28 @@ def test_setup_judge_uses_given_paths(tmp_path: Path, monkeypatch, given: bool) 
     for cmd in cmds:
         assert ("--hidden-set" in cmd) == given and (not given or cmd[-1] == str(paths[0]))
     assert not (tmp_path / "s").exists()
+    # Paths and shapes must agree.
+    with pytest.raises(setup.InitError, match="must match hidden_shapes"):
+        setup.setup_judge(ws, camp, {}, *((None, None) if given else (tmp_path / "h", None)), echo=lambda _: None)
+
+
+@pytest.mark.parametrize("hidden, seed", [("ws", "seed"), ("ws/tester", "seed"), (".", "seed"), ("nn/src", "seed"),
+                                          ("h", "h/seed"), ("link/tester", "seed")])
+def test_hidden_wipe_is_guarded(tmp_path: Path, monkeypatch, hidden: str, seed: str) -> None:
+    from helia_core_tester.agent_loop import setup
+
+    ws, camp = Workspace(tmp_path / "ws"), _campaign(kernels={"repo": str(tmp_path / "nn"), "ref": "v7.40.0"})
+    ws.root.mkdir()
+    (tmp_path / "link").symlink_to(ws.root)
+    folder, seed_file = tmp_path / hidden, tmp_path / seed
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "keep").write_text("")
+    seed_file.write_text("5e" * 32)
+    calls = []
+    monkeypatch.setattr(setup, "_run", lambda *a, **k: calls.append(a))
+    with pytest.raises(ConfigError, match="must sit outside"):
+        setup.make_hidden(ws, camp, folder, seed_file)
+    assert not calls and (folder / "keep").is_file() and seed_file.is_file()
 
 
 def test_secrets_dir_needs_ownership(tmp_path: Path) -> None:

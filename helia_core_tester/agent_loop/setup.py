@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
-from helia_core_tester.generation.random_shapes import MIN_SECRET
+from helia_core_tester.generation.random_shapes import hidden_secret
 from helia_core_tester.hardware.boards import repo_root, resolve_board
 from helia_core_tester.hardware.candidate_check import CheckError
 from helia_core_tester.hardware.candidate_check import _git as check_git
@@ -48,12 +48,17 @@ def _inside(child: Path, parent: Path) -> bool:
     return child == parent or parent in child.parents
 
 
-def check_paths(ws: Workspace, campaign: Campaign) -> None:
+def check_secret_path(name: str, path: Path, ws: Workspace, campaign: Campaign) -> None:
     """Secrets live apart from everything else."""
-    secrets_dir, root = campaign.secrets_dir, ws.root
-    for other in (root, campaign.kernels_repo, repo_root()):
-        if _inside(secrets_dir, other) or _inside(other, secrets_dir):
-            raise ConfigError(f"secrets_dir must sit outside {other}")
+    for other in (ws.root, campaign.kernels_repo, repo_root()):
+        if _inside(path, other) or _inside(other, path):
+            raise ConfigError(f"{name} must sit outside {other}")
+
+
+def check_paths(ws: Workspace, campaign: Campaign) -> None:
+    """Secrets and workspace sit apart."""
+    root = ws.root
+    check_secret_path("secrets_dir", campaign.secrets_dir, ws, campaign)
     if _inside(root, campaign.kernels_repo) or _inside(root, repo_root()):
         raise ConfigError("workspace must sit outside the repos")
 
@@ -111,9 +116,10 @@ def shallow_tree(repo: Path, sha: str, dest: Path, tag: bool = False) -> None:
 def seed_usable(seed: Path) -> bool:
     """Readable and long enough to generate."""
     try:
-        return len(seed.read_text(encoding="utf-8").strip()) >= MIN_SECRET
+        hidden_secret(seed.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
+    return True
 
 
 def make_hidden(ws: Workspace, campaign: Campaign, hidden: Path, seed: Path | None) -> None:
@@ -122,6 +128,10 @@ def make_hidden(ws: Workspace, campaign: Campaign, hidden: Path, seed: Path | No
         return
     if seed is None or not seed_usable(seed):
         raise InitError("Seed file missing or short")
+    # The wipe below deletes this folder.
+    check_secret_path("Hidden folder", hidden.resolve(), ws, campaign)
+    if _inside(seed.resolve(), hidden.resolve()):
+        raise ConfigError("Seed file must sit outside the hidden folder")
     shutil.rmtree(hidden, ignore_errors=True)
     cpu = resolve_board(campaign.board).cpu
     suite = run_suite((campaign.dtype,))
@@ -241,6 +251,8 @@ def prepare_workspace(ws: Workspace, campaign: Campaign, echo: Echo = print) -> 
 def setup_judge(ws: Workspace, campaign: Campaign, facts: dict, hidden: Path | None, seed: Path | None,
                 echo: Echo = print) -> None:
     """Judge setup steps; done steps are skipped."""
+    if bool(campaign.hidden_shapes) != (hidden is not None):
+        raise InitError("Hidden folder must match hidden_shapes")
     if hidden is not None:
         make_hidden(ws, campaign, hidden, seed)
     for leg in campaign.runs:

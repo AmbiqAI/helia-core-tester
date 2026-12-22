@@ -147,6 +147,16 @@ def make_seed(path: Path) -> None:
             handle.write(secrets.token_hex(SECRET_BYTES))
 
 
+def prepare_secrets(ws: Workspace, campaign: Campaign, facts: dict) -> tuple[Path, Path]:
+    """Claimed hidden folder and seed file."""
+    claim_secrets(ws, campaign, facts)
+    hidden, seed = ws.hidden_dir(campaign), ws.seed_file(campaign)
+    # A finished set gets no new seed.
+    if not (hidden / "done").is_file():
+        make_seed(seed)
+    return hidden, seed
+
+
 def kernel_lib(build_dir: Path) -> Path:
     """The built kernel library."""
     path = build_dir / LIB_REL
