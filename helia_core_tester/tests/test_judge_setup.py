@@ -800,6 +800,23 @@ def test_link_refusal_hides_case_ids(bench: Bench) -> None:
     assert (out["status"], out["reason"]) == ("refused", f"Remove the link in {bench.state / 'baselines'}")
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_unreadable_folder_is_refused(bench: Bench) -> None:
+    bench.setup()
+    (bench.hidden / "done").unlink()
+    logs, target = bench.state / "logs", bench.tmp / "outside"
+    target.write_text("keep")
+    logs.mkdir(exist_ok=True)
+    (logs / "hidden.log").symlink_to(target)
+    logs.chmod(0o300)
+    try:
+        out = bench.setup()
+    finally:
+        logs.chmod(0o700)
+    assert (out["status"], out["reason"]) == ("refused", f"{logs}: Permission denied")
+    assert target.read_text() == "keep" and bench.steps == []
+
+
 def test_other_file_errors_name_the_file(bench: Bench) -> None:
     (bench.tmp / "file").write_text("")
     bench.state = bench.tmp / "file" / "st"

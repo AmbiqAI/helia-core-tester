@@ -163,7 +163,12 @@ def error_text(run: Setup, exc: OSError) -> str:
 
 def refuse_links(state: JudgeState) -> None:
     """Setup would write through a link."""
-    for folder, dirs, files in os.walk(state.root):
+    def unread(exc: OSError) -> None:
+        # A new state has no folder yet.
+        if not isinstance(exc, FileNotFoundError):
+            raise exc
+
+    for folder, dirs, files in os.walk(state.root, onerror=unread):
         for name in (*dirs, *files):
             path = Path(folder) / name
             # Hard links reach other files too.
