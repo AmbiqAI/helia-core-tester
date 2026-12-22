@@ -938,16 +938,19 @@ def test_setup_judge_uses_given_paths(tmp_path: Path, monkeypatch, given: bool) 
 
 
 @pytest.mark.parametrize("hidden, seed", [("ws", "seed"), ("ws/tester", "seed"), (".", "seed"), ("nn/src", "seed"),
-                                          ("h", "h/seed"), ("link/tester", "seed")])
-def test_hidden_wipe_is_guarded(tmp_path: Path, monkeypatch, hidden: str, seed: str) -> None:
+                                          ("h", "h/seed"), ("link/tester", "seed"), ("h", "h/linked")])
+@pytest.mark.parametrize("root", ["ws", "link"])
+def test_hidden_wipe_is_guarded(tmp_path: Path, monkeypatch, root: str, hidden: str, seed: str) -> None:
     from helia_core_tester.agent_loop import setup
 
-    ws, camp = Workspace(tmp_path / "ws"), _campaign(kernels={"repo": str(tmp_path / "nn"), "ref": "v7.40.0"})
-    ws.root.mkdir()
-    (tmp_path / "link").symlink_to(ws.root)
+    ws, camp = Workspace(tmp_path / root), _campaign(kernels={"repo": str(tmp_path / "nn"), "ref": "v7.40.0"})
+    (tmp_path / "ws").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "ws")
     folder, seed_file = tmp_path / hidden, tmp_path / seed
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "keep").write_text("")
+    if seed == "h/linked":
+        seed_file.symlink_to(tmp_path / "real")
     seed_file.write_text("5e" * 32)
     calls = []
     monkeypatch.setattr(setup, "_run", lambda *a, **k: calls.append(a))

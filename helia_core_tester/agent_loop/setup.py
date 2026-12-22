@@ -51,7 +51,8 @@ def _inside(child: Path, parent: Path) -> bool:
 def check_secret_path(name: str, path: Path, ws: Workspace, campaign: Campaign) -> None:
     """Secrets live apart from everything else."""
     for other in (ws.root, campaign.kernels_repo, repo_root()):
-        if _inside(path, other) or _inside(other, path):
+        real = other.resolve()
+        if _inside(path, real) or _inside(real, path):
             raise ConfigError(f"{name} must sit outside {other}")
 
 
@@ -129,8 +130,10 @@ def make_hidden(ws: Workspace, campaign: Campaign, hidden: Path, seed: Path | No
     if seed is None or not seed_usable(seed):
         raise InitError("Seed file missing or short")
     # The wipe below deletes this folder.
-    check_secret_path("Hidden folder", hidden.resolve(), ws, campaign)
-    if _inside(seed.resolve(), hidden.resolve()):
+    wiped = hidden.resolve()
+    check_secret_path("Hidden folder", wiped, ws, campaign)
+    # A link inside dies too.
+    if _inside(seed.resolve(), wiped) or any(p.resolve() == wiped for p in seed.absolute().parents):
         raise ConfigError("Seed file must sit outside the hidden folder")
     shutil.rmtree(hidden, ignore_errors=True)
     cpu = resolve_board(campaign.board).cpu
