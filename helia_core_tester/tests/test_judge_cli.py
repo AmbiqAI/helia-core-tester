@@ -162,6 +162,20 @@ def test_bad_state_file(tmp_path: Path, raw: bytes | None, message: str) -> None
         JudgeState(tmp_path).load()
 
 
+@pytest.mark.parametrize("over", [
+    {"toolchains": None}, {"toolchains": "gcc"}, {"toolchains": ["nope"]}, {"legs": [1]}, {"case_ids": {}},
+    {"kernels_repo": None}, {"kernels_repo": 3}, {"name": 3}, {"repeats": "3"}, {"repeats": True}, {"repeats": None},
+    {"min_score": "1"}, {"evals": 3},
+])
+def test_damaged_spec_refused(tmp_path: Path, over: dict) -> None:
+    state, spec, facts = _saved(tmp_path / "st")
+    data = json.loads(state.state.read_text())
+    data["spec"].update(over)
+    state.state.write_text(json.dumps(data))
+    with pytest.raises(StateError, match="bad spec"):
+        load_ready(state.root)
+
+
 # --- shared setup steps -----------------------------------------------------------------
 
 

@@ -6,7 +6,7 @@ import math
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, get_type_hints
 
 import yaml
 
@@ -53,6 +53,17 @@ def json_values(data: dict[str, Any]) -> dict[str, Any]:
     return {k: str(v) if isinstance(v, Path) else list(v) if isinstance(v, tuple) else v for k, v in data.items()}
 
 
+# Field type -> its JSON types.
+_SAVED = {str: str, Path: str, int: int, Optional[float]: (int, float, type(None)), tuple[str, ...]: list}
+
+
+def _saved_ok(value: Any, kind: Any) -> bool:
+    """bool is an int; reject it."""
+    if isinstance(value, list) and not all(isinstance(v, str) for v in value):
+        return False
+    return isinstance(value, kind) and not isinstance(value, bool)
+
+
 @dataclass(frozen=True)
 class JudgeSpec(LegRuns):
     """One validated judge spec."""
@@ -80,6 +91,9 @@ class JudgeSpec(LegRuns):
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> JudgeSpec:
         """Spec saved in a judge state."""
+        for key, hint in get_type_hints(cls).items():
+            if key in data and not _saved_ok(data[key], _SAVED[hint]):
+                raise TypeError(f"{key}: wrong type")
         fixed = {k: tuple(v) if isinstance(v, list) else v for k, v in data.items()}
         return cls(**{**fixed, "kernels_repo": Path(fixed["kernels_repo"])})
 

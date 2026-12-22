@@ -111,7 +111,9 @@ class JudgeState(JudgeDirs):
             raise StateError(f"{self.state} has an unsupported version")
         try:
             spec = JudgeSpec.from_json(data["spec"])
-        except (AttributeError, KeyError, TypeError) as exc:
+            # Unknown toolchains fail here.
+            spec.runs
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise StateError(f"{self.state} has a bad spec") from exc
         return spec, {k: v for k, v in data.items() if k not in ("schema", "schema_version", "spec")}
 
