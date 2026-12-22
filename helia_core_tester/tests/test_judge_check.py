@@ -408,12 +408,14 @@ def test_nested_links_refused(desk: Desk) -> None:
     assert victim.read_text() == "keep"
 
 
-def test_candidate_link_in_out(desk: Desk) -> None:
+@pytest.mark.parametrize("flag, label", [("candidate", "the candidate"), ("state", "the state folder")])
+def test_given_link_in_out(desk: Desk, flag: str, label: str) -> None:
     desk.check()
     desk.calls.clear()
-    link = desk.out / "tree" / "cand"
-    link.symlink_to(desk.candidate)
-    assert "Must not overlap the candidate" in desk.refused(candidate=link)
+    link = desk.out / "tree" / "link"
+    link.symlink_to(desk.root if flag == "state" else desk.candidate)
+    for extra in ([], ["--disasm", "arm_fn"]):
+        assert f"Must not overlap {label}" in desk.refused(*extra, **{flag: link})
     assert link.is_symlink()
 
 

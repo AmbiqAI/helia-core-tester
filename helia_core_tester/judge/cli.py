@@ -424,11 +424,11 @@ def check_files(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> No
         raise StateError("Compiler changed since setup; run setup again")
 
 
-def check_places(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, out: Path) -> None:
-    """Refuse folders that overlap."""
-    private = {"the state folder": state.root}
+def check_places(state: Path, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, out: Path) -> None:
+    """Refuse overlaps; takes paths as given."""
+    private = {"the state folder": state}
     if facts["hidden"]:
-        private["the hidden folder"] = Path(facts["hidden"]["dir"]).resolve()
+        private["the hidden folder"] = Path(facts["hidden"]["dir"])
     others = {**private, "the candidate": candidate, "the tester": repo_root(), "the kernels repo": spec.kernels_repo}
     for flag, given, folders in (("--candidate", candidate, private), ("--out", out, others)):
         for name, folder in folders.items():
@@ -479,7 +479,7 @@ def check_command(
         paths, spec, facts = load_ready(state.resolve())
         check_files(paths, spec, facts)
         stage = "check" if disasm is None else "disasm"
-        check_places(paths, spec, facts, candidate, out)
+        check_places(state, spec, facts, candidate, out)
         area = out.resolve()
         claim_out(area, create=disasm is None)
         if disasm is None:
