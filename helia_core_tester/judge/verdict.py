@@ -16,7 +16,7 @@ from .spec import JudgeSpec, Leg
 REASON_CHARS = 200
 # Native verdicts the core renames.
 STATUS = {"rejected": "refused", "not_comparable": "refused"}
-# Native text may hold paths or ids.
+# Short fixed text; extras keep the original.
 REASONS = {
     ("fail", "score"): "Output or speed checks failed",
     ("no_gain", "score"): "Score does not beat the threshold",

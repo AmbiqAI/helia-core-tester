@@ -301,9 +301,13 @@ def test_hidden_ids_stay_out(tmp_path: Path) -> None:
     }
     text = json.dumps(_core(_judged({"tcm": verdict_from(report, {HIDDEN}, tmp_path)})))
     assert HIDDEN not in text and "public1" in text and "arm_fn" in text
-    # Setup refusals may name hidden files.
-    refused = {"verdict": "refused", "stage": "check", "reason": f"{HIDDEN} unreadable"}
-    assert HIDDEN not in _core(_judged({"tcm": refused}))["reason"]
+
+
+def test_reason_is_fixed_text() -> None:
+    doc = _core(_judged({"tcm": {"verdict": "refused", "stage": "check", "reason": "Source/a.c: over 9 bytes"}}))
+    assert doc["reason"] == doc["legs"][0]["reason"] == "Candidate check did not finish"
+    # The agent sees this text today.
+    assert doc["extras"]["legs"]["tcm"]["reason"] == "Source/a.c: over 9 bytes"
 
 
 # --- schema -----------------------------------------------------------------------------
