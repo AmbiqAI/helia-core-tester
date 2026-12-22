@@ -19,8 +19,9 @@ from helia_core_tester.hardware.harness_lock import tester_state
 from helia_core_tester.hardware.run_summary import bundle_toolchain
 from helia_core_tester.hardware.session_runner import store_env_args
 from helia_core_tester.hardware.toolchain import DEFAULT_TOOLCHAIN, toolchain_spec
+from helia_core_tester.judge.state import JudgePaths
 
-from .config import Campaign, ConfigError, Leg
+from .config import AnySpec, Campaign, ConfigError, Leg
 from .judge import apply_patch, object_sizes
 from .workspace import InitError, Workspace, kernel_lib
 
@@ -48,7 +49,7 @@ def _inside(child: Path, parent: Path) -> bool:
     return child == parent or parent in child.parents
 
 
-def check_secret_path(name: str, path: Path, ws: Workspace, campaign: Campaign) -> None:
+def check_secret_path(name: str, path: Path, ws: JudgePaths, campaign: AnySpec) -> None:
     """Secrets live apart from everything else."""
     for other in (ws.root, campaign.kernels_repo, repo_root()):
         real = other.resolve()
@@ -123,7 +124,7 @@ def seed_usable(seed: Path) -> bool:
     return True
 
 
-def make_hidden(ws: Workspace, campaign: Campaign, hidden: Path, seed: Path | None) -> None:
+def make_hidden(ws: JudgePaths, campaign: AnySpec, hidden: Path, seed: Path | None) -> None:
     """Private hidden set from the seed."""
     if (hidden / "done").is_file():
         return
@@ -141,6 +142,7 @@ def make_hidden(ws: Workspace, campaign: Campaign, hidden: Path, seed: Path | No
     _run([*ws.tester_cmd(), "generate", "--cpu", cpu, "--random-shapes", str(campaign.hidden_shapes),
           "--hidden-dir", str(hidden), "--hidden-seed-file", str(seed), "--op", campaign.op,
           "--dtype", campaign.dtype, *(["--suite", suite] if suite else [])], ws.logs / "hidden.log",
+         cwd=ws.tester,
          # Probe the base tree's kernels.
          env={"CMSIS_NN_ROOT": str(ws.base)})
     hidden.chmod(0o700)
@@ -165,7 +167,8 @@ def baseline_stale(out: Path, leg: Leg) -> bool:
     return bool(old and now and old != now)
 
 
-def make_baseline(ws: Workspace, campaign: Campaign, leg: Leg, hidden: Path | None, echo: Echo = print) -> None:
+def make_baseline(ws: JudgePaths, campaign: AnySpec, leg: Leg, hidden: Path | None, echo: Echo = print, *,
+                  reason_prefix: str = "agent-loop") -> None:
     """candidate baseline under the board lock."""
     out = ws.baseline(leg.name)
     if not baseline_stale(out, leg):
@@ -176,7 +179,8 @@ def make_baseline(ws: Workspace, campaign: Campaign, leg: Leg, hidden: Path | No
         ws.size_ref_of(leg.toolchain).unlink(missing_ok=True)
     shutil.rmtree(out, ignore_errors=True)
     out.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["farm-agent", "run", campaign.bench_id, "--reason", f"agent-loop {campaign.name} baseline {leg.name}",
+    reason = f"{reason_prefix} {campaign.name} baseline {leg.name}"
+    cmd = ["farm-agent", "run", campaign.bench_id, "--reason", reason,
            "--timeout", str(campaign.lock_timeout_s), "--", *store_env_args(), *ws.tester_cmd(), "candidate", "baseline",
            "--kernels", str(ws.base), "--board", campaign.board, "--out", str(out), "--repeats", str(campaign.repeats),
            "--placement", leg.placement, *toolchain_args(leg.toolchain), "--op", campaign.op, "--dtype", campaign.dtype]
@@ -192,14 +196,15 @@ def toolchain_args(toolchain: str) -> list[str]:
     return [] if toolchain == DEFAULT_TOOLCHAIN else ["--toolchain", toolchain]
 
 
-def make_size_ref(ws: Workspace, campaign: Campaign, toolchain: str) -> None:
+def make_size_ref(ws: JudgePaths, campaign: AnySpec, toolchain: str) -> None:
     """Base kernel code bytes per object."""
     ref, build = ws.size_ref_of(toolchain), ws.size_build_of(toolchain)
     if ref.is_file():
         return
     suffix = toolchain_spec(toolchain).dir_suffix
     _run([*ws.tester_cmd(), "hardware", "build", "--board", campaign.board, "--cmsis-nn-root", str(ws.base),
-          *toolchain_args(toolchain), "--build-dir", str(build)], ws.logs / f"size-ref{suffix}.log")
+          *toolchain_args(toolchain), "--build-dir", str(build)], ws.logs / f"size-ref{suffix}.log",
+         cwd=ws.tester)
     sizes = object_sizes(kernel_lib(build))
     ref.write_text(json.dumps(sizes, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -251,8 +256,8 @@ def prepare_workspace(ws: Workspace, campaign: Campaign, echo: Echo = print) -> 
     return facts
 
 
-def setup_judge(ws: Workspace, campaign: Campaign, facts: dict, hidden: Path | None, seed: Path | None,
-                echo: Echo = print) -> None:
+def setup_judge(ws: JudgePaths, campaign: AnySpec, facts: dict, hidden: Path | None, seed: Path | None,
+                echo: Echo = print, *, reason_prefix: str = "agent-loop") -> None:
     """Judge setup steps; done steps are skipped."""
     if bool(campaign.hidden_shapes) != (hidden is not None):
         raise InitError("Hidden folder must match hidden_shapes")
@@ -260,7 +265,7 @@ def setup_judge(ws: Workspace, campaign: Campaign, facts: dict, hidden: Path | N
         make_hidden(ws, campaign, hidden, seed)
     for leg in campaign.runs:
         echo(f"Recording the {leg.name} baseline on {campaign.bench_id}...")
-        make_baseline(ws, campaign, leg, hidden, echo)
+        make_baseline(ws, campaign, leg, hidden, echo, reason_prefix=reason_prefix)
     # Submit refuses if these change.
     firsts: dict[str, str] = {}
     for leg in campaign.runs:

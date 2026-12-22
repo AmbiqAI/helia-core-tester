@@ -79,9 +79,14 @@ class JudgeSpec(LegRuns):
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> JudgeSpec:
-        """Spec saved in a judge state."""
-        fixed = {k: tuple(v) if isinstance(v, list) else v for k, v in data.items()}
-        return cls(**{**fixed, "kernels_repo": Path(fixed["kernels_repo"])})
+        """Saved spec, checked like the YAML."""
+        top = {k: v for k, v in data.items() if k in SPEC_KEYS}
+        spec = parse_spec({**top, "target": {k: data[k] for k in _TARGET},
+                           "kernels": {"repo": data["kernels_repo"], "ref": data["base_ref"]}}, Path("/"))
+        # Parsing fills gaps; a save has none.
+        if spec.to_json() != data:
+            raise ConfigError("spec: not as saved")
+        return spec
 
 
 # Copied as is when present.
