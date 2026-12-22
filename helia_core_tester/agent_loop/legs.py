@@ -150,3 +150,14 @@ def toolchain_gains(legs: dict, runs: tuple[Leg, ...], size: dict) -> Optional[d
         out[name] = {"geomean": round(statistics.geometric_mean(means), 4) if means else None,
                      "size_delta": deltas[name]}
     return out
+
+
+def eval_view(legs: dict, runs: tuple[Leg, ...], size: dict) -> dict[str, Any]:
+    """Sizes, gains and legs, compact."""
+    out: dict[str, Any] = {"code_size": size}
+    gains = toolchain_gains(legs, runs, size)
+    if gains:
+        out["toolchains"] = gains
+    out["cases_columns"] = CASE_COLUMNS
+    out["legs"] = {k: leg_view(v, hints=(k == runs[0].name)) for k, v in legs.items() if v}
+    return out
