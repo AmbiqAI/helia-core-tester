@@ -74,6 +74,7 @@ class Bench:
         self.fail = ""
         # Hidden cases each baseline measures.
         self.measured = 4
+        self.generated = 4
         self.write_spec()
 
     def write_spec(self, **over) -> None:
@@ -97,7 +98,7 @@ class Bench:
             summary = {"seed_commitment": seed_commitment(secret), "cases": 6, "case": CASE_ID}
             (root / "summary.json").write_text(json.dumps(summary))
             # Generation dropped two of six.
-            for n in range(4):
+            for n in range(self.generated):
                 case = generated_tests_dir(hidden, "cortex-m55", "int") / "op" / f"{CASE_ID}{n}"
                 case.mkdir(parents=True)
                 (case / "descriptor.yaml").write_text("")
@@ -114,8 +115,11 @@ class Bench:
                 (bundle / "session_summary.json").write_text(json.dumps({"case_count": len(rows), "selection": {
                     "hidden_set": {"seed_commitment": "", "cases": hidden}} if hidden else {}}))
                 (bundle / "session_manifest.json").write_text(json.dumps({"build": {"toolchain": GCC}}))
+            base, copy = _git(self.state / "base", "rev-parse", "HEAD"), out / "kernels.git"
+            _git(self.tmp, "init", "-q", "--bare", str(copy))
+            _git(copy, "fetch", "-q", "--depth", "1", f"file://{self.state}/base", f"{base}:refs/heads/base")
             (out / "baseline.json").write_text(json.dumps({
-                "schema": "hct.candidate_baseline", "schema_version": 1, "base_commit": self.base,
+                "schema": "hct.candidate_baseline", "schema_version": 1, "base_commit": base,
                 "sessions": ["s0", "s1"], "run": RunSpec("apollo330mP_evb", self.repo).to_json()}))
 
     def args(self, *extra: str, hidden: bool = True) -> list[str]:
@@ -182,7 +186,7 @@ def test_setup_records_ready(bench: Bench) -> None:
     }
     assert bench.steps == ALL_STEPS and "Recording the tcm baseline" in bench.stderr
     state, spec, facts = load_ready(bench.state)
-    assert facts.pop("created_at")
+    assert facts.pop("created_at") and len(facts["hidden"].pop("digest")) == 64
     assert facts == {
         "base_commit": bench.base, "tester": {"commit": COMMIT, "root": str(repo_root())}, "toolchains": {"gcc": GCC},
         "hidden": {"dir": str(bench.hidden), "seed_commitment": commitment, "cases": 4}, "ready": True}
@@ -500,8 +504,43 @@ def test_damaged_bundle_is_redone(bench: Bench, name: str, cut: str) -> None:
     assert bench.steps == ["baseline-tcm.log", "size-ref.log"] and path.read_text() == good
 
 
-def test_empty_hidden_set_is_not_ready(bench: Bench, monkeypatch) -> None:
-    monkeypatch.setattr(judge_cli, "count_hidden", lambda run: 0)
+def test_all_damaged_at_once(bench: Bench) -> None:
+    bench.setup()
+    next(bench.hidden.rglob("descriptor.yaml")).unlink()
+    for path in bench.state.glob("baselines/*/baseline.json"):
+        path.write_text("{")
+    out = bench.setup()
+    assert out["extras"]["hidden"]["cases"] == 4 and bench.steps == ALL_STEPS
+
+
+def test_changed_hidden_file_is_redone(bench: Bench) -> None:
+    bench.setup()
+    next(bench.hidden.rglob("descriptor.yaml")).write_text("changed")
+    assert bench.setup()["status"] == "ready" and bench.steps == ["hidden.log"]
+
+
+@pytest.mark.parametrize("damage", ["gone", "ref", "object", "commit"])
+def test_unusable_kernel_copy_is_redone(bench: Bench, damage: str) -> None:
+    bench.setup()
+    out = bench.state / "baselines/tcm"
+    copy = out / "kernels.git"
+    if damage == "gone":
+        shutil.rmtree(copy)
+    elif damage == "ref":
+        _git(copy, "update-ref", "-d", "refs/heads/base")
+    elif damage == "object":
+        for path in copy.glob("objects/**/*"):
+            if path.is_file():
+                path.chmod(0o600)
+                path.write_bytes(b"")
+    else:
+        meta = json.loads((out / "baseline.json").read_text())
+        (out / "baseline.json").write_text(json.dumps({**meta, "base_commit": "d" * 40}))
+    assert bench.setup()["status"] == "ready" and bench.steps == ["baseline-tcm.log", "size-ref.log"]
+
+
+def test_empty_hidden_set_is_not_ready(bench: Bench) -> None:
+    bench.generated = 0
     out = bench.setup()
     assert out["status"] == "error" and out["extras"]["hidden"]["cases"] is None
 

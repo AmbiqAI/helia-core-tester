@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import time
@@ -17,9 +18,10 @@ import typer
 from helia_core_tester import __version__
 from helia_core_tester.agent_loop.legs import LockBusy, file_lock
 from helia_core_tester.agent_loop.setup import (
-    OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree,
+    OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, make_hidden, read_seed, setup_judge, shallow_tree,
 )
 from helia_core_tester.agent_loop.workspace import InitError
+from helia_core_tester.core.path_layout import artifacts_root
 from helia_core_tester.generation.random_shapes import seed_commitment
 from helia_core_tester.hardware.boards import repo_root, resolve_board
 from helia_core_tester.hardware.candidate_eval import BASELINE_FILE, EXIT_ERROR, read_baseline
@@ -175,14 +177,19 @@ def plan_facts(run: Setup) -> dict[str, Any]:
     if saved is not None and saved.get("tester") != tester:
         raise StateError("Another tester or commit made this state")
     if run.hidden is not None:
-        hidden = {"dir": str(run.hidden), "seed_commitment": seed_commitment(read_seed(run.seed)), "cases": None}
+        hidden = {"dir": str(run.hidden), "seed_commitment": seed_commitment(read_seed(run.seed)), "cases": None,
+                  "digest": None}
     if saved is None:
         if run.hidden is not None and run.hidden.exists():
             raise StateError(HIDDEN_EXISTS)
         base = _git("rev-parse", "--verify", f"{run.spec.base_ref}^{{commit}}", cwd=run.spec.kernels_repo)
     else:
         old, base = saved.get("hidden"), saved.get("base_commit")
-        if ({**old, "cases": None} if isinstance(old, dict) else old) != hidden:
+        if hidden and isinstance(old, dict):
+            # The count returns once the set is checked.
+            hidden["digest"] = old.get("digest")
+            old = {**old, "cases": None, "digest": hidden["digest"]}
+        if old != hidden:
             raise StateError("State uses another hidden folder or seed")
         if run.hidden is not None and run.hidden.exists() and not owns_hidden(run):
             raise StateError(HIDDEN_TAKEN)
@@ -224,26 +231,50 @@ def usable_sizes(ref: Path) -> bool:
     return isinstance(sizes, dict) and bool(sizes) and all(type(size) is int for size in sizes.values())
 
 
-def count_hidden(run: Setup) -> int:
-    """Generated cases; 0 if the set is unusable."""
+def hidden_digest(hidden: Path) -> str:
+    """Hash of everything generation wrote."""
+    root, digest = artifacts_root(hidden), hashlib.sha256()
+    # Baseline runs write beside these.
+    kept = (path for name in ("generated_tests", "random_shapes") for path in (root / name).rglob("*"))
+    for path in sorted(path for path in kept if path.is_file()):
+        content = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest.update(f"{path.relative_to(root)}\0{content}\n".encode())
+    return digest.hexdigest()
+
+
+def renew_hidden(run: Setup) -> None:
+    """Keep the recorded set, or generate again."""
+    hidden = run.facts["hidden"]
+    if hidden_digest(run.hidden) != hidden["digest"]:
+        (run.hidden / "done").unlink(missing_ok=True)
+    make_hidden(run.state, run.spec, run.hidden, run.seed)
+    record = hidden_record(run.hidden, resolve_board(run.spec.board).cpu)
+    if record["seed_commitment"] != hidden["seed_commitment"]:
+        raise StateError("Hidden set came from another seed")
+    if not record["cases"]:
+        raise StateError("Generation made no hidden cases")
+    hidden.update(cases=record["cases"], digest=hidden_digest(run.hidden))
+    run.state.save(run.spec, run.facts)
+
+
+def usable_baseline(run: Setup, out: Path) -> bool:
+    """Whole, on this base and hidden set."""
+    base, cases = run.facts["base_commit"], run.facts["hidden"]["cases"] if run.hidden else 0
+    if set(baseline_hidden(out)) != {cases} or read_baseline(out)["base_commit"] != base:
+        return False
     try:
-        return hidden_record(run.hidden, resolve_board(run.spec.board).cpu)["cases"]
-    except (RunRefused, ValueError):
-        return 0
+        # Evals clone this copy of the kernels.
+        _git("fsck", "--no-dangling", "--no-progress", cwd=out / "kernels.git")
+        return _git("rev-parse", "--verify", "refs/heads/base", cwd=out / "kernels.git") == base
+    except (InitError, OSError):
+        return False
 
 
 def drop_broken(run: Setup) -> bool:
-    """Mark unusable records undone; True if any."""
+    """Delete unusable records; True if any."""
     state, broken = run.state, False
-    counts = {leg.name: baseline_hidden(state.baseline(leg.name)) for leg in run.spec.runs}
-    cases = count_hidden(run) if run.hidden is not None else 0
-    # Fewer than a baseline measured: some got lost.
-    if run.hidden is not None and cases < max([1, *(n for measured in counts.values() for n in measured)]):
-        broken, cases = True, None
-        (run.hidden / "done").unlink(missing_ok=True)
     for leg in run.spec.runs:
-        measured = counts[leg.name]
-        if not measured or cases is not None and set(measured) != {cases}:
+        if not usable_baseline(run, state.baseline(leg.name)):
             broken = True
             (state.baseline(leg.name) / BASELINE_FILE).unlink(missing_ok=True)
             # Sizes must match the new baseline's compiler.
@@ -259,18 +290,14 @@ def record_state(run: Setup) -> None:
     """Do the missing steps, then mark ready."""
     state, spec, facts = run.state, run.spec, run.facts
     shallow_tree(spec.kernels_repo, facts["base_commit"], state.base)
+    if run.hidden is not None:
+        renew_hidden(run)
     # A stopped run can leave half a file.
     drop_broken(run)
     setup_judge(state, spec, facts, run.hidden, run.seed, lambda text: typer.echo(text, err=True),
                 reason_prefix="judge")
     if drop_broken(run):
-        raise StateError("A hidden set, baseline or size reference is unusable")
-    if run.hidden is not None:
-        # Generation can drop some sampled cases.
-        record = hidden_record(run.hidden, resolve_board(spec.board).cpu)
-        if record["seed_commitment"] != facts["hidden"]["seed_commitment"]:
-            raise StateError("Hidden set came from another seed")
-        facts["hidden"]["cases"] = record["cases"]
+        raise StateError("A baseline or size reference is unusable")
     # What load_ready will ask for.
     check_tester(facts)
     if not _facts_ok(spec, facts):
