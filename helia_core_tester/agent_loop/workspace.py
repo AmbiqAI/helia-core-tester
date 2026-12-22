@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from helia_core_tester.hardware.toolchain import toolchain_spec
+from helia_core_tester.judge.state import JudgeDirs, write_state
 
 from .config import Campaign, from_json
 
@@ -23,10 +23,8 @@ class InitError(RuntimeError):
 
 
 @dataclass(frozen=True)
-class Workspace:
+class Workspace(JudgeDirs):
     """Every path a campaign uses."""
-
-    root: Path
 
     @property
     def state(self) -> Path:
@@ -35,10 +33,6 @@ class Workspace:
     @property
     def tester(self) -> Path:
         return self.root / "tester"
-
-    @property
-    def base(self) -> Path:
-        return self.root / "base"
 
     @property
     def agent(self) -> Path:
@@ -57,31 +51,12 @@ class Workspace:
         return self.root / "bin"
 
     @property
-    def logs(self) -> Path:
-        return self.root / "logs"
-
-    @property
     def check_dir(self) -> Path:
         return self.root / "check"
 
     @property
     def submit_dir(self) -> Path:
         return self.root / "submit"
-
-    @property
-    def size_ref(self) -> Path:
-        return self.root / "size-ref.json"
-
-    @property
-    def size_build(self) -> Path:
-        return self.root / "size-ref-build"
-
-    def size_ref_of(self, toolchain: str) -> Path:
-        """Size reference of one toolchain."""
-        return self.root / f"size-ref{toolchain_spec(toolchain).dir_suffix}.json"
-
-    def size_build_of(self, toolchain: str) -> Path:
-        return toolchain_spec(toolchain).build_dir(self.size_build)
 
     @property
     def prompt(self) -> Path:
@@ -94,9 +69,6 @@ class Workspace:
     @property
     def run_meta(self) -> Path:
         return self.root / "agent-run.json"
-
-    def baseline(self, leg: str) -> Path:
-        return self.root / "baselines" / leg
 
     def hidden_dir(self, campaign: Campaign) -> Path:
         return campaign.secrets_dir / "hidden"
@@ -119,9 +91,7 @@ class Workspace:
 
     def save(self, campaign: Campaign, facts: dict[str, Any]) -> None:
         data = {"schema": "hct.agent_loop", "schema_version": 1, "campaign": campaign.to_json(), **facts}
-        tmp = self.state.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        tmp.replace(self.state)
+        write_state(self.state, data)
 
 
 def claim_secrets(ws: Workspace, campaign: Campaign, facts: dict) -> None:
