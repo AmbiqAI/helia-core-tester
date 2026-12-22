@@ -15,11 +15,10 @@ from helia_core_tester.hardware.boards import repo_root, resolve_board
 from helia_core_tester.hardware.candidate_check import CheckError
 from helia_core_tester.hardware.candidate_check import _git as check_git
 from helia_core_tester.hardware.candidate_eval import read_baseline, run_suite
-from helia_core_tester.hardware.harness_lock import tester_state
 from helia_core_tester.hardware.run_summary import bundle_toolchain
 from helia_core_tester.hardware.session_runner import store_env_args
 from helia_core_tester.hardware.toolchain import DEFAULT_TOOLCHAIN, toolchain_spec
-from helia_core_tester.judge.state import JudgePaths
+from helia_core_tester.judge.state import JudgePaths, StateError, clean_commit
 
 from .config import AnySpec, Campaign, ConfigError, Leg
 from .judge import apply_patch, object_sizes
@@ -73,10 +72,11 @@ def pin_tester(ws: Workspace, sha: str | None) -> str:
             raise InitError(f"{ws.tester} is at {head[:12]}, not {sha[:12]}")
         return head
     source = repo_root()
-    state = tester_state(source)
-    if state["dirty"] is not False or not state["commit"]:
-        raise InitError(f"Tester {source} is dirty or unknown; commit it.")
-    sha = sha or state["commit"]
+    try:
+        commit = clean_commit(source)
+    except StateError as exc:
+        raise InitError(str(exc)) from exc
+    sha = sha or commit
     # A deleted W/tester blocks re-adding.
     _git("worktree", "prune", cwd=source)
     _git("worktree", "add", "-q", "--detach", str(ws.tester), sha, cwd=source)
@@ -124,19 +124,33 @@ def seed_usable(seed: Path) -> bool:
     return True
 
 
+def check_seed_path(hidden: Path, seed: Path) -> None:
+    """Refuse a seed the wipe would delete."""
+    wiped = hidden.resolve()
+    # A link inside dies too.
+    if _inside(seed.resolve(), wiped) or any(p.resolve() == wiped for p in seed.absolute().parents):
+        raise ConfigError("Seed file must sit outside the hidden folder")
+
+
+def empty_folder(folder: Path) -> None:
+    """Delete the contents, never the folder."""
+    for child in folder.iterdir() if folder.is_dir() else ():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink()
+
+
 def make_hidden(ws: JudgePaths, campaign: AnySpec, hidden: Path, seed: Path | None) -> None:
     """Private hidden set from the seed."""
     if (hidden / "done").is_file():
         return
     if seed is None or not seed_usable(seed):
         raise InitError("Seed file missing or short")
-    # The wipe below deletes this folder.
-    wiped = hidden.resolve()
-    check_secret_path("Hidden folder", wiped, ws, campaign)
-    # A link inside dies too.
-    if _inside(seed.resolve(), wiped) or any(p.resolve() == wiped for p in seed.absolute().parents):
-        raise ConfigError("Seed file must sit outside the hidden folder")
-    shutil.rmtree(hidden, ignore_errors=True)
+    check_secret_path("Hidden folder", hidden.resolve(), ws, campaign)
+    check_seed_path(hidden, seed)
+    # A missing folder could be claimed elsewhere.
+    empty_folder(hidden)
     cpu = resolve_board(campaign.board).cpu
     suite = run_suite((campaign.dtype,))
     _run([*ws.tester_cmd(), "generate", "--cpu", cpu, "--random-shapes", str(campaign.hidden_shapes),

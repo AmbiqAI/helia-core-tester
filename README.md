@@ -25,6 +25,7 @@ uv run helia_core_tester --help
 - `uv run helia_core_tester score <baseline...> --candidate <bundle> --check <check.json>` (`--no-check` instead, for humans scoring harness changes; `candidate eval` runs this for you)
 - `uv run helia_core_tester candidate check <tree> --base <sha>`, `candidate baseline`, `candidate eval` (see [Agent loop](#agent-loop))
 - `uv run helia_core_tester agent-loop init|selftest|launch|status|stop` (see [Running an agent campaign](#running-an-agent-campaign))
+- `uv run helia_core_tester judge setup` (see [Judge commands](#judge-commands))
 
 Removed interfaces:
 - `gap-check` subcommand
@@ -698,6 +699,41 @@ a few lines of `start_notes`.
   kernel still runs on the board.
 - `farm-agent` serializes board use by flock; it does not reserve a board
   for the whole campaign.
+
+## Judge commands
+
+`judge` commands measure kernels without an agent, budget or workspace.
+`judge setup` records what later evals compare against: the base kernel
+tree, the hidden cases, one baseline per leg and the code sizes.
+
+```bash
+uv run helia_core_tester judge setup --spec dw-s8.yaml --state ~/judge/dw-s8 \
+  --hidden-dir ~/judge/dw-s8-hidden --seed-file ~/judge/dw-s8.seed [--dry-run]
+```
+
+- The spec file uses the campaign file's keys: `name`, `board`, `target`
+  and `kernels`, plus the optional `bench_id`, `legs`, `toolchains`,
+  `hidden_shapes`, `repeats`, `min_score`, `lock_timeout_s`,
+  `eval_timeout_s` and `retries`. Any other key is an error.
+- Pass `--hidden-dir` and `--seed-file` exactly when `hidden_shapes` is
+  above 0 (the default is 12). Make the seed yourself, 16 characters or
+  more; the hidden folder must not exist yet.
+- Keep the state, hidden folder and seed apart from each other and from
+  the kernels and tester repos. Agents must not be able to read them.
+- The state folder must be new or empty. After a failure, rerun the same
+  command; it skips finished steps. Another spec, tester, hidden folder
+  or seed is refused. Logs are in `logs/`.
+- `--dry-run` checks everything and writes nothing. It allows a dirty tester.
+
+Setup prints progress on stderr and one JSON object on stdout
+(`helia_core_tester/judge/schemas/judge-setup.schema.json`):
+
+| Exit | Status | Meaning |
+|---|---|---|
+| 0 | `ready` | Setup is done, or the dry run passed |
+| 2 | `invalid` | Bad spec or flags |
+| 3 | `refused` | Dirty tester, bad paths or seed, or a state that does not match |
+| 5 | `error` | A build, board or generate step failed |
 
 ## Suite-Based Runs
 

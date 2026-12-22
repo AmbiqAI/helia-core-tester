@@ -1,0 +1,520 @@
+"""`judge setup`: checks, output, resume and secrets."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from importlib import resources
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from jsonschema import Draft202012Validator
+from typer.testing import CliRunner
+
+from helia_core_tester.agent_loop import setup
+from helia_core_tester.agent_loop.legs import file_lock
+from helia_core_tester.agent_loop.workspace import InitError
+from helia_core_tester.cli import app
+from helia_core_tester.generation.random_shapes import hidden_root, hidden_secret, seed_commitment
+from helia_core_tester.hardware.boards import repo_root
+from helia_core_tester.hardware.candidate_eval import RunSpec
+from helia_core_tester.hardware.toolchain import ToolchainSpec
+from helia_core_tester.judge import cli as judge_cli
+from helia_core_tester.judge import state as judge_state
+from helia_core_tester.judge.state import StateError, load_ready
+
+SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-setup.schema.json").read_text())
+SEED = "5eed" * 16
+OTHER_SEED = "0dd5" * 16
+COMMIT = "c" * 40
+GCC = {"name": "gcc", "version": "14.2.1"}
+CASE_ID = "hsecretcase"
+CODES = {"ready": 0, "invalid": 2, "refused": 3, "error": 5}
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@t"}
+    return subprocess.run(["git", "-C", str(repo), *args], env=env, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+def _commit(repo: Path, text: str) -> str:
+    (repo / "k.c").write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", text)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _tree(root: Path) -> dict[str, tuple[int, bytes]]:
+    """Every path with its mode and bytes."""
+    return {str(p.relative_to(root)): (p.lstat().st_mode, p.read_bytes() if p.is_file() else b"")
+            for p in sorted(root.rglob("*"))}
+
+
+class Bench:
+    """A kernels repo, a spec and fake steps."""
+
+    def __init__(self, tmp: Path) -> None:
+        self.tmp, self.repo, self.spec = tmp, tmp / "nn", tmp / "dw.yaml"
+        self.state, self.hidden, self.seed = tmp / "st", tmp / "h", tmp / "seed"
+        self.repo.mkdir()
+        _git(self.repo, "init", "-q", "-b", "main")
+        self.base = _commit(self.repo, "one")
+        self.seed.write_text(SEED + "\n")
+        self.tester = {"commit": COMMIT, "dirty": False, "diff": None}
+        # Log names of the steps run.
+        self.steps: list[str] = []
+        self.fail = ""
+        self.write_spec()
+
+    def write_spec(self, **over) -> None:
+        # JSON is valid YAML.
+        self.spec.write_text(json.dumps({
+            "name": "dw-s8", "board": "apollo330mP_evb", "target": {"op": "DepthwiseConv", "dtype": "S8"},
+            "kernels": {"repo": "nn", "ref": "main"}, "hidden_shapes": 4, "repeats": 2, **over}))
+
+    def fake_run(self, cmd, log, cwd=None, env=None) -> None:
+        self.steps.append(log.name)
+        assert json.loads((self.state / "judge.json").read_text())["ready"] is False
+        if self.fail == log.name:
+            raise InitError(f"{cmd[0]} exited 1; see {log}")
+        if "generate" in cmd:
+            hidden = Path(cmd[cmd.index("--hidden-dir") + 1])
+            # Claimed, private and empty by now.
+            assert hidden.stat().st_mode & 0o777 == 0o700 and not list(hidden.iterdir())
+            root = hidden_root(hidden, "cortex-m55")
+            root.mkdir(parents=True)
+            secret = hidden_secret(Path(cmd[cmd.index("--hidden-seed-file") + 1]).read_text())
+            summary = {"seed_commitment": seed_commitment(secret), "cases": 4, "case": CASE_ID}
+            (root / "summary.json").write_text(json.dumps(summary))
+        if "baseline" in cmd:
+            out = Path(cmd[cmd.index("--out") + 1])
+            for session in ("s0", "s1"):
+                bundle = out / "bundles" / session
+                bundle.mkdir(parents=True)
+                (bundle / "case_summary.csv").write_text("")
+                (bundle / "cases.json").write_text("[]")
+                (bundle / "session_manifest.json").write_text(json.dumps({"build": {"toolchain": GCC}}))
+            (out / "baseline.json").write_text(json.dumps({
+                "schema": "hct.candidate_baseline", "schema_version": 1, "base_commit": self.base,
+                "sessions": ["s0", "s1"], "run": RunSpec("apollo330mP_evb", self.repo).to_json()}))
+
+    def args(self, *extra: str, hidden: bool = True) -> list[str]:
+        secrets = ["--hidden-dir", str(self.hidden), "--seed-file", str(self.seed)] if hidden else []
+        return ["--spec", str(self.spec), "--state", str(self.state), *secrets, *extra]
+
+    def call(self, args: list[str]) -> dict:
+        """One JSON object, valid and without secrets."""
+        result = CliRunner().invoke(app, ["judge", "setup", *args])
+        assert result.exception is None or isinstance(result.exception, SystemExit), result.exception
+        out = json.loads(result.stdout)
+        Draft202012Validator(SCHEMA).validate(out)
+        assert result.exit_code == CODES[out["status"]]
+        for secret in (SEED, OTHER_SEED, CASE_ID):
+            assert secret not in result.stdout + result.stderr
+        self.stderr = result.stderr
+        return out
+
+    def setup(self, *extra: str) -> dict:
+        self.steps.clear()
+        return self.call(self.args(*extra))
+
+    def saved(self) -> dict:
+        return json.loads((self.state / "judge.json").read_text())
+
+
+ALL_STEPS = ["hidden.log", "baseline-tcm.log", "baseline-mram.log", "size-ref.log"]
+
+
+@pytest.fixture
+def bench(tmp_path: Path, monkeypatch) -> Bench:
+    bench = Bench(tmp_path)
+    for module in (judge_cli, judge_state):
+        monkeypatch.setattr(module, "tester_state", lambda root: bench.tester)
+    monkeypatch.setattr(setup, "_run", bench.fake_run)
+    monkeypatch.setattr(ToolchainSpec, "installed", lambda self: GCC)
+    monkeypatch.setattr(setup, "kernel_lib", lambda build: build)
+    monkeypatch.setattr(setup, "object_sizes", lambda lib: {"k.o": 1})
+    return bench
+
+
+def test_schema_is_strict() -> None:
+    Draft202012Validator.check_schema(SCHEMA)
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            if "properties" in node and "type" in node:
+                assert node["additionalProperties"] is False and set(node["required"]) == set(node["properties"])
+            for child in node.values():
+                walk(child)
+    walk(SCHEMA)
+
+
+def test_setup_records_ready(bench: Bench) -> None:
+    out = bench.setup()
+    commitment = seed_commitment(SEED.encode())
+    assert out == {
+        "schema": "judge-setup", "schema_version": 1, "status": "ready", "reason": None,
+        "judge": {"name": "hct-kernel", "version": judge_cli.__version__, "commit": COMMIT},
+        "state": str(bench.state),
+        "extras": {"dry_run": False, "base_commit": bench.base, "legs": ["tcm", "mram"], "toolchains": {"gcc": GCC},
+                   "hidden": {"cases": 4, "seed_commitment": commitment},
+                   "baselines": {"tcm": {"sessions": 2}, "mram": {"sessions": 2}}},
+    }
+    assert bench.steps == ALL_STEPS and "Recording the tcm baseline" in bench.stderr
+    state, spec, facts = load_ready(bench.state)
+    assert facts.pop("created_at")
+    assert facts == {
+        "base_commit": bench.base, "tester": {"commit": COMMIT, "root": str(repo_root())}, "toolchains": {"gcc": GCC},
+        "hidden": {"dir": str(bench.hidden), "seed_commitment": commitment, "cases": 4}, "ready": True}
+    assert (state.base / "k.c").read_text() == "one" and state.size_ref.is_file()
+    assert bench.state.stat().st_mode & 0o777 == 0o700 and SEED not in (bench.state / "judge.json").read_text()
+
+    # A rerun skips done steps.
+    created = bench.saved()["created_at"]
+    assert bench.setup() == out and bench.steps == []
+    assert bench.saved()["created_at"] == created and load_ready(bench.state)
+
+
+def test_setup_without_hidden(bench: Bench) -> None:
+    bench.write_spec(hidden_shapes=0)
+    out = bench.call(bench.args(hidden=False))
+    assert out["status"] == "ready" and out["extras"]["hidden"] is None
+    assert load_ready(bench.state)[2]["hidden"] is None and not bench.hidden.exists()
+
+
+def test_full_sha_and_moved_ref(bench: Bench) -> None:
+    bench.write_spec(kernels={"repo": "nn", "ref": bench.base})
+    _commit(bench.repo, "two")
+    out = bench.setup()
+    assert out["status"] == "ready" and out["extras"]["base_commit"] == bench.base
+    # A branch keeps its first commit.
+    bench.write_spec()
+    bench.state, bench.hidden = bench.tmp / "st2", bench.tmp / "h2"
+    bench.fail = "baseline-tcm.log"
+    first = bench.setup()["extras"]["base_commit"]
+    _commit(bench.repo, "three")
+    bench.fail = ""
+    out = bench.setup()
+    assert out["status"] == "ready" and out["extras"]["base_commit"] == first != bench.base
+    assert (bench.state / "base" / "k.c").read_text() == "two"
+
+
+@pytest.mark.parametrize("at, step", enumerate(ALL_STEPS))
+def test_failure_then_resume(bench: Bench, at: int, step: str) -> None:
+    bench.fail = step
+    out = bench.setup()
+    assert out["status"] == "error" and out["reason"].endswith(f"see {bench.state}/logs/{step}")
+    assert out["extras"]["base_commit"] == bench.base and bench.steps == ALL_STEPS[:at + 1]
+    assert (out["extras"]["baselines"]["tcm"] is None) == (at < 2)
+    with pytest.raises(StateError, match="is not done"):
+        load_ready(bench.state)
+    bench.fail = ""
+    assert bench.setup()["status"] == "ready"
+    assert bench.steps == ALL_STEPS[at:] and load_ready(bench.state)
+
+
+def test_base_tree_failure_resumes(bench: Bench, monkeypatch) -> None:
+    with monkeypatch.context() as patch:
+        patch.setattr(judge_cli, "shallow_tree", lambda *a: (_ for _ in ()).throw(InitError("git fetch: broke")))
+        out = bench.setup()
+    assert (out["status"], out["reason"], bench.steps) == ("error", "git fetch: broke", [])
+    assert bench.saved()["ready"] is False and bench.setup()["status"] == "ready"
+
+
+def test_rerun_clears_ready_first(bench: Bench) -> None:
+    assert bench.setup()["status"] == "ready"
+    (bench.state / "size-ref.json").unlink()
+    bench.fail = "size-ref.log"
+    assert bench.setup()["status"] == "error" and bench.saved()["ready"] is False
+
+
+def test_partial_hidden_set_is_refilled(bench: Bench) -> None:
+    bench.fail = "hidden.log"
+    bench.setup()
+    (bench.hidden / "partial").mkdir()
+    (bench.hidden / "stray").write_text("")
+    inode = bench.hidden.stat().st_ino
+    bench.fail = ""
+    assert bench.setup()["status"] == "ready"
+    # Never absent, so nobody else claims it.
+    assert bench.hidden.stat().st_ino == inode and not (bench.hidden / "partial").exists()
+
+
+def test_tester_change_mid_setup(bench: Bench, monkeypatch) -> None:
+    monkeypatch.setattr(setup, "object_sizes", lambda lib: bench.tester.update(commit="d" * 40) or {})
+    out = bench.setup()
+    assert out["status"] == "error" and out["reason"].startswith("Tester is at")
+    assert bench.saved()["ready"] is False
+
+
+# --- invalid ----------------------------------------------------------------------------
+
+
+def test_missing_flags_print_json(bench: Bench) -> None:
+    assert bench.call([])["reason"] == "--spec is required"
+    out = bench.call(["--spec", str(bench.spec)])
+    assert (out["status"], out["reason"], out["state"]) == ("invalid", "--state is required", None)
+
+
+def test_unknown_flag_is_a_usage_error() -> None:
+    result = CliRunner().invoke(app, ["judge", "setup", "--nope"])
+    assert result.exit_code == 2 and result.stdout == "" and "No such option" in result.stderr
+
+
+@pytest.mark.parametrize("dry", [[], ["--dry-run"]])
+def test_invalid_inputs(bench: Bench, dry: list[str]) -> None:
+    plain = ["--spec", str(bench.spec), "--state", str(bench.state), *dry]
+    # The spec check comes before everything.
+    bench.tester["dirty"] = True
+    before = _tree(bench.tmp)
+    for flags in ([], ["--seed-file", str(bench.seed)], ["--hidden-dir", str(bench.hidden)]):
+        out = bench.call(plain + flags)
+        assert (out["status"], out["reason"]) == ("invalid", "hidden_shapes needs --hidden-dir and --seed-file")
+    assert bench.call(["--spec", str(bench.tmp / "none.yaml"), *dry])["status"] == "invalid"
+    assert _tree(bench.tmp) == before
+    bench.write_spec(hidden_shapes=0)
+    for flags in (["--seed-file", str(bench.seed)], ["--hidden-dir", str(bench.hidden)]):
+        out = bench.call(plain + flags)
+        assert (out["status"], out["reason"]) == (
+            "invalid", "--hidden-dir and --seed-file need hidden_shapes above 0")
+    bench.write_spec(evals=3)
+    assert bench.setup(*dry)["reason"] == "spec: unknown key 'evals'"
+    assert not bench.state.exists()
+
+
+# --- refused ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dirty, commit", [(True, COMMIT), (None, COMMIT), (None, None)])
+def test_unclean_tester(bench: Bench, dirty, commit) -> None:
+    bench.tester.update(dirty=dirty, commit=commit)
+    before = _tree(bench.tmp)
+    out = bench.setup()
+    assert out["status"] == "refused" and "is dirty or unknown" in out["reason"]
+    # A dry run allows it.
+    assert bench.setup("--dry-run")["status"] == "ready"
+    assert _tree(bench.tmp) == before
+
+
+@pytest.mark.parametrize("dry", [[], ["--dry-run"]])
+@pytest.mark.parametrize("over, reason", [
+    ({"state": "nn/st"}, "State folder must sit outside"),
+    ({"state": "link/st"}, "State folder must sit outside"),
+    ({"state": "."}, "State folder must sit outside"),
+    ({"state": str(repo_root() / "artifacts" / "st")}, "State folder must sit outside"),
+    ({"state": str(repo_root().parent)}, "State folder must sit outside"),
+    ({"hidden": "st/h"}, "Hidden folder must sit outside"),
+    ({"hidden": "nn/h"}, "Hidden folder must sit outside"),
+    ({"hidden": "link/h"}, "Hidden folder must sit outside"),
+    ({"hidden": str(repo_root() / "h")}, "Hidden folder must sit outside"),
+    ({"hidden": "."}, "Hidden folder must sit outside"),
+    ({"seed": "nn/seed"}, "Seed file must sit outside"),
+    ({"seed": "st/seed"}, "Seed file must sit outside"),
+    ({"seed": "nn/linked"}, "Seed file must sit outside"),
+    ({"seed": "h/seed"}, "Seed file must sit outside the hidden folder"),
+    ({"seed": "h/linked"}, "Seed file must sit outside the hidden folder"),
+    ({"seed": "none"}, "Seed file missing or short"),
+    ({"seed": "short"}, "Seed file missing or short"),
+    ({"seed": "binary"}, "Seed file missing or short"),
+])
+def test_bad_paths_refused(bench: Bench, dry: list[str], over: dict, reason: str) -> None:
+    (bench.tmp / "link").symlink_to(bench.repo)
+    (bench.tmp / "short").write_text("5eed")
+    (bench.tmp / "binary").write_bytes(b"\xff" * 64)
+    if over.get("seed", "").endswith("linked"):
+        (bench.tmp / over["seed"]).parent.mkdir(exist_ok=True)
+        (bench.tmp / over["seed"]).symlink_to(bench.seed)
+    for name, value in over.items():
+        setattr(bench, name, bench.tmp / value)
+    before = _tree(bench.tmp)
+    out = bench.setup(*dry)
+    assert out["status"] == "refused" and out["reason"].startswith(reason)
+    assert _tree(bench.tmp) == before and not bench.steps
+
+
+@pytest.mark.parametrize("dry", [[], ["--dry-run"]])
+def test_fresh_refusals(bench: Bench, dry: list[str]) -> None:
+    # Even an empty hidden folder is taken.
+    bench.hidden.mkdir()
+    assert bench.setup(*dry)["reason"] == "Hidden folder already exists; use a new one"
+    bench.hidden.rmdir()
+    bench.write_spec(kernels={"repo": "nn", "ref": "nope"})
+    out = bench.setup(*dry)
+    assert out["status"] == "refused" and out["reason"].startswith("git rev-parse")
+    bench.write_spec()
+    bench.state.mkdir(mode=0o755)
+    (bench.state / "keep").write_text("mine")
+    before = _tree(bench.tmp)
+    out = bench.setup(*dry)
+    assert out["status"] == "refused" and out["reason"].endswith("is not empty")
+    assert _tree(bench.tmp) == before
+    (bench.state / "keep").unlink()
+    # An empty folder becomes private.
+    assert bench.setup(*dry)["status"] == "ready"
+    assert bench.state.stat().st_mode & 0o777 == (0o755 if dry else 0o700)
+
+
+@pytest.mark.parametrize("dry", [[], ["--dry-run"]])
+@pytest.mark.parametrize("change, reason", [
+    ("spec", "holds a different spec"), ("commit", "Another tester or commit"), ("root", "Another tester or commit"),
+    ("hidden", "another hidden folder or seed"), ("seed", "another hidden folder or seed"),
+    ("facts", "another hidden folder or seed"), ("base", "not a full SHA"), ("json", "not valid JSON"),
+])
+def test_resume_refusals(bench: Bench, dry: list[str], change: str, reason: str) -> None:
+    assert bench.setup()["status"] == "ready"
+    data = bench.saved()
+    if change == "spec":
+        bench.write_spec(repeats=3)
+    elif change == "commit":
+        bench.tester["commit"] = "d" * 40
+    elif change == "hidden":
+        bench.hidden = bench.tmp / "h2"
+    elif change == "seed":
+        bench.seed.write_text(OTHER_SEED)
+    elif change == "json":
+        (bench.state / "judge.json").write_text("{oops")
+    else:
+        data.update({"root": {"tester": {"commit": COMMIT, "root": "/other"}}, "facts": {"hidden": "x"},
+                     "base": {"base_commit": "main"}}[change])
+        (bench.state / "judge.json").write_text(json.dumps(data))
+    before = _tree(bench.tmp)
+    out = bench.setup(*dry)
+    assert out["status"] == "refused" and reason in out["reason"] and not bench.steps
+    assert _tree(bench.tmp) == before
+
+
+def test_hidden_folder_has_one_owner(bench: Bench) -> None:
+    bench.fail = "hidden.log"
+    assert bench.setup()["status"] == "error"
+    first, bench.state = bench.state, bench.tmp / "st2"
+    # Claimed, though still empty.
+    assert not list(bench.hidden.iterdir())
+    assert bench.setup()["reason"] == "Hidden folder already exists; use a new one"
+    bench.state, bench.fail = first, ""
+    assert bench.setup()["status"] == "ready"
+
+
+def test_unrecorded_claim_is_never_wiped(bench: Bench, monkeypatch) -> None:
+    def crash(*args) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(judge_state.JudgeState, "save", crash)
+        assert bench.setup()["reason"] == "disk full"
+    (bench.hidden / "keep").write_text("")
+    out = bench.setup()
+    assert out["status"] == "refused" and (bench.hidden / "keep").is_file()
+
+
+def test_late_hidden_claim_is_refused(bench: Bench, monkeypatch) -> None:
+    claim = judge_cli.claim_hidden
+
+    def raced(run) -> None:
+        bench.hidden.mkdir()
+        claim(run)
+
+    monkeypatch.setattr(judge_cli, "claim_hidden", raced)
+    out = bench.setup()
+    assert out["status"] == "refused" and "already exists" in out["reason"]
+    assert not bench.steps and not (bench.state / "judge.json").exists()
+
+
+def test_busy_state_refused(bench: Bench) -> None:
+    bench.state.mkdir()
+    with file_lock(bench.state / judge_cli.LOCK_FILE, time.monotonic()):
+        out = bench.setup()
+        assert (out["status"], out["reason"]) == ("refused", "Another setup is using this state")
+        assert not bench.steps and not bench.hidden.exists()
+    assert bench.setup()["status"] == "ready"
+
+
+def test_state_rechecked_under_lock(bench: Bench, monkeypatch) -> None:
+    lock = judge_cli.file_lock
+
+    def other_wins(path, deadline):
+        # Another spec lands before our lock.
+        monkeypatch.setattr(judge_cli, "file_lock", lock)
+        bench.write_spec(repeats=3)
+        hidden, bench.hidden = bench.hidden, bench.tmp / "h2"
+        assert bench.setup()["status"] == "ready"
+        bench.hidden = hidden
+        bench.steps.clear()
+        return lock(path, deadline)
+
+    monkeypatch.setattr(judge_cli, "file_lock", other_wins)
+    args = bench.args()
+    out = bench.call(args)
+    assert out["status"] == "refused" and "different spec" in out["reason"]
+    assert not bench.steps and load_ready(bench.state)[1].repeats == 3
+
+
+# --- dry run, paths and secrets ---------------------------------------------------------
+
+
+def test_dry_run_writes_nothing(bench: Bench) -> None:
+    before = _tree(bench.tmp)
+    out = bench.setup("--dry-run")
+    assert out["status"] == "ready" and out["extras"] == {
+        "dry_run": True, "base_commit": bench.base, "legs": ["tcm", "mram"], "toolchains": None,
+        "hidden": {"cases": None, "seed_commitment": seed_commitment(SEED.encode())},
+        "baselines": {"tcm": None, "mram": None}}
+    assert _tree(bench.tmp) == before and not bench.steps
+    # A finished state stays ready.
+    bench.setup()
+    before = _tree(bench.tmp)
+    assert bench.setup("--dry-run")["extras"]["baselines"]["tcm"] == {"sessions": 2}
+    assert _tree(bench.tmp) == before and load_ready(bench.state)
+
+
+def test_relative_paths(bench: Bench, monkeypatch) -> None:
+    (bench.tmp / "cwd").mkdir()
+    monkeypatch.chdir(bench.tmp / "cwd")
+    out = bench.call(["--spec", "../dw.yaml", "--state", "../st", "--hidden-dir", "../h", "--seed-file", "../seed"])
+    assert out["status"] == "ready" and out["state"] == str(bench.state)
+    assert bench.saved()["hidden"]["dir"] == str(bench.hidden) and not list((bench.tmp / "cwd").iterdir())
+
+
+def test_failed_step_keeps_secrets(bench: Bench, monkeypatch) -> None:
+    leaky = bench.tmp / "leaky.py"
+    leaky.write_text(f"import sys; print(open({str(bench.seed)!r}).read(), {CASE_ID!r}); sys.exit(1)")
+    monkeypatch.undo()
+    for module in (judge_cli, judge_state):
+        monkeypatch.setattr(module, "tester_state", lambda root: bench.tester)
+    monkeypatch.setattr(judge_state.JudgeState, "tester_cmd", lambda self: [sys.executable, str(leaky)])
+    out = bench.setup()
+    assert out["status"] == "error" and out["reason"].endswith("logs/hidden.log")
+    # Only the private log has it.
+    assert SEED in (bench.state / "logs" / "hidden.log").read_text()
+
+
+def test_unexpected_error_hides_its_text(bench: Bench, monkeypatch) -> None:
+    def broken(*args, **kwargs) -> None:
+        raise ValueError(SEED)
+
+    monkeypatch.setattr(setup, "make_size_ref", broken)
+    out = bench.setup()
+    assert (out["status"], out["reason"]) == ("error", "Unexpected ValueError")
+    assert "in broken" in bench.stderr
+
+
+def test_interrupt_is_left_alone(bench: Bench, monkeypatch) -> None:
+    def stop(*args) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(judge_cli, "load_spec", stop)
+    with pytest.raises(KeyboardInterrupt):
+        judge_cli.setup_command(bench.spec, bench.state, None, None, False)
+
+
+def test_pin_tester_shares_check(monkeypatch) -> None:
+    monkeypatch.setattr(judge_state, "tester_state", lambda root: {"commit": COMMIT, "dirty": True, "diff": None})
+    # A given commit does not skip it.
+    for sha in (None, COMMIT):
+        with pytest.raises(InitError, match=r"^Tester .* is dirty or unknown; commit it\.$"):
+            setup.pin_tester(SimpleNamespace(tester=Path("/none")), sha)

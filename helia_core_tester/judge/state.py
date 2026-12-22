@@ -121,16 +121,22 @@ class JudgeState(JudgeDirs):
         write_state(self.state, {"schema": SCHEMA, "schema_version": SCHEMA_VERSION, "spec": spec.to_json(), **facts})
 
 
+def clean_commit(root: Path) -> str:
+    """Commit of a clean tester, or refuse."""
+    now = tester_state(root)
+    if now["dirty"] is not False or not now["commit"]:
+        raise StateError(f"Tester {root} is dirty or unknown; commit it.")
+    return now["commit"]
+
+
 def check_tester(facts: dict[str, Any]) -> None:
     """Only the clean recorded tester may continue."""
     saved, root = facts.get("tester"), repo_root()
     if not isinstance(saved, dict) or saved.get("root") != str(root):
         raise StateError(f"Another tester made this judge state, not {root}")
-    now = tester_state(root)
-    if now["dirty"] is not False or not now["commit"]:
-        raise StateError(f"Tester {root} is dirty or unknown; commit it.")
-    if saved.get("commit") != now["commit"]:
-        raise StateError(f"Tester is at {now['commit'][:12]}, not {str(saved.get('commit'))[:12]}")
+    commit = clean_commit(root)
+    if saved.get("commit") != commit:
+        raise StateError(f"Tester is at {commit[:12]}, not {str(saved.get('commit'))[:12]}")
 
 
 def _is_hex(value: Any, size: int) -> bool:
