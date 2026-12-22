@@ -34,15 +34,20 @@ def init_command(
     workspace: Path = WS_OPT,
 ) -> None:
     """Pin the tester, clone trees, record baselines, write agent files."""
-    from .setup import InitError, init_workspace
+    from .agent import write_agent_files
+    from .setup import InitError, init_workspace, read_start_patch
 
+    ws = Workspace(workspace)
     try:
         campaign = load_campaign(config)
-        facts = init_workspace(Workspace(workspace), campaign, echo=typer.echo)
+        facts = init_workspace(ws, campaign, echo=typer.echo)
+        write_agent_files(ws, campaign, read_start_patch(campaign))
+        # Other commands require this.
+        facts["ready"] = True
+        ws.save(campaign, facts)
     except (ConfigError, InitError, ValueError) as exc:
         typer.echo(f"✗ {exc}", err=True)
         raise typer.Exit(1)
-    ws = Workspace(workspace)
     typer.echo(f"✓ Campaign {campaign.name} ready at {workspace}")
     typer.echo(f"  tester {facts['tester_commit'][:12]}, base {facts['base_commit'][:12]}")
     typer.echo(f"  next: helia_core_tester agent-loop selftest -w {ws.root}")

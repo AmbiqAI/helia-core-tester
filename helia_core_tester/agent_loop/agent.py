@@ -1,4 +1,4 @@
-"""Agent side: settings, wrappers, launch, status, selftest."""
+"""Agent side: files, launch, status, selftest."""
 
 from __future__ import annotations
 
@@ -11,9 +11,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from helia_core_tester.hardware.boards import repo_root
+
 from .config import Campaign
 from .ledger import Ledger, passing_evals, phase_text
 from .legs import skipped
+from .prompt import baseline_rows, render_prompt
 from .workspace import Workspace
 
 TOOLS = "Read,Edit,Write,Glob,Grep,Bash"
@@ -70,6 +73,18 @@ def write_wrappers(ws: Workspace) -> None:
         path = ws.bin / name
         path.write_text(wrapper_text(ws, name), encoding="utf-8")
         path.chmod(0o755)
+
+
+def write_agent_files(ws: Workspace, campaign: Campaign, start_diff: bytes | None) -> None:
+    """Prompt, settings and wrappers."""
+    rows = baseline_rows(ws.baseline(campaign.runs[0].name))
+    paths = {name: ws.bin / name for name in WRAPPERS} | {"results": ws.results}
+    ws.prompt.write_text(render_prompt(campaign, rows, paths, start_diff), encoding="utf-8")
+    settings = agent_settings(ws, campaign, extra_denies=[repo_root()])
+    ws.settings.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    write_wrappers(ws)
+    ws.results.mkdir(exist_ok=True)
+    ws.ledger.mkdir(exist_ok=True)
 
 
 def claude_args(ws: Workspace, model: str, prompt: str) -> list[str]:
