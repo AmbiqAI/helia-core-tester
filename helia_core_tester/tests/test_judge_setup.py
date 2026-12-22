@@ -72,6 +72,8 @@ class Bench:
         # Log names of the steps run.
         self.steps: list[str] = []
         self.fail = ""
+        # Hidden cases each baseline measures.
+        self.measured = 4
         self.write_spec()
 
     def write_spec(self, **over) -> None:
@@ -104,8 +106,13 @@ class Bench:
             for session in ("s0", "s1"):
                 bundle = out / "bundles" / session
                 bundle.mkdir(parents=True)
-                (bundle / "case_summary.csv").write_text("")
-                (bundle / "cases.json").write_text("[]")
+                hidden = self.measured if "--hidden-set" in cmd else 0
+                rows = [("v0", "false"), *((f"{CASE_ID}{n}", "true") for n in range(hidden))]
+                (bundle / "case_summary.csv").write_text(
+                    "case_id,hidden,median_cycles\n" + "".join(f"{case},{flag},10\n" for case, flag in rows))
+                (bundle / "cases.json").write_text(json.dumps([{"case_id": c, "input_digest": "d"} for c, _ in rows]))
+                (bundle / "session_summary.json").write_text(json.dumps({"case_count": len(rows), "selection": {
+                    "hidden_set": {"seed_commitment": "", "cases": hidden}} if hidden else {}}))
                 (bundle / "session_manifest.json").write_text(json.dumps({"build": {"toolchain": GCC}}))
             (out / "baseline.json").write_text(json.dumps({
                 "schema": "hct.candidate_baseline", "schema_version": 1, "base_commit": self.base,
@@ -464,6 +471,33 @@ def test_emptied_hidden_set_is_redone(bench: Bench, lost: str) -> None:
         path.unlink()
     out = bench.setup()
     assert out["extras"]["hidden"]["cases"] == 4 and bench.steps == ["hidden.log"]
+
+
+def test_partly_lost_hidden_set_is_redone(bench: Bench) -> None:
+    bench.setup()
+    next(bench.hidden.rglob("descriptor.yaml")).unlink()
+    out = bench.setup()
+    # The good baselines stay.
+    assert out["extras"]["hidden"]["cases"] == 4 and bench.steps == ["hidden.log"]
+
+
+def test_baseline_with_fewer_hidden_is_redone(bench: Bench) -> None:
+    bench.measured = 3
+    assert bench.setup()["status"] == "error" and bench.saved()["ready"] is False
+    bench.measured = 4
+    assert bench.setup()["status"] == "ready"
+    assert bench.steps == ["baseline-tcm.log", "baseline-mram.log", "size-ref.log"]
+
+
+@pytest.mark.parametrize("name", ["case_summary.csv", "cases.json", "session_manifest.json", "session_summary.json"])
+@pytest.mark.parametrize("cut", ["all", "half", "last"])
+def test_damaged_bundle_is_redone(bench: Bench, name: str, cut: str) -> None:
+    bench.setup()
+    path = bench.state / "baselines/tcm/bundles/s1" / name
+    good = path.read_text()
+    path.write_text(good[:{"all": 0, "half": len(good) // 2, "last": -1}[cut]])
+    assert bench.setup()["status"] == "ready"
+    assert bench.steps == ["baseline-tcm.log", "size-ref.log"] and path.read_text() == good
 
 
 def test_empty_hidden_set_is_not_ready(bench: Bench, monkeypatch) -> None:

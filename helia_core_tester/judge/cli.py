@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import time
@@ -25,7 +26,7 @@ from helia_core_tester.hardware.candidate_eval import BASELINE_FILE, EXIT_ERROR,
 from helia_core_tester.hardware.errors import RunRefused
 from helia_core_tester.hardware.hardware_pipeline import hidden_record
 from helia_core_tester.hardware.harness_lock import tester_state
-from helia_core_tester.hardware.score import EXIT_REFUSED
+from helia_core_tester.hardware.score import EXIT_REFUSED, load_bundle
 
 from .spec import ConfigError, JudgeSpec, load_spec
 from .state import JudgeState, StateError, _facts_ok, _is_hex, check_tester, clean_commit
@@ -73,12 +74,31 @@ class Setup:
         }
 
 
+def hidden_measured(bundle: Path) -> int:
+    """Hidden cases in a complete session bundle."""
+    loaded = load_bundle(bundle)
+    summary = json.loads((bundle / "session_summary.json").read_text(encoding="utf-8"))
+    count, hidden = summary["case_count"], (summary["selection"].get("hidden_set") or {}).get("cases", 0)
+    # A cut file loses rows, cells or digits.
+    whole = (bundle / "case_summary.csv").read_bytes().endswith(b"\n") and all(
+        None not in row.values() for row in loaded.rows.values())
+    if not count or not whole or (len(loaded.rows), len(loaded.digests), len(loaded.hidden)) != (count, count, hidden):
+        raise ValueError(f"{bundle} is incomplete")
+    return hidden
+
+
+def baseline_hidden(out: Path) -> list[int]:
+    """Hidden cases per session; empty if damaged."""
+    try:
+        return [hidden_measured(out / "bundles" / session) for session in read_baseline(out)["sessions"]]
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, csv.Error):
+        return []
+
+
 def count_sessions(out: Path) -> Optional[dict[str, int]]:
     """Recorded sessions, or None."""
-    try:
-        return {"sessions": len(read_baseline(out)["sessions"])}
-    except ValueError:
-        return None
+    sessions = len(baseline_hidden(out))
+    return {"sessions": sessions} if sessions else None
 
 
 def check_flags(run: Setup) -> None:
@@ -211,13 +231,17 @@ def count_hidden(run: Setup) -> int:
 
 
 def drop_broken(run: Setup) -> bool:
-    """Delete unusable records; True if any."""
+    """Mark unusable records undone; True if any."""
     state, broken = run.state, False
-    if run.hidden is not None and not count_hidden(run):
-        broken = True
+    counts = {leg.name: baseline_hidden(state.baseline(leg.name)) for leg in run.spec.runs}
+    cases = count_hidden(run) if run.hidden is not None else 0
+    # Fewer than a baseline measured: some got lost.
+    if run.hidden is not None and cases < max([1, *(n for measured in counts.values() for n in measured)]):
+        broken, cases = True, None
         (run.hidden / "done").unlink(missing_ok=True)
     for leg in run.spec.runs:
-        if count_sessions(state.baseline(leg.name)) is None:
+        measured = counts[leg.name]
+        if not measured or cases is not None and set(measured) != {cases}:
             broken = True
             (state.baseline(leg.name) / BASELINE_FILE).unlink(missing_ok=True)
             # Sizes must match the new baseline's compiler.
