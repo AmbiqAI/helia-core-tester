@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-import secrets
 import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Optional
 
+from helia_core_tester.generation.random_shapes import MIN_SECRET
 from helia_core_tester.hardware.boards import repo_root, resolve_board
 from helia_core_tester.hardware.candidate_check import CheckError
 from helia_core_tester.hardware.candidate_check import _git as check_git
@@ -22,14 +22,9 @@ from helia_core_tester.hardware.toolchain import DEFAULT_TOOLCHAIN, toolchain_sp
 
 from .config import Campaign, ConfigError, Leg
 from .judge import apply_patch, object_sizes
-from .workspace import Workspace, kernel_lib
+from .workspace import InitError, Workspace, kernel_lib
 
-SECRET_BYTES = 32
 Echo = Callable[[str], None]
-
-
-class InitError(RuntimeError):
-    """A step of init failed."""
 
 
 def _run(cmd: list[str], log: Path, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -113,31 +108,20 @@ def shallow_tree(repo: Path, sha: str, dest: Path, tag: bool = False) -> None:
         _git("tag", "base", cwd=dest)
 
 
-def claim_secrets(ws: Workspace, campaign: Campaign, facts: dict) -> None:
-    """Own an empty secrets_dir, or refuse."""
-    if facts.get("secrets_owner") == str(ws.root):
-        return
-    root = campaign.secrets_dir
-    if root.exists() and any(root.iterdir()):
-        raise InitError(f"{root} is not empty; use a fresh secrets_dir")
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    root.chmod(0o700)
-    # Recorded before any secret exists.
-    facts["secrets_owner"] = str(ws.root)
-    ws.save(campaign, facts)
+def seed_usable(seed: Path) -> bool:
+    """Readable and long enough to generate."""
+    try:
+        return len(seed.read_text(encoding="utf-8").strip()) >= MIN_SECRET
+    except (OSError, ValueError):
+        return False
 
 
-def make_hidden(ws: Workspace, campaign: Campaign, facts: dict) -> None:
-    """Fresh secret and hidden set, private."""
-    claim_secrets(ws, campaign, facts)
-    hidden, seed = ws.hidden_dir(campaign), ws.seed_file(campaign)
+def make_hidden(ws: Workspace, campaign: Campaign, hidden: Path, seed: Path | None) -> None:
+    """Private hidden set from the seed."""
     if (hidden / "done").is_file():
         return
-    # Resume reuses this campaign's seed.
-    if not seed.is_file():
-        fd = os.open(seed, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            handle.write(secrets.token_hex(SECRET_BYTES))
+    if seed is None or not seed_usable(seed):
+        raise InitError("Seed file missing or short")
     shutil.rmtree(hidden, ignore_errors=True)
     cpu = resolve_board(campaign.board).cpu
     suite = run_suite((campaign.dtype,))
@@ -168,7 +152,7 @@ def baseline_stale(out: Path, leg: Leg) -> bool:
     return bool(old and now and old != now)
 
 
-def make_baseline(ws: Workspace, campaign: Campaign, leg: Leg, echo: Echo = print) -> None:
+def make_baseline(ws: Workspace, campaign: Campaign, leg: Leg, hidden: Path | None, echo: Echo = print) -> None:
     """candidate baseline under the board lock."""
     out = ws.baseline(leg.name)
     if not baseline_stale(out, leg):
@@ -185,8 +169,8 @@ def make_baseline(ws: Workspace, campaign: Campaign, leg: Leg, echo: Echo = prin
            "--placement", leg.placement, *toolchain_args(leg.toolchain), "--op", campaign.op, "--dtype", campaign.dtype]
     for case_id in campaign.case_ids:
         cmd += ["--case-id", case_id]
-    if campaign.hidden_shapes:
-        cmd += ["--hidden-set", str(ws.hidden_dir(campaign))]
+    if hidden is not None:
+        cmd += ["--hidden-set", str(hidden)]
     _run(cmd, ws.logs / f"baseline-{leg.name}.log", cwd=ws.tester)
 
 
@@ -215,8 +199,8 @@ def read_start_patch(campaign: Campaign) -> bytes | None:
         raise InitError(f"Cannot read start_patch {campaign.start_patch}: {exc.strerror}") from exc
 
 
-def init_workspace(ws: Workspace, campaign: Campaign, echo: Echo = print) -> dict:
-    """Judge setup steps; done steps are skipped."""
+def prepare_workspace(ws: Workspace, campaign: Campaign, echo: Echo = print) -> dict:
+    """Saved state, pinned tester, kernel trees."""
     check_paths(ws, campaign)
     facts: dict = {}
     if ws.state.is_file():
@@ -251,12 +235,17 @@ def init_workspace(ws: Workspace, campaign: Campaign, echo: Echo = print) -> dic
             apply_patch(staging, start_diff)
         staging.rename(ws.agent)
     echo(f"Base and agent trees at {base[:12]}")
-    if campaign.hidden_shapes:
-        echo("Generating the hidden set...")
-        make_hidden(ws, campaign, facts)
+    return facts
+
+
+def setup_judge(ws: Workspace, campaign: Campaign, facts: dict, hidden: Path | None, seed: Path | None,
+                echo: Echo = print) -> None:
+    """Judge setup steps; done steps are skipped."""
+    if hidden is not None:
+        make_hidden(ws, campaign, hidden, seed)
     for leg in campaign.runs:
         echo(f"Recording the {leg.name} baseline on {campaign.bench_id}...")
-        make_baseline(ws, campaign, leg, echo)
+        make_baseline(ws, campaign, leg, hidden, echo)
     # Submit refuses if these change.
     firsts: dict[str, str] = {}
     for leg in campaign.runs:
@@ -266,4 +255,3 @@ def init_workspace(ws: Workspace, campaign: Campaign, echo: Echo = print) -> dic
     for toolchain in campaign.toolchains:
         echo(f"Building the {toolchain} size reference...")
         make_size_ref(ws, campaign, toolchain)
-    return facts

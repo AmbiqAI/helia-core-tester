@@ -16,7 +16,7 @@ from helia_core_tester.agent_loop import agent, judge, ledger, loop
 from helia_core_tester.agent_loop.config import Campaign, ConfigError, from_json, parse_campaign
 from helia_core_tester.agent_loop.legs import CASE_COLUMNS, gate_leg, is_infra, leg_view, merge_legs
 from helia_core_tester.agent_loop.prompt import render_prompt, route_facts
-from helia_core_tester.agent_loop.workspace import Workspace
+from helia_core_tester.agent_loop.workspace import Workspace, claim_secrets
 from helia_core_tester.hardware.toolchain import toolchain_spec
 
 BASE = {
@@ -744,7 +744,7 @@ def test_unreadable_start_patch(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(setup, "_git", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(setup, "check_paths", lambda ws, c: None)
     with pytest.raises(setup.InitError, match="Cannot read start_patch"):
-        setup.init_workspace(ws, camp, echo=lambda _: None)
+        setup.prepare_workspace(ws, camp, echo=lambda _: None)
 
 
 def test_rerun_init_clears_ready(tmp_path: Path, monkeypatch) -> None:
@@ -761,7 +761,7 @@ def test_rerun_init_clears_ready(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setattr(setup, "pin_tester", broken)
     with pytest.raises(setup.InitError, match="pin failed"):
-        setup.init_workspace(ws, camp, echo=lambda _: None)
+        setup.prepare_workspace(ws, camp, echo=lambda _: None)
     assert "ready" not in ws.load()[1]
 
 
@@ -790,12 +790,14 @@ def _init_cli(tmp_path: Path, **campaign):
     return CliRunner().invoke(app, ["agent-loop", "init", str(config), "-w", str(tmp_path / "ws")])
 
 
-def test_init_workspace_writes_no_agent_files(tmp_path: Path, monkeypatch) -> None:
+def test_setup_writes_no_agent_files(tmp_path: Path, monkeypatch) -> None:
     from helia_core_tester.agent_loop import setup
 
     _stub_init_steps(monkeypatch)
     ws, lines = Workspace(tmp_path / "ws"), []
-    facts = setup.init_workspace(ws, _campaign(secrets_dir=str(tmp_path / "s")), echo=lines.append)
+    camp = _campaign(secrets_dir=str(tmp_path / "s"))
+    facts = setup.prepare_workspace(ws, camp, echo=lines.append)
+    setup.setup_judge(ws, camp, facts, tmp_path / "h", tmp_path / "seed", echo=lines.append)
     # The last step ran.
     assert lines[-1] == "Building the gcc size reference..." and facts["toolchains"] == {"gcc": None}
     assert not any(p.exists() for p in (ws.prompt, ws.settings, ws.bin, ws.results, ws.ledger))
@@ -808,8 +810,8 @@ def test_init_saves_ready_last(tmp_path: Path, monkeypatch) -> None:
     calls = []
     facts = {"tester_commit": "c" * 40, "base_commit": "b" * 40}
 
-    def fake_init(ws, campaign, echo):
-        calls.append("init_workspace")
+    def fake_prepare(ws, campaign, echo):
+        calls.append("prepare_workspace")
         ws.root.mkdir()
         return dict(facts)
 
@@ -819,14 +821,15 @@ def test_init_saves_ready_last(tmp_path: Path, monkeypatch) -> None:
         calls.append(("save", dict(saved)))
         save(self, campaign, saved)
 
-    monkeypatch.setattr(setup, "init_workspace", fake_init)
+    monkeypatch.setattr(setup, "prepare_workspace", fake_prepare)
+    monkeypatch.setattr(setup, "setup_judge", lambda *a, **k: calls.append("setup_judge"))
     monkeypatch.setattr(agent, "write_agent_files", lambda ws, c, diff: calls.append(("write_agent_files", diff)))
     monkeypatch.setattr(Workspace, "save", spy_save)
     patch = tmp_path / "start.diff"
     patch.write_bytes(b"a diff")
-    result = _init_cli(tmp_path, start_patch=str(patch))
+    result = _init_cli(tmp_path, start_patch=str(patch), hidden_shapes=0)
     assert result.exit_code == 0 and "ready at" in result.output
-    assert calls == ["init_workspace", ("write_agent_files", b"a diff"), ("save", {**facts, "ready": True})]
+    assert calls == ["prepare_workspace", "setup_judge", ("write_agent_files", b"a diff"), ("save", {**facts, "ready": True})]
     assert Workspace(tmp_path / "ws").load()[1] == {**facts, "ready": True}
 
 
@@ -865,23 +868,69 @@ def test_selftest_probes_are_unique(ws: Workspace) -> None:
 def test_hidden_set_targets_campaign_op(tmp_path: Path, monkeypatch) -> None:
     from helia_core_tester.agent_loop import setup
 
-    camp = _campaign(op="DepthwiseConv", secrets_dir=str(tmp_path / "s"))
+    camp = _campaign(op="DepthwiseConv")
     ws = Workspace(tmp_path / "ws")
-    ws.root.mkdir()
-    ws.save(camp, {})
+    hidden, seed = tmp_path / "h", tmp_path / "seed"
+    # The shortest seed allowed.
+    seed.write_text("5e" * 8)
     calls = []
     monkeypatch.setattr(setup, "resolve_board", lambda _: type("B", (), {"cpu": "cortex-m55"}))
 
     def fake_run(cmd, log, env=None, **_):
         calls.append((cmd, env))
-        ws.hidden_dir(camp).mkdir(parents=True)
+        hidden.mkdir(parents=True)
 
     monkeypatch.setattr(setup, "_run", fake_run)
-    setup.make_hidden(ws, camp, {})
+    setup.make_hidden(ws, camp, hidden, seed)
     cmd, env = calls[0]
     assert cmd[cmd.index("--op") + 1] == "DepthwiseConv" and cmd[cmd.index("--dtype") + 1] == "S8"
     # The symbol probe reads the base tree.
     assert env == {"CMSIS_NN_ROOT": str(ws.base)}
+    assert cmd[cmd.index("--hidden-dir") + 1] == str(hidden)
+    # The seed travels by path only.
+    assert cmd[cmd.index("--hidden-seed-file") + 1] == str(seed) and "5e" * 8 not in " ".join(cmd)
+    assert (hidden / "done").is_file() and hidden.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("text", [None, b"", b"x" * 15 + b"\n", b"\xff" * 64])
+def test_hidden_set_needs_seed(tmp_path: Path, monkeypatch, text: bytes | None) -> None:
+    from helia_core_tester.agent_loop import setup
+
+    ws, hidden, seed = Workspace(tmp_path / "ws"), tmp_path / "h", tmp_path / "seed"
+    if text is not None:
+        seed.write_bytes(text)
+    hidden.mkdir()
+    (hidden / "partial").write_text("")
+    calls = []
+    monkeypatch.setattr(setup, "_run", lambda *a, **k: calls.append(a))
+    with pytest.raises(setup.InitError, match="Seed file missing or short"):
+        setup.make_hidden(ws, _campaign(), hidden, seed)
+    # Refused before the wipe.
+    assert not calls and (hidden / "partial").is_file()
+    # A finished set needs no seed.
+    (hidden / "done").write_text("")
+    setup.make_hidden(ws, _campaign(), hidden, seed)
+    assert not calls
+
+
+@pytest.mark.parametrize("given", [True, False])
+def test_setup_judge_uses_given_paths(tmp_path: Path, monkeypatch, given: bool) -> None:
+    from helia_core_tester.agent_loop import setup
+
+    make_baseline, sets, cmds = setup.make_baseline, [], []
+    _stub_init_steps(monkeypatch)
+    monkeypatch.setattr(setup, "make_hidden", lambda ws, c, hidden, seed: sets.append((hidden, seed)))
+    monkeypatch.setattr(setup, "make_baseline", make_baseline)
+    monkeypatch.setattr(setup, "_run", lambda cmd, log, cwd=None: cmds.append(cmd))
+    ws, camp = Workspace(tmp_path / "ws"), _campaign(hidden_shapes=4, secrets_dir=str(tmp_path / "s"))
+    ws.root.mkdir()
+    # Neither path sits in secrets_dir.
+    paths = (tmp_path / "h", tmp_path / "elsewhere") if given else (None, None)
+    setup.setup_judge(ws, camp, {}, *paths, echo=lambda _: None)
+    assert sets == ([paths] if given else []) and len(cmds) == len(camp.runs)
+    for cmd in cmds:
+        assert ("--hidden-set" in cmd) == given and (not given or cmd[-1] == str(paths[0]))
+    assert not (tmp_path / "s").exists()
 
 
 def test_secrets_dir_needs_ownership(tmp_path: Path) -> None:
@@ -897,17 +946,70 @@ def test_secrets_dir_needs_ownership(tmp_path: Path) -> None:
     ws.save(camp, {})
     # Old campaign's done marker: refused.
     with pytest.raises(setup.InitError, match="not empty"):
-        setup.make_hidden(ws, camp, {})
-    # Owner resumes; done is honoured.
-    facts = {"secrets_owner": str(ws.root)}
-    setup.make_hidden(ws, camp, facts)
+        claim_secrets(ws, camp, {})
+    # Owner resumes.
+    claim_secrets(ws, camp, {"secrets_owner": str(ws.root)})
     fresh = Workspace(tmp_path / "ws2")
     fresh.root.mkdir()
     camp2 = _campaign(secrets_dir=str(tmp_path / "s2"))
     facts2: dict = {}
-    setup.claim_secrets(fresh, camp2, facts2)
+    claim_secrets(fresh, camp2, facts2)
     assert facts2["secrets_owner"] == str(fresh.root) and fresh.load()[1]["secrets_owner"] == str(fresh.root)
     assert oct((tmp_path / "s2").stat().st_mode & 0o777) == "0o700"
+
+
+def test_init_owns_the_seed(tmp_path: Path, monkeypatch) -> None:
+    from helia_core_tester.agent_loop import setup
+
+    _stub_init_steps(monkeypatch)
+    monkeypatch.setattr(agent, "write_agent_files", lambda *a: None)
+    root, seen = tmp_path / "s", []
+
+    def fake_setup(ws, campaign, facts, hidden, seed, echo):
+        assert (hidden, seed) == (root / "hidden", root / "seed")
+        seen.append(seed.read_bytes() if seed.exists() else None)
+
+    monkeypatch.setattr(setup, "setup_judge", fake_setup)
+    assert _init_cli(tmp_path).exit_code == 0
+    assert root.stat().st_mode & 0o777 == 0o700 and (root / "seed").stat().st_mode & 0o777 == 0o600
+    # Resume keeps the seed.
+    assert _init_cli(tmp_path).exit_code == 0
+    assert len(seen[0]) == 64 and seen[1] == seen[0]
+    # A finished set gets no new seed.
+    (root / "hidden").mkdir()
+    (root / "hidden" / "done").write_text("")
+    (root / "seed").unlink()
+    assert _init_cli(tmp_path).exit_code == 0
+    assert seen[2] is None and not (root / "seed").exists()
+
+
+def test_init_refuses_foreign_secrets(tmp_path: Path, monkeypatch) -> None:
+    _stub_init_steps(monkeypatch)
+    (tmp_path / "s").mkdir()
+    (tmp_path / "s" / "other").write_text("theirs")
+    result = _init_cli(tmp_path)
+    assert result.exit_code == 1 and "is not empty; use a fresh secrets_dir" in result.output
+    assert result.output.count("Generating the hidden set...") == 1
+    assert [p.name for p in (tmp_path / "s").iterdir()] == ["other"]
+
+
+@pytest.mark.parametrize("shapes", [0, 4])
+def test_hidden_flag_follows_shapes(tmp_path: Path, monkeypatch, shapes: int) -> None:
+    from helia_core_tester.agent_loop import setup
+
+    make_baseline, cmds = setup.make_baseline, []
+    _stub_init_steps(monkeypatch)
+    monkeypatch.setattr(setup, "make_baseline", make_baseline)
+    monkeypatch.setattr(setup, "_run", lambda cmd, log, cwd=None: cmds.append(cmd))
+    monkeypatch.setattr(agent, "write_agent_files", lambda *a: None)
+    result = _init_cli(tmp_path, hidden_shapes=shapes)
+    assert result.exit_code == 0 and cmds
+    assert (tmp_path / "s").exists() == bool(shapes)
+    assert ("Generating the hidden set..." in result.output) == bool(shapes)
+    facts = Workspace(tmp_path / "ws").load()[1]
+    assert facts["ready"] is True and facts["toolchains"] == {"gcc": None}
+    for cmd in cmds:
+        assert cmd[-2:] == ["--hidden-set", str(tmp_path / "s" / "hidden")] if shapes else "--hidden-set" not in cmd
 
 
 # --- toolchains -------------------------------------------------------------------------
@@ -1171,11 +1273,11 @@ def test_baseline_rerecords_on_new_compiler(ws: Workspace, atfe_root: Path, monk
     ws.size_ref_of("atfe").write_text("{}")
     cmds, lines = [], []
     monkeypatch.setattr(setup, "_run", lambda cmd, log, cwd=None: cmds.append(cmd))
-    setup.make_baseline(ws, _campaign(toolchains=["gcc", "atfe"]), leg, lines.append)
+    setup.make_baseline(ws, _campaign(toolchains=["gcc", "atfe"]), leg, None, lines.append)
     assert not cmds
     manifest["build"]["toolchain"]["version"] = "21.0.0"
     (bundle / "session_manifest.json").write_text(json.dumps(manifest))
-    setup.make_baseline(ws, _campaign(toolchains=["gcc", "atfe"]), leg, lines.append)
+    setup.make_baseline(ws, _campaign(toolchains=["gcc", "atfe"]), leg, None, lines.append)
     cmd = cmds[0]
     assert cmd[cmd.index("--toolchain") + 1] == "atfe" and cmd[cmd.index("--placement") + 1] == "tcm"
     assert "re-recording" in lines[0] and not bundle.exists() and not ws.size_ref_of("atfe").exists()

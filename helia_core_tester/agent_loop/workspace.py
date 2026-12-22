@@ -1,8 +1,10 @@
-"""Workspace layout and saved campaign state."""
+"""Workspace layout, saved state and secrets."""
 
 from __future__ import annotations
 
 import json
+import os
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,11 @@ from .config import Campaign, from_json
 
 STATE_FILE = "campaign.json"
 LIB_REL = Path("_nsx/nsx_cmsis_nn/nsx/libnsx_cmsis_nn.a")
+SECRET_BYTES = 32
+
+
+class InitError(RuntimeError):
+    """A step of init failed."""
 
 
 @dataclass(frozen=True)
@@ -115,6 +122,29 @@ class Workspace:
         tmp = self.state.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.state)
+
+
+def claim_secrets(ws: Workspace, campaign: Campaign, facts: dict) -> None:
+    """Own an empty secrets_dir, or refuse."""
+    if facts.get("secrets_owner") == str(ws.root):
+        return
+    root = campaign.secrets_dir
+    if root.exists() and any(root.iterdir()):
+        raise InitError(f"{root} is not empty; use a fresh secrets_dir")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root.chmod(0o700)
+    # Recorded before any secret exists.
+    facts["secrets_owner"] = str(ws.root)
+    ws.save(campaign, facts)
+
+
+def make_seed(path: Path) -> None:
+    """Fresh private seed, unless one exists."""
+    # Resume reuses this campaign's seed.
+    if not path.is_file():
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            handle.write(secrets.token_hex(SECRET_BYTES))
 
 
 def kernel_lib(build_dir: Path) -> Path:

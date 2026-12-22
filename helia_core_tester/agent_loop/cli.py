@@ -8,7 +8,7 @@ from pathlib import Path
 import typer
 
 from .config import ConfigError, load_campaign
-from .workspace import Workspace
+from .workspace import InitError, Workspace, claim_secrets, make_seed
 
 agent_loop_app = typer.Typer(help="Run a kernel optimization agent campaign.", no_args_is_help=True)
 
@@ -35,12 +35,21 @@ def init_command(
 ) -> None:
     """Pin the tester, clone trees, record baselines, write agent files."""
     from .agent import write_agent_files
-    from .setup import InitError, init_workspace, read_start_patch
+    from .setup import prepare_workspace, read_start_patch, setup_judge
 
     ws = Workspace(workspace)
     try:
         campaign = load_campaign(config)
-        facts = init_workspace(ws, campaign, echo=typer.echo)
+        facts = prepare_workspace(ws, campaign, echo=typer.echo)
+        hidden = seed = None
+        if campaign.hidden_shapes:
+            typer.echo("Generating the hidden set...")
+            claim_secrets(ws, campaign, facts)
+            hidden, seed = ws.hidden_dir(campaign), ws.seed_file(campaign)
+            # A finished set gets no new seed.
+            if not (hidden / "done").is_file():
+                make_seed(seed)
+        setup_judge(ws, campaign, facts, hidden, seed, echo=typer.echo)
         write_agent_files(ws, campaign, read_start_patch(campaign))
         # Other commands require this.
         facts["ready"] = True
