@@ -90,7 +90,8 @@ def _saved(root: Path, **over) -> tuple[JudgeState, JudgeSpec, dict]:
     """A finished judge state on disk."""
     state, spec = JudgeState(root), parse_spec({**SPEC, "min_score": 1.5}, Path("/cfg"))
     facts = {"base_commit": "a" * 40, "tester": {"commit": COMMIT, "root": str(repo_root())},
-             "toolchains": {"gcc": {"name": "gcc", "version": "14.2.1"}}, "hidden": None, "ready": True, **over}
+             "toolchains": {"gcc": {"name": "gcc", "version": "14.2.1"}}, "ready": True,
+             "hidden": {"dir": "/h", "seed_commitment": "ab" * 32, "cases": 4}, **over}
     root.mkdir(exist_ok=True)
     state.save(spec, facts)
     return state, spec, facts
@@ -165,7 +166,8 @@ def test_bad_state_file(tmp_path: Path, raw: bytes | None, message: str) -> None
 @pytest.mark.parametrize("over", [
     {"toolchains": None}, {"toolchains": "gcc"}, {"toolchains": ["nope"]}, {"legs": [1]}, {"case_ids": {}},
     {"kernels_repo": None}, {"kernels_repo": 3}, {"name": 3}, {"repeats": "3"}, {"repeats": True}, {"repeats": None},
-    {"min_score": "1"}, {"evals": 3},
+    {"min_score": "1"}, {"evals": 3}, {"repeats": 0}, {"legs": ["nope"]}, {"legs": []}, {"board": "nope"},
+    {"op": "a b"}, {"kernels_repo": "nn"}, {"name": "Bad Name"}, {"hidden_shapes": -1},
 ])
 def test_damaged_spec_refused(tmp_path: Path, over: dict) -> None:
     state, spec, facts = _saved(tmp_path / "st")
@@ -173,6 +175,30 @@ def test_damaged_spec_refused(tmp_path: Path, over: dict) -> None:
     data["spec"].update(over)
     state.state.write_text(json.dumps(data))
     with pytest.raises(StateError, match="bad spec"):
+        load_ready(state.root)
+
+
+@pytest.mark.parametrize("over", [
+    {"toolchains": "gcc"}, {"toolchains": None}, {"toolchains": {}}, {"toolchains": {"gcc": "14.2"}},
+    {"base_commit": None}, {"base_commit": 3}, {"hidden": None}, {"hidden": "/h"}, {"hidden": {}},
+    {"hidden": {"dir": "/h", "seed_commitment": 3}},
+])
+def test_damaged_facts_refused(tmp_path: Path, monkeypatch, over: dict) -> None:
+    _saved(tmp_path / "st", **over)
+    _running(monkeypatch)
+    with pytest.raises(StateError, match="bad setup facts"):
+        load_ready(tmp_path / "st")
+
+
+def test_ready_without_hidden(tmp_path: Path, monkeypatch) -> None:
+    state, spec, facts = _saved(tmp_path / "st")
+    spec = dataclasses.replace(spec, hidden_shapes=0)
+    state.save(spec, {**facts, "hidden": None, "toolchains": {"gcc": None}})
+    _running(monkeypatch)
+    assert load_ready(state.root)[1] == spec
+    # A hidden set needs hidden shapes.
+    state.save(spec, facts)
+    with pytest.raises(StateError, match="bad setup facts"):
         load_ready(state.root)
 
 
@@ -209,6 +235,7 @@ def test_setup_judge_fits_both(tmp_path: Path, monkeypatch, driver: str) -> None
 
     monkeypatch.setattr(setup, "_run", fake_run)
     monkeypatch.setattr(setup, "recorded_toolchain", lambda out: compiler("atfe" if "atfe" in out.name else "gcc"))
+    monkeypatch.setattr(ToolchainSpec, "require", lambda self: None)
     monkeypatch.setattr(ToolchainSpec, "installed", lambda self: compiler(self.key))
     monkeypatch.setattr(setup, "kernel_lib", lambda build: build)
     monkeypatch.setattr(setup, "object_sizes", lambda lib: {lib.name: 1})

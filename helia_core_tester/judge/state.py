@@ -111,10 +111,8 @@ class JudgeState(JudgeDirs):
             raise StateError(f"{self.state} has an unsupported version")
         try:
             spec = JudgeSpec.from_json(data["spec"])
-            # Unknown toolchains fail here.
-            spec.runs
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
-            raise StateError(f"{self.state} has a bad spec") from exc
+            raise StateError(f"{self.state} has a bad spec: {exc}") from exc
         return spec, {k: v for k, v in data.items() if k not in ("schema", "schema_version", "spec")}
 
     def save(self, spec: JudgeSpec, facts: dict[str, Any]) -> None:
@@ -133,6 +131,19 @@ def check_tester(facts: dict[str, Any]) -> None:
         raise StateError(f"Tester is at {now['commit'][:12]}, not {str(saved.get('commit'))[:12]}")
 
 
+def _facts_ok(spec: JudgeSpec, facts: dict[str, Any]) -> bool:
+    """Every fact a finished setup records."""
+    compilers, hidden = facts.get("toolchains"), facts.get("hidden")
+    if not isinstance(facts.get("base_commit"), str) or not isinstance(compilers, dict):
+        return False
+    # Null means the compiler was unknown.
+    if set(compilers) != set(spec.toolchains) or not all(c is None or isinstance(c, dict) for c in compilers.values()):
+        return False
+    if not spec.hidden_shapes:
+        return hidden is None
+    return isinstance(hidden, dict) and all(isinstance(hidden.get(k), str) for k in ("dir", "seed_commitment"))
+
+
 def load_ready(root: Path) -> tuple[JudgeState, JudgeSpec, dict[str, Any]]:
     """State, spec and facts of a finished setup."""
     state = JudgeState(root)
@@ -140,4 +151,6 @@ def load_ready(root: Path) -> tuple[JudgeState, JudgeSpec, dict[str, Any]]:
     if facts.get("ready") is not True:
         raise StateError(f"Judge setup of {root} is not done")
     check_tester(facts)
+    if not _facts_ok(spec, facts):
+        raise StateError(f"{state.state} has bad setup facts")
     return state, spec, facts
