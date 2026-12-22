@@ -28,7 +28,7 @@ from helia_core_tester.hardware.candidate_eval import BASELINE_FILE, EXIT_ERROR,
 from helia_core_tester.hardware.errors import RunRefused
 from helia_core_tester.hardware.hardware_pipeline import hidden_record
 from helia_core_tester.hardware.harness_lock import tester_state
-from helia_core_tester.hardware.score import EXIT_REFUSED, load_bundle
+from helia_core_tester.hardware.score import EXIT_REFUSED, kernel_commit, load_bundle, load_scoring, score_bundles
 
 from .spec import ConfigError, JudgeSpec, load_spec
 from .state import JudgeState, StateError, _facts_ok, _is_hex, check_tester, clean_commit
@@ -76,6 +76,10 @@ class Setup:
         }
 
 
+# What reading a damaged bundle raises.
+BAD_BUNDLE = (AttributeError, KeyError, OSError, TypeError, ValueError, csv.Error, typer.BadParameter)
+
+
 def hidden_measured(bundle: Path) -> int:
     """Hidden cases in a complete session bundle."""
     loaded = load_bundle(bundle)
@@ -93,7 +97,7 @@ def baseline_hidden(out: Path) -> list[int]:
     """Hidden cases per session; empty if damaged."""
     try:
         return [hidden_measured(out / "bundles" / session) for session in read_baseline(out)["sessions"]]
-    except (AttributeError, KeyError, OSError, TypeError, ValueError, csv.Error):
+    except BAD_BUNDLE:
         return []
 
 
@@ -279,10 +283,26 @@ def renew_hidden(run: Setup) -> None:
     run.state.save(run.spec, run.facts)
 
 
-def usable_baseline(run: Setup, out: Path) -> bool:
+def can_score(run: Setup, out: Path, placement: str) -> bool:
+    """Whether evals can score against this baseline."""
+    try:
+        bundles = [load_bundle(out / "bundles" / session) for session in read_baseline(out)["sessions"]]
+        # Against itself, only bad records fail.
+        report = score_bundles(bundles, bundles[:1], load_scoring(run.spec.board))
+        kinds = {failure["kind"] for failure in report["failures"]}
+        commits = {kernel_commit(bundle) for bundle in bundles}
+    except (*BAD_BUNDLE, IndexError):
+        return False
+    return (not kinds & {"not_comparable", "missing_case", "input_digest"} and commits == {run.facts["base_commit"]}
+            and (report["board"], report["placement"]) == (run.spec.board, placement))
+
+
+def usable_baseline(run: Setup, out: Path, placement: str) -> bool:
     """Whole, on this base and hidden set."""
     base, cases = run.facts["base_commit"], run.facts["hidden"]["cases"] if run.hidden else 0
     if set(baseline_hidden(out)) != {cases} or read_baseline(out)["base_commit"] != base:
+        return False
+    if not can_score(run, out, placement):
         return False
     try:
         # Evals clone this copy of the kernels.
@@ -296,7 +316,7 @@ def drop_broken(run: Setup) -> bool:
     """Delete unusable records; True if any."""
     state, broken = run.state, False
     for leg in run.spec.runs:
-        if not usable_baseline(run, state.baseline(leg.name)):
+        if not usable_baseline(run, state.baseline(leg.name), leg.placement):
             broken = True
             (state.baseline(leg.name) / BASELINE_FILE).unlink(missing_ok=True)
             # Sizes must match the new baseline's compiler.

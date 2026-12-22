@@ -104,6 +104,7 @@ class Bench:
                 (case / "descriptor.yaml").write_text("")
         if "baseline" in cmd:
             out = Path(cmd[cmd.index("--out") + 1])
+            base = _git(self.state / "base", "rev-parse", "HEAD")
             for session in ("s0", "s1"):
                 bundle = out / "bundles" / session
                 bundle.mkdir(parents=True)
@@ -114,8 +115,10 @@ class Bench:
                 (bundle / "cases.json").write_text(json.dumps([{"case_id": c, "input_digest": "d"} for c, _ in rows]))
                 (bundle / "session_summary.json").write_text(json.dumps({"case_count": len(rows), "selection": {
                     "hidden_set": {"seed_commitment": "", "cases": hidden}} if hidden else {}}))
-                (bundle / "session_manifest.json").write_text(json.dumps({"build": {"toolchain": GCC}}))
-            base, copy = _git(self.state / "base", "rev-parse", "HEAD"), out / "kernels.git"
+                (bundle / "session_manifest.json").write_text(json.dumps({
+                    "target": {"board": "apollo330mP_evb", "placement": {"name": cmd[cmd.index("--placement") + 1]}},
+                    "build": {"toolchain": GCC, "kernels": {"commit": base}}}))
+            copy = out / "kernels.git"
             _git(self.tmp, "init", "-q", "--bare", str(copy))
             _git(copy, "fetch", "-q", "--depth", "1", f"file://{self.state}/base", f"{base}:refs/heads/base")
             (out / "baseline.json").write_text(json.dumps({
@@ -502,6 +505,21 @@ def test_damaged_bundle_is_redone(bench: Bench, name: str, cut: str) -> None:
     path.write_text(good[:{"all": 0, "half": len(good) // 2, "last": -1}[cut]])
     assert bench.setup()["status"] == "ready"
     assert bench.steps == ["baseline-tcm.log", "size-ref.log"] and path.read_text() == good
+
+
+@pytest.mark.parametrize("text", [
+    "{}", "[]", "null", '{"target": {}}',
+    '{"target": {"board": "apollo330mP_evb", "placement": {"name": "tcm"}}}',
+    '{"target": {"board": "apollo330mP_evb", "placement": {"name": "mram"}}, "build": {"kernels": {"commit": "BASE"}}}',
+    '{"target": {"board": "apollo330mP_evb", "placement": {"name": "tcm"}}, "build": {"kernels": {"commit": "other"}}}',
+])
+def test_unscorable_manifest_is_redone(bench: Bench, text: str) -> None:
+    bench.setup()
+    # Every repeat alike, so none disagree.
+    for path in bench.state.glob("baselines/tcm/bundles/*/session_manifest.json"):
+        path.write_text(text.replace("BASE", bench.base))
+    assert bench.setup()["status"] == "ready"
+    assert bench.steps == ["baseline-tcm.log", "size-ref.log"]
 
 
 def test_all_damaged_at_once(bench: Bench) -> None:
