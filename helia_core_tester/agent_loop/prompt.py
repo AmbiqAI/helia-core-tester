@@ -16,7 +16,7 @@ from helia_core_tester.hardware.pmu_explain import classify_route, load_ceilings
 from helia_core_tester.hardware.score import load_bundle
 
 from .config import Campaign
-from .ledger import gate_leg
+from .legs import gate_leg
 
 TEMPLATE = Path(__file__).with_name("prompt.md.j2")
 LEG_TEXT = {

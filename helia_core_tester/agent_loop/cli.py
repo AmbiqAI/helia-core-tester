@@ -65,7 +65,7 @@ def validate_command(
 @agent_loop_app.command("submit")
 def submit_command(workspace: Path = WS_OPT) -> None:
     """Judge the agent tree on the board (agent wrapper)."""
-    from .judge import submit
+    from .loop import submit
 
     raise typer.Exit(submit(_ws(workspace)))
 
@@ -75,7 +75,9 @@ def check_command(workspace: Path = WS_OPT) -> None:
     """Rules, build and size, no board (agent wrapper)."""
     from .judge import check
 
-    raise typer.Exit(check(_ws(workspace)))
+    view = check(_ws(workspace))
+    typer.echo(json.dumps({"result": view["result"], "evals_used": 0, **view}, indent=1))
+    raise typer.Exit(0 if view["result"] == "ok" else 1)
 
 
 @agent_loop_app.command("disasm")

@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .config import Campaign
-from .ledger import Ledger, passing_evals, phase_text, skipped
+from .ledger import Ledger, passing_evals, phase_text
+from .legs import skipped
 from .workspace import Workspace
 
 TOOLS = "Read,Edit,Write,Glob,Grep,Bash"
