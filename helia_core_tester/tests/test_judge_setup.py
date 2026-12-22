@@ -457,6 +457,56 @@ def test_half_written_record_is_redone(bench: Bench, path: str, steps: list[str]
     assert out["extras"]["baselines"]["tcm"] == {"sessions": 2} and json.loads((bench.state / path).read_text())
 
 
+@pytest.mark.parametrize("lost", ["descriptor.yaml", "summary.json"])
+def test_emptied_hidden_set_is_redone(bench: Bench, lost: str) -> None:
+    bench.setup()
+    for path in bench.hidden.rglob(lost):
+        path.unlink()
+    out = bench.setup()
+    assert out["extras"]["hidden"]["cases"] == 4 and bench.steps == ["hidden.log"]
+
+
+def test_empty_hidden_set_is_not_ready(bench: Bench, monkeypatch) -> None:
+    monkeypatch.setattr(judge_cli, "count_hidden", lambda run: 0)
+    out = bench.setup()
+    assert out["status"] == "error" and out["extras"]["hidden"]["cases"] is None
+
+
+@pytest.mark.parametrize("dry", [[], ["--dry-run"]])
+@pytest.mark.parametrize("name", ["judge.tmp", "judge.json", ".setup.lock", "logs/hidden.log", "baselines/tcm"])
+def test_linked_records_are_refused(bench: Bench, dry: list[str], name: str) -> None:
+    target = bench.tmp / "precious"
+    target.write_text("keep")
+    link = bench.state / name
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+    out = bench.setup(*dry)
+    assert out["status"] == "refused" and out["reason"].endswith("holds a link")
+    assert target.read_text() == "keep" and not bench.steps
+
+
+def test_state_save_ignores_links(tmp_path: Path) -> None:
+    (tmp_path / "precious").write_text("keep")
+    (tmp_path / "judge.tmp").symlink_to(tmp_path / "precious")
+    judge_state.write_state(tmp_path / "judge.json", {"a": 1})
+    assert (tmp_path / "precious").read_text() == "keep"
+    assert json.loads((tmp_path / "judge.json").read_text()) == {"a": 1} and not (tmp_path / "judge.tmp").exists()
+
+
+def test_seed_through_hidden_link_refused(bench: Bench) -> None:
+    bench.fail = "hidden.log"
+    bench.setup()
+    outside = bench.tmp / "outside"
+    outside.mkdir()
+    (outside / "seed").write_text(SEED)
+    (bench.hidden / "link").symlink_to(outside)
+    (bench.tmp / "way").symlink_to(bench.hidden / "link")
+    before = _tree(bench.tmp)
+    out = bench.call([*bench.args(), "--seed-file", str(bench.tmp / "way" / "seed")])
+    assert (out["status"], out["reason"]) == ("refused", "Seed file must sit outside the hidden folder")
+    assert _tree(bench.tmp) == before
+
+
 def test_missing_bundle_is_redone(bench: Bench) -> None:
     bench.setup()
     (bench.state / "baselines/mram/bundles/s1/cases.json").unlink()

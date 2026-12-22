@@ -117,12 +117,18 @@ def check_folders(run: Setup) -> None:
         for name in ("Hidden folder", "Seed file"):
             for place in path_places(run.given[name]):
                 check_secret_path(name, place, run.state, run.spec)
+                if name == "Seed file" and _inside(place, run.hidden):
+                    raise ConfigError("Seed file must sit outside the hidden folder")
         check_seed_path(run.hidden, run.seed)
 
 
 def saved_facts(run: Setup) -> Optional[dict[str, Any]]:
     """Facts to resume; None starts fresh."""
     root = run.state.root
+    # Setup would write through a link.
+    for folder in (root, root / "baselines", run.state.logs):
+        if folder.is_dir() and any(path.is_symlink() for path in folder.iterdir()):
+            raise StateError(f"{folder} holds a link")
     if run.state.state.is_file():
         spec, facts = run.state.load()
         if spec != run.spec:
@@ -189,9 +195,20 @@ def usable_sizes(ref: Path) -> bool:
     return isinstance(sizes, dict) and bool(sizes) and all(type(size) is int for size in sizes.values())
 
 
+def count_hidden(run: Setup) -> int:
+    """Generated cases; 0 if the set is unusable."""
+    try:
+        return hidden_record(run.hidden, resolve_board(run.spec.board).cpu)["cases"]
+    except (RunRefused, ValueError):
+        return 0
+
+
 def drop_broken(run: Setup) -> bool:
     """Delete unusable records; True if any."""
     state, broken = run.state, False
+    if run.hidden is not None and not count_hidden(run):
+        broken = True
+        (run.hidden / "done").unlink(missing_ok=True)
     for leg in run.spec.runs:
         if count_sessions(state.baseline(leg.name)) is None:
             broken = True
@@ -213,14 +230,14 @@ def record_state(run: Setup) -> None:
     drop_broken(run)
     setup_judge(state, spec, facts, run.hidden, run.seed, lambda text: typer.echo(text, err=True),
                 reason_prefix="judge")
+    if drop_broken(run):
+        raise StateError("A hidden set, baseline or size reference is unusable")
     if run.hidden is not None:
         # Generation can drop some sampled cases.
         record = hidden_record(run.hidden, resolve_board(spec.board).cpu)
         if record["seed_commitment"] != facts["hidden"]["seed_commitment"]:
             raise StateError("Hidden set came from another seed")
         facts["hidden"]["cases"] = record["cases"]
-    if drop_broken(run):
-        raise StateError("A baseline or size reference is unusable")
     # What load_ready will ask for.
     check_tester(facts)
     if not _facts_ok(spec, facts):

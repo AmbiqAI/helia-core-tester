@@ -84,7 +84,10 @@ def uv_tester(root: Path) -> list[str]:
 def write_state(path: Path, data: dict[str, Any]) -> None:
     """Replace a state file in one step."""
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.unlink(missing_ok=True)
+    # "x" never writes through a link.
+    with tmp.open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(data, indent=2) + "\n")
     tmp.replace(path)
 
 
