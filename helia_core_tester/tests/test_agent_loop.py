@@ -219,7 +219,7 @@ class FakeBoard:
         return subprocess.CompletedProcess(cmd, 0 if out else 1, stdout=text)
 
 
-def _ok_check(ws, campaign, base, area, deadline=None):
+def _ok_check(ws, campaign, base, candidate, area, deadline=None):
     return True, {"check": {"ok": True}, "build": "ok", "code_size": {"delta_bytes": 64}}
 
 
@@ -318,6 +318,7 @@ def test_run_bounded_kills_on_deadline() -> None:
         judge.run_bounded(["sh", "-c", "sleep 30 & sleep 30"], time.monotonic() + 0.5)
     assert time.monotonic() - start < 5
     assert judge.run_bounded(["sh", "-c", "echo hi"], time.monotonic() + 5).stdout == "hi\n"
+    assert judge.run_bounded(["pwd"], time.monotonic() + 5, cwd=Path("/")).stdout == "/\n"
 
 
 def test_run_check_times_out(ws: Workspace, monkeypatch) -> None:
@@ -327,7 +328,7 @@ def test_run_check_times_out(ws: Workspace, monkeypatch) -> None:
         raise judge.OutOfTime
 
     monkeypatch.setattr(judge, "_check_steps", slow)
-    ok, out = judge.run_check(ws, campaign, "b" * 40, ws.check_dir, deadline=0.0)
+    ok, out = judge.run_check(ws, campaign, "b" * 40, ws.agent, ws.check_dir, deadline=0.0)
     assert not ok and "timed out" in out["check"]["error"]
 
 
@@ -342,7 +343,7 @@ def test_submit_respects_deadline(ws: Workspace, capsys, monkeypatch) -> None:
 
 
 def test_submit_precheck_is_free(ws: Workspace, capsys) -> None:
-    def bad(ws, campaign, base, area, deadline=None):
+    def bad(ws, campaign, base, candidate, area, deadline=None):
         return False, {"check": {"ok": True}, "build": {"ok": False, "errors": ["a.c:1: error: x"]}}
 
     board = FakeBoard([])
@@ -529,6 +530,39 @@ def test_tree_diff_round_trips(ws: Workspace, tmp_path: Path) -> None:
     (copy / "Source" / "a.c").write_text("int a;\n")
     judge.apply_patch(copy, diff)
     assert (copy / "Source" / "a.c").read_text() == "int a = 1;\n"
+
+
+def test_tree_diff_follows_no_link(ws: Workspace, tmp_path: Path) -> None:
+    (tmp_path / "seed").write_text("s3cret\n")
+    source, base = ws.submit_dir / "tree" / "Source", ws.base / "Source"
+    plain = judge.tree_diff(ws, ws.submit_dir / "tree")
+    # The header matches a plain diff's.
+    want = subprocess.run(["diff", "-ruN", "base/Source", "submit/tree/Source"], cwd=ws.root, capture_output=True).stdout
+    assert plain == want and plain.startswith(b"diff -ruN base/Source/a.c submit/tree/Source/a.c\n")
+    (source / "new.c").symlink_to(tmp_path / "seed")
+    assert judge.tree_diff(ws, ws.submit_dir / "tree") == plain
+    # A linked file or tree stays closed too.
+    (base / "b.c").write_text("int b;\n")
+    (source / "b.c").symlink_to(tmp_path / "seed")
+    diff = judge.tree_diff(ws, ws.submit_dir / "tree")
+    assert b"s3cret" not in diff and plain in diff
+    shutil.rmtree(source)
+    source.symlink_to(tmp_path)
+    assert b"s3cret" not in judge.tree_diff(ws, ws.submit_dir / "tree")
+
+
+def test_disasm_prints_exact_text(ws: Workspace, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(judge, "DISASM_LINES", 2)
+    monkeypatch.setattr(judge, "run_binutil", lambda tool, args: "0 <arm_fn>:\n a\n b\n\n1 <arm_two>:\n c\n")
+    assert judge.disasm(ws, "arm_fn") == 2 and capsys.readouterr().out == "no build yet: run check first\n"
+    monkeypatch.setattr(judge, "kernel_lib", lambda build: build)
+    for name, code, text in (
+        ("arm_fn", 0, "0 <arm_fn>:\n a\n... truncated: 3 lines total\n"),
+        ("arm_two", 0, "1 <arm_two>:\n c\n"),
+        ("arm_no", 1, "function arm_no not found in the kernel library\n"),
+        ("", 2, "usage: disasm <function_name> [--toolchain gcc]   (run check first)\n"),
+    ):
+        assert judge.disasm(ws, name) == code and capsys.readouterr().out == text
 
 
 def test_size_delta() -> None:
@@ -1165,7 +1199,7 @@ def _two_toolchains(ws: Workspace) -> None:
     _replace(ws, toolchains=("gcc", "atfe"))
 
 
-def _keyed_check(ws, campaign, base, area, deadline=None):
+def _keyed_check(ws, campaign, base, candidate, area, deadline=None):
     return True, {"check": {"ok": True}, "build": {"gcc": "ok", "atfe": "ok"},
                   "code_size": {"gcc": {"delta_bytes": 64}, "atfe": {"delta_bytes": 48}}}
 
