@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 import typer
 
-from helia_core_tester import __version__
+from helia_core_tester.agent_loop.judge import disasm_text, run_check
 from helia_core_tester.agent_loop.legs import LockBusy, file_lock
 from helia_core_tester.agent_loop.setup import (
     OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree,
@@ -30,12 +30,16 @@ from helia_core_tester.hardware.harness_lock import tester_state
 from helia_core_tester.hardware.score import EXIT_REFUSED
 
 from .spec import ConfigError, JudgeSpec, Leg, load_spec
-from .state import JudgeState, StateError, _facts_ok, _is_hex, check_tester, clean_commit
+from .state import JudgeState, StateError, _facts_ok, _is_hex, check_tester, clean_commit, load_ready
+from .verdict import check_result, judge_identity, short_reason
 
 judge_app = typer.Typer(help="Judge kernels against a recorded baseline.", no_args_is_help=True)
 
 EXIT = {"ready": 0, "invalid": 2, "refused": EXIT_REFUSED, "error": EXIT_ERROR}
 LOCK_FILE = ".setup.lock"
+# Marks a folder judge check made.
+CHECK_FILE = ".judge-check"
+CHECK_DEADLINE_S = 540
 # A stopped first save leaves only these.
 LEFTOVERS = {LOCK_FILE, "judge.tmp"}
 HIDDEN_EXISTS = "Hidden folder already exists; use a new one"
@@ -65,7 +69,7 @@ class Setup:
             baselines = {leg: count_sessions(self, self.state.baseline(leg)) for leg in self.spec.leg_names}
         return {
             "schema": "judge-setup", "schema_version": 1, "status": self.status, "reason": reason,
-            "judge": {"name": "hct-kernel", "version": __version__, "commit": self.commit},
+            "judge": judge_identity(self.commit),
             "state": str(self.state.root) if self.state else None,
             "extras": {
                 "dry_run": self.dry_run, "base_commit": self.facts.get("base_commit"),
@@ -353,6 +357,13 @@ def run_setup(run: Setup, spec: Optional[Path], state: Optional[Path], hidden: O
         record_state(run)
 
 
+def crash_reason(exc: Exception) -> str:
+    """Error type only; frames go to stderr."""
+    # Its message could hold a secret.
+    typer.echo("".join(traceback.format_tb(exc.__traceback__)), err=True)
+    return f"Unexpected {type(exc).__name__}"
+
+
 @judge_app.command("setup")
 def setup_command(
     spec: Optional[Path] = typer.Option(None, "--spec", help="Judge spec YAML."),
@@ -373,8 +384,82 @@ def setup_command(
     except OSError as exc:
         reason = error_text(run, exc)
     except Exception as exc:
-        # Its message could hold a secret.
-        run.status, reason = "error", f"Unexpected {type(exc).__name__}"
-        typer.echo("".join(traceback.format_tb(exc.__traceback__)), err=True)
+        run.status, reason = "error", crash_reason(exc)
     typer.echo(json.dumps(run.report(reason), indent=2))
     raise typer.Exit(EXIT[run.status])
+
+
+def check_places(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, out: Path) -> None:
+    """Refuse folders that overlap."""
+    private = {"the state folder": state.root}
+    if facts["hidden"]:
+        private["the hidden folder"] = Path(facts["hidden"]["dir"]).resolve()
+    for name, folder in private.items():
+        if any(_inside(place, folder) for place in path_places(candidate.absolute())):
+            raise typer.BadParameter(f"Must sit outside {name}", param_hint="--candidate")
+    others = {**private, "the candidate": candidate, "the tester": repo_root(), "the kernels repo": spec.kernels_repo}
+    for name, folder in others.items():
+        real = folder.resolve()
+        for place in path_places(out.absolute()):
+            if _inside(place, real) or _inside(real, place):
+                raise typer.BadParameter(f"Must not overlap {name}", param_hint="--out")
+
+
+def claim_out(out: Path, create: bool) -> None:
+    """Take a new, empty or earlier folder."""
+    try:
+        if out.exists() and any(out.iterdir()) and not (out / CHECK_FILE).is_file():
+            raise typer.BadParameter("Folder holds files judge check did not make", param_hint="--out")
+        if create:
+            out.mkdir(mode=0o700, parents=True, exist_ok=True)
+            out.chmod(0o700)
+            (out / CHECK_FILE).touch()
+    except OSError as exc:
+        raise typer.BadParameter(f"Cannot use the folder: {exc.strerror}", param_hint="--out") from None
+
+
+@judge_app.command("check")
+def check_command(
+    state: Path = typer.Option(..., "--state", exists=True, file_okay=False, help="Finished judge state folder."),
+    candidate: Path = typer.Option(..., "--candidate", exists=True, file_okay=False, help="Kernels tree to check."),
+    out: Path = typer.Option(..., "--out", file_okay=False, help="New folder, or an earlier check's."),
+    disasm: Optional[str] = typer.Option(None, "--disasm", help="Show this function from the last check."),
+    toolchain: Optional[str] = typer.Option(None, "--toolchain", help="Build to disassemble (default: first)."),
+) -> None:
+    """Check, build and size a candidate, without a board."""
+    if toolchain is not None and disasm is None:
+        raise typer.BadParameter("Needs --disasm", param_hint="--toolchain")
+    deadline = time.monotonic() + CHECK_DEADLINE_S
+    commit, stage, reason, extras, code = None, "setup", None, {}, 0
+    try:
+        commit = tester_state(repo_root())["commit"]
+        paths, spec, facts = load_ready(state.resolve())
+        stage = "check" if disasm is None else "disasm"
+        check_places(paths, spec, facts, candidate, out)
+        area = out.resolve()
+        claim_out(area, create=disasm is None)
+        if disasm is None:
+            with file_lock(area / CHECK_FILE, deadline):
+                ok, extras = run_check(paths, spec, facts["base_commit"], candidate.resolve(), area, deadline)
+            if not ok:
+                result = check_result(extras, spec)
+                stage, reason, code = result["stage"], result["reason"], 1
+        else:
+            code, text = disasm_text(spec, area, disasm, toolchain or "")
+            if code:
+                reason = text
+            else:
+                extras = {"disasm": text}
+    except typer.BadParameter:
+        raise
+    except StateError as exc:
+        reason, code = short_reason(str(exc)), EXIT_REFUSED
+    except LockBusy:
+        reason, code = "Another check is using this folder", 1
+    except Exception as exc:
+        reason, code = crash_reason(exc), EXIT_ERROR
+    typer.echo(json.dumps({
+        "schema": "judge-check", "schema_version": 1, "ok": code == 0, "stage": stage if code else None,
+        "reason": reason, "judge": judge_identity(commit), "extras": extras,
+    }, indent=2))
+    raise typer.Exit(code)

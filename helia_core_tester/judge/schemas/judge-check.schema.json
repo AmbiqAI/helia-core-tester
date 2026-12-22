@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "judge check output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "ok", "stage", "reason", "judge", "extras"],
+  "properties": {
+    "schema": {"const": "judge-check"},
+    "schema_version": {"const": 1},
+    "ok": {"type": "boolean"},
+    "stage": {"enum": ["setup", "check", "build", "disasm", null]},
+    "reason": {"type": ["string", "null"], "minLength": 1},
+    "judge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "commit"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "minLength": 1},
+        "commit": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"}
+      }
+    },
+    "extras": {"type": "object"}
+  },
+  "if": {"properties": {"ok": {"const": true}}},
+  "then": {"properties": {"stage": {"type": "null"}, "reason": {"type": "null"}}},
+  "else": {"properties": {"stage": {"type": "string"}, "reason": {"type": "string"}}}
+}
