@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -15,14 +16,14 @@ import typer
 from helia_core_tester import __version__
 from helia_core_tester.agent_loop.legs import LockBusy, file_lock
 from helia_core_tester.agent_loop.setup import (
-    _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree,
+    OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree,
 )
 from helia_core_tester.agent_loop.workspace import InitError
 from helia_core_tester.generation.random_shapes import seed_commitment
 from helia_core_tester.hardware.boards import repo_root, resolve_board
-from helia_core_tester.hardware.candidate_eval import EXIT_ERROR, read_baseline
+from helia_core_tester.hardware.candidate_eval import BASELINE_FILE, EXIT_ERROR, read_baseline
 from helia_core_tester.hardware.errors import RunRefused
-from helia_core_tester.hardware.hardware_pipeline import hidden_summary
+from helia_core_tester.hardware.hardware_pipeline import hidden_record
 from helia_core_tester.hardware.harness_lock import tester_state
 from helia_core_tester.hardware.score import EXIT_REFUSED
 
@@ -36,6 +37,7 @@ LOCK_FILE = ".setup.lock"
 # A stopped first save leaves only these.
 LEFTOVERS = {LOCK_FILE, "judge.tmp"}
 HIDDEN_EXISTS = "Hidden folder already exists; use a new one"
+HIDDEN_TAKEN = "Hidden folder is not this state's"
 
 
 @dataclass
@@ -46,6 +48,8 @@ class Setup:
     state: Optional[JudgeState] = None
     hidden: Optional[Path] = None
     seed: Optional[Path] = None
+    # As given, links kept.
+    given: dict[str, Path] = field(default_factory=dict)
     # What a failure now would mean.
     status: str = "invalid"
     commit: Optional[str] = None
@@ -88,17 +92,31 @@ def check_flags(run: Setup) -> None:
         raise ConfigError("--hidden-dir and --seed-file need hidden_shapes above 0")
 
 
+def path_places(path: Path, seen: Optional[set[Path]] = None) -> set[Path]:
+    """The target, and where each link sits."""
+    seen = set() if seen is None else seen
+    for part in (path, *path.parents):
+        place = part.parent.resolve() / part.name
+        if part.is_symlink() and place not in seen:
+            seen.add(place)
+            # A link can lead to more links.
+            path_places(part.parent / os.readlink(part), seen)
+    return seen | {path.resolve()}
+
+
 def check_folders(run: Setup) -> None:
     """State, secrets and repos sit apart."""
-    root = run.state.root
-    for repo in (run.spec.kernels_repo, repo_root()):
-        if _inside(root, repo.resolve()) or _inside(repo.resolve(), root):
-            raise ConfigError(f"State folder must sit outside {repo}")
+    for place in path_places(run.given["State folder"]):
+        for repo in (run.spec.kernels_repo, repo_root()):
+            if _inside(place, repo.resolve()) or _inside(repo.resolve(), place):
+                raise ConfigError(f"State folder must sit outside {repo}")
+        # The hidden check covers the root itself.
+        if run.hidden is not None and place != run.state.root and _inside(place, run.hidden):
+            raise ConfigError("State folder must sit outside the hidden folder")
     if run.hidden is not None:
-        check_secret_path("Hidden folder", run.hidden, run.state, run.spec)
-        # Both the link and its target.
-        for seed in (run.seed.resolve(), run.seed.parent.resolve() / run.seed.name):
-            check_secret_path("Seed file", seed, run.state, run.spec)
+        for name in ("Hidden folder", "Seed file"):
+            for place in path_places(run.given[name]):
+                check_secret_path(name, place, run.state, run.spec)
         check_seed_path(run.hidden, run.seed)
 
 
@@ -131,6 +149,8 @@ def plan_facts(run: Setup) -> dict[str, Any]:
         old, base = saved.get("hidden"), saved.get("base_commit")
         if ({**old, "cases": None} if isinstance(old, dict) else old) != hidden:
             raise StateError("State uses another hidden folder or seed")
+        if run.hidden is not None and run.hidden.exists() and not owns_hidden(run):
+            raise StateError(HIDDEN_TAKEN)
     if not _is_hex(base, 40):
         raise StateError("Base commit is not a full SHA")
     if run.dry_run and saved is not None and _facts_ok(run.spec, saved):
@@ -141,27 +161,66 @@ def plan_facts(run: Setup) -> dict[str, Any]:
             "created_at": created}
 
 
-def claim_hidden(run: Setup) -> None:
+def owns_hidden(run: Setup) -> bool:
+    """The owner file names this state."""
+    try:
+        return (run.hidden / OWNER_FILE).read_text(encoding="utf-8") == str(run.state.root)
+    except (OSError, ValueError):
+        return False
+
+
+def claim_hidden(run: Setup) -> bool:
     """Create the hidden folder, or own it."""
     try:
         run.hidden.mkdir(mode=0o700, parents=True)
     except FileExistsError:
-        # Only a saved state owns it.
-        if not run.state.state.is_file():
-            raise StateError(HIDDEN_EXISTS) from None
+        if run.state.state.is_file() and owns_hidden(run):
+            return False
+        raise StateError(HIDDEN_EXISTS) from None
+    return True
+
+
+def usable_sizes(ref: Path) -> bool:
+    """A size reference that reads back."""
+    try:
+        sizes = json.loads(ref.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(sizes, dict) and bool(sizes) and all(type(size) is int for size in sizes.values())
+
+
+def drop_broken(run: Setup) -> bool:
+    """Delete unusable records; True if any."""
+    state, broken = run.state, False
+    for leg in run.spec.runs:
+        if count_sessions(state.baseline(leg.name)) is None:
+            broken = True
+            (state.baseline(leg.name) / BASELINE_FILE).unlink(missing_ok=True)
+            # Sizes must match the new baseline's compiler.
+            state.size_ref_of(leg.toolchain).unlink(missing_ok=True)
+    for toolchain in run.spec.toolchains:
+        if not usable_sizes(state.size_ref_of(toolchain)):
+            broken = True
+            state.size_ref_of(toolchain).unlink(missing_ok=True)
+    return broken
 
 
 def record_state(run: Setup) -> None:
     """Do the missing steps, then mark ready."""
     state, spec, facts = run.state, run.spec, run.facts
     shallow_tree(spec.kernels_repo, facts["base_commit"], state.base)
+    # A stopped run can leave half a file.
+    drop_broken(run)
     setup_judge(state, spec, facts, run.hidden, run.seed, lambda text: typer.echo(text, err=True),
                 reason_prefix="judge")
     if run.hidden is not None:
-        summary = hidden_summary(run.hidden, resolve_board(spec.board).cpu)
-        if summary["seed_commitment"] != facts["hidden"]["seed_commitment"]:
+        # Generation can drop some sampled cases.
+        record = hidden_record(run.hidden, resolve_board(spec.board).cpu)
+        if record["seed_commitment"] != facts["hidden"]["seed_commitment"]:
             raise StateError("Hidden set came from another seed")
-        facts["hidden"]["cases"] = summary.get("cases")
+        facts["hidden"]["cases"] = record["cases"]
+    if drop_broken(run):
+        raise StateError("A baseline or size reference is unusable")
     # What load_ready will ask for.
     check_tester(facts)
     if not _facts_ok(spec, facts):
@@ -176,6 +235,8 @@ def run_setup(run: Setup, spec: Optional[Path], state: Optional[Path], hidden: O
     run.state = JudgeState(state.resolve()) if state else None
     # Resolving the seed would hide links.
     run.hidden, run.seed = hidden and hidden.resolve(), seed and seed.absolute()
+    given = {"State folder": state, "Hidden folder": hidden, "Seed file": seed}
+    run.given = {name: path.absolute() for name, path in given.items() if path}
     run.commit = tester_state(repo_root())["commit"]
     if spec is None:
         raise ConfigError("--spec is required")
@@ -194,15 +255,16 @@ def run_setup(run: Setup, spec: Optional[Path], state: Optional[Path], hidden: O
     with file_lock(root / LOCK_FILE, time.monotonic()):
         # Another setup may have just finished.
         run.facts = plan_facts(run)
-        fresh = not run.state.state.is_file()
-        if run.hidden is not None:
-            claim_hidden(run)
+        claimed = run.hidden is not None and claim_hidden(run)
         run.status = "error"
         try:
+            if claimed:
+                (run.hidden / OWNER_FILE).write_text(str(root), encoding="utf-8")
             run.state.save(run.spec, run.facts)
         except OSError:
-            if fresh and run.hidden is not None:
-                # Unrecorded, so a rerun would refuse.
+            if claimed:
+                # A rerun would refuse a leftover claim.
+                (run.hidden / OWNER_FILE).unlink(missing_ok=True)
                 run.hidden.rmdir()
             raise
         record_state(run)

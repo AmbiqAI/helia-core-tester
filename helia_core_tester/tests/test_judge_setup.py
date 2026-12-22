@@ -20,6 +20,7 @@ from helia_core_tester.agent_loop import setup
 from helia_core_tester.agent_loop.legs import file_lock
 from helia_core_tester.agent_loop.workspace import InitError
 from helia_core_tester.cli import app
+from helia_core_tester.core.path_layout import generated_tests_dir
 from helia_core_tester.generation.random_shapes import hidden_root, hidden_secret, seed_commitment
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.candidate_eval import RunSpec
@@ -87,12 +88,17 @@ class Bench:
         if "generate" in cmd:
             hidden = Path(cmd[cmd.index("--hidden-dir") + 1])
             # Claimed, private and empty by now.
-            assert hidden.stat().st_mode & 0o777 == 0o700 and not list(hidden.iterdir())
+            assert hidden.stat().st_mode & 0o777 == 0o700 and [p.name for p in hidden.iterdir()] == [setup.OWNER_FILE]
             root = hidden_root(hidden, "cortex-m55")
             root.mkdir(parents=True)
             secret = hidden_secret(Path(cmd[cmd.index("--hidden-seed-file") + 1]).read_text())
-            summary = {"seed_commitment": seed_commitment(secret), "cases": 4, "case": CASE_ID}
+            summary = {"seed_commitment": seed_commitment(secret), "cases": 6, "case": CASE_ID}
             (root / "summary.json").write_text(json.dumps(summary))
+            # Generation dropped two of six.
+            for n in range(4):
+                case = generated_tests_dir(hidden, "cortex-m55", "int") / "op" / f"{CASE_ID}{n}"
+                case.mkdir(parents=True)
+                (case / "descriptor.yaml").write_text("")
         if "baseline" in cmd:
             out = Path(cmd[cmd.index("--out") + 1])
             for session in ("s0", "s1"):
@@ -248,7 +254,7 @@ def test_partial_hidden_set_is_refilled(bench: Bench) -> None:
 
 
 def test_tester_change_mid_setup(bench: Bench, monkeypatch) -> None:
-    monkeypatch.setattr(setup, "object_sizes", lambda lib: bench.tester.update(commit="d" * 40) or {})
+    monkeypatch.setattr(setup, "object_sizes", lambda lib: bench.tester.update(commit="d" * 40) or {"k.o": 1})
     out = bench.setup()
     assert out["status"] == "error" and out["reason"].startswith("Tester is at")
     assert bench.saved()["ready"] is False
@@ -395,7 +401,7 @@ def test_hidden_folder_has_one_owner(bench: Bench) -> None:
     assert bench.setup()["status"] == "error"
     first, bench.state = bench.state, bench.tmp / "st2"
     # Claimed, though still empty.
-    assert not list(bench.hidden.iterdir())
+    assert [path.name for path in bench.hidden.iterdir()] == [setup.OWNER_FILE]
     assert bench.setup()["reason"] == "Hidden folder already exists; use a new one"
     bench.state, bench.fail = first, ""
     assert bench.setup()["status"] == "ready"
@@ -437,6 +443,89 @@ def test_failed_resume_save_keeps_hidden(bench: Bench, monkeypatch) -> None:
         patch.setattr(judge_state, "write_state", full)
         assert bench.setup()["status"] == "error"
     assert (bench.hidden / "done").is_file() and bench.setup()["status"] == "ready"
+
+
+@pytest.mark.parametrize("path, steps", [
+    ("baselines/tcm/baseline.json", ["baseline-tcm.log", "size-ref.log"]), ("size-ref.json", ["size-ref.log"]),
+])
+@pytest.mark.parametrize("text", ["", "{", "{}"])
+def test_half_written_record_is_redone(bench: Bench, path: str, steps: list[str], text: str) -> None:
+    bench.setup()
+    (bench.state / path).write_text(text)
+    out = bench.setup()
+    assert out["status"] == "ready" and bench.steps == steps
+    assert out["extras"]["baselines"]["tcm"] == {"sessions": 2} and json.loads((bench.state / path).read_text())
+
+
+def test_missing_bundle_is_redone(bench: Bench) -> None:
+    bench.setup()
+    (bench.state / "baselines/mram/bundles/s1/cases.json").unlink()
+    assert bench.setup()["status"] == "ready" and "baseline-mram.log" in bench.steps
+
+
+def test_unusable_result_is_not_ready(bench: Bench, monkeypatch) -> None:
+    monkeypatch.setattr(setup, "object_sizes", lambda lib: {})
+    out = bench.setup()
+    assert out["status"] == "error" and bench.saved()["ready"] is False
+
+
+@pytest.mark.parametrize("dry", [[], ["--dry-run"]])
+@pytest.mark.parametrize("owner", [None, "/another/state"])
+def test_replaced_hidden_folder_is_refused(bench: Bench, dry: list[str], owner: str | None) -> None:
+    bench.fail = "baseline-tcm.log"
+    bench.setup()
+    shutil.rmtree(bench.hidden)
+    bench.hidden.mkdir()
+    (bench.hidden / "keep").write_text("")
+    if owner:
+        (bench.hidden / setup.OWNER_FILE).write_text(owner)
+    bench.fail = ""
+    before = _tree(bench.hidden)
+    out = bench.setup(*dry)
+    assert (out["status"], out["reason"]) == ("refused", judge_cli.HIDDEN_TAKEN)
+    assert _tree(bench.hidden) == before and not bench.steps
+
+
+def test_deleted_hidden_folder_is_remade(bench: Bench) -> None:
+    bench.setup()
+    shutil.rmtree(bench.hidden)
+    assert bench.setup()["status"] == "ready" and bench.steps == ["hidden.log"]
+
+
+@pytest.mark.parametrize("dry", [[], ["--dry-run"]])
+@pytest.mark.parametrize("flag", ["--state", "--hidden-dir", "--seed-file"])
+@pytest.mark.parametrize("hops", [1, 2])
+def test_links_in_a_repo_are_refused(bench: Bench, dry: list[str], flag: str, hops: int) -> None:
+    outside = bench.tmp / "outside"
+    outside.mkdir()
+    (outside / "x").write_text(SEED) if flag == "--seed-file" else None
+    (bench.repo / "private").symlink_to(outside)
+    first = bench.repo / "private"
+    if hops == 2:
+        # Outside, through the repo, and out again.
+        (bench.tmp / "way").symlink_to(first)
+        first = bench.tmp / "way"
+    before = _tree(outside)
+    out = bench.call([*bench.args(*dry), flag, str(first / "x")])
+    assert out["status"] == "refused" and "must sit outside" in out["reason"]
+    assert _tree(outside) == before and not bench.steps
+
+
+def test_harmless_links_work(bench: Bench) -> None:
+    (bench.tmp / "real").mkdir()
+    (bench.tmp / "way").symlink_to(bench.tmp / "real")
+    bench.state = bench.tmp / "way" / "st"
+    out = bench.setup()
+    assert (out["status"], out["state"]) == ("ready", str(bench.tmp / "real" / "st"))
+
+
+def test_state_link_in_hidden_refused(bench: Bench) -> None:
+    bench.fail = "hidden.log"
+    bench.setup()
+    (bench.hidden / "st").symlink_to(bench.state)
+    bench.state = bench.hidden / "st"
+    out = bench.setup()
+    assert out["status"] == "refused" and "outside the hidden folder" in out["reason"]
 
 
 def test_linked_folder_is_not_emptied(tmp_path: Path) -> None:

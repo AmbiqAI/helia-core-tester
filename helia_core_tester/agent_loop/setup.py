@@ -25,6 +25,8 @@ from .judge import apply_patch, object_sizes
 from .workspace import InitError, Workspace, kernel_lib
 
 Echo = Callable[[str], None]
+# Names the judge state using the folder.
+OWNER_FILE = ".judge-state"
 
 
 def _run(cmd: list[str], log: Path, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -134,14 +136,14 @@ def check_seed_path(hidden: Path, seed: Path) -> None:
 
 
 def empty_folder(folder: Path) -> None:
-    """Delete the contents, never the folder."""
+    """Delete all but the folder and owner."""
     # A link's target is not ours.
     if folder.is_symlink() or not folder.is_dir():
         return
     for child in folder.iterdir():
         if child.is_dir() and not child.is_symlink():
             shutil.rmtree(child, ignore_errors=True)
-        else:
+        elif child.name != OWNER_FILE:
             child.unlink()
 
 

@@ -723,7 +723,7 @@ uv run helia_core_tester judge setup --spec dw-s8.yaml --state ~/judge/dw-s8 \
 - The state folder must be new or empty. After a failure, rerun the same
   command; it skips finished steps. Another spec, tester, hidden folder
   or seed is refused. Logs are in `logs/`. If setup is killed before it
-  writes `judge.json`, delete the empty hidden folder and rerun.
+  writes `judge.json`, delete the new hidden folder and rerun.
 - `--dry-run` checks everything and writes nothing. It allows a dirty tester.
 
 Setup prints progress on stderr and one JSON object on stdout
