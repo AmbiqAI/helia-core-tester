@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -76,6 +75,12 @@ class JudgeDirs:
         return self.root / "baselines" / leg
 
 
+def uv_tester(root: Path) -> list[str]:
+    """CLI of the tester at root."""
+    # Farm runs start elsewhere, with a bare PATH.
+    return ["uv", "--directory", str(root), "run", "-q", "helia_core_tester"]
+
+
 def write_state(path: Path, data: dict[str, Any]) -> None:
     """Replace a state file in one step."""
     tmp = path.with_suffix(".tmp")
@@ -97,7 +102,7 @@ class JudgeState(JudgeDirs):
 
     def tester_cmd(self) -> list[str]:
         """The running tester's CLI."""
-        return [sys.executable, "-m", "helia_core_tester"]
+        return uv_tester(self.tester)
 
     def load(self) -> tuple[JudgeSpec, dict[str, Any]]:
         """Saved spec and setup facts."""

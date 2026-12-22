@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -407,9 +408,55 @@ def test_unrecorded_claim_is_never_wiped(bench: Bench, monkeypatch) -> None:
     with monkeypatch.context() as patch:
         patch.setattr(judge_state.JudgeState, "save", crash)
         assert bench.setup()["reason"] == "disk full"
+    # The failed save gave the folder back.
+    assert not bench.hidden.exists()
+    bench.hidden.mkdir()
     (bench.hidden / "keep").write_text("")
     out = bench.setup()
     assert out["status"] == "refused" and (bench.hidden / "keep").is_file()
+
+
+def test_failed_first_save_resumes(bench: Bench, monkeypatch) -> None:
+    def full(path, data) -> None:
+        path.with_suffix(".tmp").write_text("{")
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(judge_state, "write_state", full)
+        assert bench.setup()["status"] == "error"
+    assert bench.setup()["status"] == "ready" and load_ready(bench.state)
+
+
+def test_failed_resume_save_keeps_hidden(bench: Bench, monkeypatch) -> None:
+    bench.setup()
+
+    def full(*args) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(judge_state, "write_state", full)
+        assert bench.setup()["status"] == "error"
+    assert (bench.hidden / "done").is_file() and bench.setup()["status"] == "ready"
+
+
+def test_linked_folder_is_not_emptied(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "keep").write_text("")
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    setup.empty_folder(tmp_path / "link")
+    assert (tmp_path / "real" / "keep").is_file()
+
+
+def test_tester_starts_anywhere(tmp_path: Path) -> None:
+    # The farm: home folder, system PATH only.
+    path = os.pathsep.join({str(Path(shutil.which(tool)).parent) for tool in ("uv", "git")})
+    env = {"PATH": path, "HOME": os.environ["HOME"]}
+    code = "import shutil, helia_core_tester; print(helia_core_tester.__file__, shutil.which('pytest'))"
+    cmd = judge_state.JudgeState(tmp_path / "st").tester_cmd()
+    done = subprocess.run([*cmd[:-1], "python", "-c", code], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    module, pytest_path = done.stdout.split()
+    assert Path(module).parents[1] == repo_root() and Path(pytest_path).is_file()
 
 
 def test_late_hidden_claim_is_refused(bench: Bench, monkeypatch) -> None:
@@ -468,7 +515,9 @@ def test_dry_run_writes_nothing(bench: Bench) -> None:
     # A finished state stays ready.
     bench.setup()
     before = _tree(bench.tmp)
-    assert bench.setup("--dry-run")["extras"]["baselines"]["tcm"] == {"sessions": 2}
+    extras = bench.setup("--dry-run")["extras"]
+    assert extras["baselines"]["tcm"] == {"sessions": 2}
+    assert extras["toolchains"] == {"gcc": GCC} and extras["hidden"]["cases"] == 4
     assert _tree(bench.tmp) == before and load_ready(bench.state)
 
 

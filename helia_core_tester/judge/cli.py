@@ -15,23 +15,26 @@ import typer
 from helia_core_tester import __version__
 from helia_core_tester.agent_loop.legs import LockBusy, file_lock
 from helia_core_tester.agent_loop.setup import (
-    _git, _inside, check_secret_path, check_seed_path, seed_usable, setup_judge, shallow_tree,
+    _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree,
 )
 from helia_core_tester.agent_loop.workspace import InitError
-from helia_core_tester.generation.random_shapes import hidden_secret, seed_commitment
+from helia_core_tester.generation.random_shapes import seed_commitment
 from helia_core_tester.hardware.boards import repo_root, resolve_board
-from helia_core_tester.hardware.candidate_eval import read_baseline
+from helia_core_tester.hardware.candidate_eval import EXIT_ERROR, read_baseline
 from helia_core_tester.hardware.errors import RunRefused
 from helia_core_tester.hardware.hardware_pipeline import hidden_summary
 from helia_core_tester.hardware.harness_lock import tester_state
+from helia_core_tester.hardware.score import EXIT_REFUSED
 
 from .spec import ConfigError, JudgeSpec, load_spec
 from .state import JudgeState, StateError, _facts_ok, _is_hex, check_tester, clean_commit
 
 judge_app = typer.Typer(help="Judge kernels against a recorded baseline.", no_args_is_help=True)
 
-EXIT = {"ready": 0, "invalid": 2, "refused": 3, "error": 5}
+EXIT = {"ready": 0, "invalid": 2, "refused": EXIT_REFUSED, "error": EXIT_ERROR}
 LOCK_FILE = ".setup.lock"
+# A stopped first save leaves only these.
+LEFTOVERS = {LOCK_FILE, "judge.tmp"}
 HIDDEN_EXISTS = "Hidden folder already exists; use a new one"
 
 
@@ -107,22 +110,19 @@ def saved_facts(run: Setup) -> Optional[dict[str, Any]]:
         if spec != run.spec:
             raise StateError(f"{root} holds a different spec")
         return facts
-    if root.exists() and any(path.name != LOCK_FILE for path in root.iterdir()):
+    if root.exists() and any(path.name not in LEFTOVERS for path in root.iterdir()):
         raise StateError(f"{root} is not empty")
     return None
 
 
 def plan_facts(run: Setup) -> dict[str, Any]:
-    """Facts of this setup, checked against saved ones."""
+    """New facts, checked against saved ones."""
     saved = saved_facts(run)
     tester, hidden = {"commit": run.commit, "root": str(repo_root())}, None
     if saved is not None and saved.get("tester") != tester:
         raise StateError("Another tester or commit made this state")
     if run.hidden is not None:
-        if not seed_usable(run.seed):
-            raise InitError("Seed file missing or short")
-        secret = hidden_secret(run.seed.read_text(encoding="utf-8"))
-        hidden = {"dir": str(run.hidden), "seed_commitment": seed_commitment(secret), "cases": None}
+        hidden = {"dir": str(run.hidden), "seed_commitment": seed_commitment(read_seed(run.seed)), "cases": None}
     if saved is None:
         if run.hidden is not None and run.hidden.exists():
             raise StateError(HIDDEN_EXISTS)
@@ -133,13 +133,16 @@ def plan_facts(run: Setup) -> dict[str, Any]:
             raise StateError("State uses another hidden folder or seed")
     if not _is_hex(base, 40):
         raise StateError("Base commit is not a full SHA")
+    if run.dry_run and saved is not None and _facts_ok(run.spec, saved):
+        # Finished: show what it holds.
+        return saved
     created = (saved or {}).get("created_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")
     return {"base_commit": base, "tester": tester, "toolchains": None, "hidden": hidden, "ready": False,
             "created_at": created}
 
 
 def claim_hidden(run: Setup) -> None:
-    """Create the hidden folder, or own it already."""
+    """Create the hidden folder, or own it."""
     try:
         run.hidden.mkdir(mode=0o700, parents=True)
     except FileExistsError:
@@ -151,7 +154,6 @@ def claim_hidden(run: Setup) -> None:
 def record_state(run: Setup) -> None:
     """Do the missing steps, then mark ready."""
     state, spec, facts = run.state, run.spec, run.facts
-    state.save(spec, facts)
     shallow_tree(spec.kernels_repo, facts["base_commit"], state.base)
     setup_judge(state, spec, facts, run.hidden, run.seed, lambda text: typer.echo(text, err=True),
                 reason_prefix="judge")
@@ -192,9 +194,17 @@ def run_setup(run: Setup, spec: Optional[Path], state: Optional[Path], hidden: O
     with file_lock(root / LOCK_FILE, time.monotonic()):
         # Another setup may have just finished.
         run.facts = plan_facts(run)
+        fresh = not run.state.state.is_file()
         if run.hidden is not None:
             claim_hidden(run)
         run.status = "error"
+        try:
+            run.state.save(run.spec, run.facts)
+        except OSError:
+            if fresh and run.hidden is not None:
+                # Unrecorded, so a rerun would refuse.
+                run.hidden.rmdir()
+            raise
         record_state(run)
 
 

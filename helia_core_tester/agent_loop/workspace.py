@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from helia_core_tester.judge.state import JudgeDirs, write_state
+from helia_core_tester.judge.state import JudgeDirs, uv_tester, write_state
 
 from .config import Campaign, from_json
 
@@ -78,7 +78,7 @@ class Workspace(JudgeDirs):
 
     def tester_cmd(self) -> list[str]:
         """The pinned tester's CLI."""
-        return ["uv", "--directory", str(self.tester), "run", "-q", "helia_core_tester"]
+        return uv_tester(self.tester)
 
     def load(self) -> tuple[Campaign, dict[str, Any]]:
         """Saved campaign and init facts."""

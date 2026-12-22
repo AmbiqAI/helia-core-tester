@@ -722,18 +722,20 @@ uv run helia_core_tester judge setup --spec dw-s8.yaml --state ~/judge/dw-s8 \
   the kernels and tester repos. Agents must not be able to read them.
 - The state folder must be new or empty. After a failure, rerun the same
   command; it skips finished steps. Another spec, tester, hidden folder
-  or seed is refused. Logs are in `logs/`.
+  or seed is refused. Logs are in `logs/`. If setup is killed before it
+  writes `judge.json`, delete the empty hidden folder and rerun.
 - `--dry-run` checks everything and writes nothing. It allows a dirty tester.
 
 Setup prints progress on stderr and one JSON object on stdout
-(`helia_core_tester/judge/schemas/judge-setup.schema.json`):
+(`helia_core_tester/judge/schemas/judge-setup.schema.json`). Only an
+unknown flag prints no JSON, just the usage error.
 
 | Exit | Status | Meaning |
 |---|---|---|
 | 0 | `ready` | Setup is done, or the dry run passed |
 | 2 | `invalid` | Bad spec or flags |
-| 3 | `refused` | Dirty tester, bad paths or seed, or a state that does not match |
-| 5 | `error` | A build, board or generate step failed |
+| 3 | `refused` | Dirty tester, bad paths or seed, unknown kernels ref, or a state that is in use or does not match |
+| 5 | `error` | A build, board or generate step failed, or anything unexpected |
 
 ## Suite-Based Runs
 

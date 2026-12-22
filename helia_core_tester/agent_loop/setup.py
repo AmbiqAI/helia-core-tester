@@ -115,13 +115,14 @@ def shallow_tree(repo: Path, sha: str, dest: Path, tag: bool = False) -> None:
         _git("tag", "base", cwd=dest)
 
 
-def seed_usable(seed: Path) -> bool:
-    """Readable and long enough to generate."""
+def read_seed(seed: Path | None) -> bytes:
+    """The secret, or refuse."""
     try:
-        hidden_secret(seed.read_text(encoding="utf-8"))
+        if seed is not None:
+            return hidden_secret(seed.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    return True
+        pass
+    raise InitError("Seed file missing or short")
 
 
 def check_seed_path(hidden: Path, seed: Path) -> None:
@@ -134,7 +135,10 @@ def check_seed_path(hidden: Path, seed: Path) -> None:
 
 def empty_folder(folder: Path) -> None:
     """Delete the contents, never the folder."""
-    for child in folder.iterdir() if folder.is_dir() else ():
+    # A link's target is not ours.
+    if folder.is_symlink() or not folder.is_dir():
+        return
+    for child in folder.iterdir():
         if child.is_dir() and not child.is_symlink():
             shutil.rmtree(child, ignore_errors=True)
         else:
@@ -145,8 +149,7 @@ def make_hidden(ws: JudgePaths, campaign: AnySpec, hidden: Path, seed: Path | No
     """Private hidden set from the seed."""
     if (hidden / "done").is_file():
         return
-    if seed is None or not seed_usable(seed):
-        raise InitError("Seed file missing or short")
+    read_seed(seed)
     check_secret_path("Hidden folder", hidden.resolve(), ws, campaign)
     check_seed_path(hidden, seed)
     # A missing folder could be claimed elsewhere.
