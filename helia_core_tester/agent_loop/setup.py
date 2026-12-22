@@ -15,17 +15,18 @@ from helia_core_tester.hardware.boards import repo_root, resolve_board
 from helia_core_tester.hardware.candidate_check import CheckError
 from helia_core_tester.hardware.candidate_check import _git as check_git
 from helia_core_tester.hardware.candidate_eval import read_baseline, run_suite
-from helia_core_tester.hardware.harness_lock import tester_state
 from helia_core_tester.hardware.run_summary import bundle_toolchain
 from helia_core_tester.hardware.session_runner import store_env_args
 from helia_core_tester.hardware.toolchain import DEFAULT_TOOLCHAIN, toolchain_spec
-from helia_core_tester.judge.state import JudgePaths
+from helia_core_tester.judge.state import JudgePaths, StateError, clean_commit
 
 from .config import AnySpec, Campaign, ConfigError, Leg
 from .judge import apply_patch, object_sizes
 from .workspace import InitError, Workspace, kernel_lib
 
 Echo = Callable[[str], None]
+# Names the judge state using the folder.
+OWNER_FILE = ".judge-state"
 
 
 def _run(cmd: list[str], log: Path, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -73,10 +74,11 @@ def pin_tester(ws: Workspace, sha: str | None) -> str:
             raise InitError(f"{ws.tester} is at {head[:12]}, not {sha[:12]}")
         return head
     source = repo_root()
-    state = tester_state(source)
-    if state["dirty"] is not False or not state["commit"]:
-        raise InitError(f"Tester {source} is dirty or unknown; commit it.")
-    sha = sha or state["commit"]
+    try:
+        commit = clean_commit(source)
+    except StateError as exc:
+        raise InitError(str(exc)) from exc
+    sha = sha or commit
     # A deleted W/tester blocks re-adding.
     _git("worktree", "prune", cwd=source)
     _git("worktree", "add", "-q", "--detach", str(ws.tester), sha, cwd=source)
@@ -115,28 +117,45 @@ def shallow_tree(repo: Path, sha: str, dest: Path, tag: bool = False) -> None:
         _git("tag", "base", cwd=dest)
 
 
-def seed_usable(seed: Path) -> bool:
-    """Readable and long enough to generate."""
+def read_seed(seed: Path | None) -> bytes:
+    """The secret, or refuse."""
     try:
-        hidden_secret(seed.read_text(encoding="utf-8"))
+        if seed is not None:
+            return hidden_secret(seed.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
-    return True
+        pass
+    raise InitError("Seed file missing or short")
+
+
+def check_seed_path(hidden: Path, seed: Path) -> None:
+    """Refuse a seed the wipe would delete."""
+    wiped = hidden.resolve()
+    # A link inside dies too.
+    if _inside(seed.resolve(), wiped) or any(p.resolve() == wiped for p in seed.absolute().parents):
+        raise ConfigError("Seed file must sit outside the hidden folder")
+
+
+def empty_folder(folder: Path) -> None:
+    """Delete all but the folder and owner."""
+    # A link's target is not ours.
+    if folder.is_symlink() or not folder.is_dir():
+        return
+    for child in folder.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        elif child.name != OWNER_FILE:
+            child.unlink()
 
 
 def make_hidden(ws: JudgePaths, campaign: AnySpec, hidden: Path, seed: Path | None) -> None:
     """Private hidden set from the seed."""
     if (hidden / "done").is_file():
         return
-    if seed is None or not seed_usable(seed):
-        raise InitError("Seed file missing or short")
-    # The wipe below deletes this folder.
-    wiped = hidden.resolve()
-    check_secret_path("Hidden folder", wiped, ws, campaign)
-    # A link inside dies too.
-    if _inside(seed.resolve(), wiped) or any(p.resolve() == wiped for p in seed.absolute().parents):
-        raise ConfigError("Seed file must sit outside the hidden folder")
-    shutil.rmtree(hidden, ignore_errors=True)
+    read_seed(seed)
+    check_secret_path("Hidden folder", hidden.resolve(), ws, campaign)
+    check_seed_path(hidden, seed)
+    # A missing folder could be claimed elsewhere.
+    empty_folder(hidden)
     cpu = resolve_board(campaign.board).cpu
     suite = run_suite((campaign.dtype,))
     _run([*ws.tester_cmd(), "generate", "--cpu", cpu, "--random-shapes", str(campaign.hidden_shapes),
@@ -257,15 +276,21 @@ def prepare_workspace(ws: Workspace, campaign: Campaign, echo: Echo = print) -> 
 
 
 def setup_judge(ws: JudgePaths, campaign: AnySpec, facts: dict, hidden: Path | None, seed: Path | None,
-                echo: Echo = print, *, reason_prefix: str = "agent-loop") -> None:
-    """Judge setup steps; done steps are skipped."""
+                echo: Echo = print, *, reason_prefix: str = "agent-loop",
+                on_done: Callable[[Path], None] = lambda path: None) -> None:
+    """Judge setup steps; done steps are skipped.
+
+    `on_done` gets each step's output path.
+    """
     if bool(campaign.hidden_shapes) != (hidden is not None):
         raise InitError("Hidden folder must match hidden_shapes")
     if hidden is not None:
         make_hidden(ws, campaign, hidden, seed)
+        on_done(hidden)
     for leg in campaign.runs:
         echo(f"Recording the {leg.name} baseline on {campaign.bench_id}...")
         make_baseline(ws, campaign, leg, hidden, echo, reason_prefix=reason_prefix)
+        on_done(ws.baseline(leg.name))
     # Submit refuses if these change.
     firsts: dict[str, str] = {}
     for leg in campaign.runs:
@@ -275,3 +300,4 @@ def setup_judge(ws: JudgePaths, campaign: AnySpec, facts: dict, hidden: Path | N
     for toolchain in campaign.toolchains:
         echo(f"Building the {toolchain} size reference...")
         make_size_ref(ws, campaign, toolchain)
+        on_done(ws.size_ref_of(toolchain))

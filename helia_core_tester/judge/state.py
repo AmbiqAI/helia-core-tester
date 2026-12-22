@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -76,10 +75,19 @@ class JudgeDirs:
         return self.root / "baselines" / leg
 
 
+def uv_tester(root: Path) -> list[str]:
+    """CLI of the tester at root."""
+    # Farm runs start elsewhere, with a bare PATH.
+    return ["uv", "--directory", str(root), "run", "-q", "helia_core_tester"]
+
+
 def write_state(path: Path, data: dict[str, Any]) -> None:
     """Replace a state file in one step."""
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.unlink(missing_ok=True)
+    # "x" never writes through a link.
+    with tmp.open("x", encoding="utf-8") as handle:
+        handle.write(json.dumps(data, indent=2) + "\n")
     tmp.replace(path)
 
 
@@ -97,7 +105,7 @@ class JudgeState(JudgeDirs):
 
     def tester_cmd(self) -> list[str]:
         """The running tester's CLI."""
-        return [sys.executable, "-m", "helia_core_tester"]
+        return uv_tester(self.tester)
 
     def load(self) -> tuple[JudgeSpec, dict[str, Any]]:
         """Saved spec and setup facts."""
@@ -121,16 +129,22 @@ class JudgeState(JudgeDirs):
         write_state(self.state, {"schema": SCHEMA, "schema_version": SCHEMA_VERSION, "spec": spec.to_json(), **facts})
 
 
+def clean_commit(root: Path) -> str:
+    """Commit of a clean tester, or refuse."""
+    now = tester_state(root)
+    if now["dirty"] is not False or not now["commit"]:
+        raise StateError(f"Tester {root} is dirty or unknown; commit it.")
+    return now["commit"]
+
+
 def check_tester(facts: dict[str, Any]) -> None:
     """Only the clean recorded tester may continue."""
     saved, root = facts.get("tester"), repo_root()
     if not isinstance(saved, dict) or saved.get("root") != str(root):
         raise StateError(f"Another tester made this judge state, not {root}")
-    now = tester_state(root)
-    if now["dirty"] is not False or not now["commit"]:
-        raise StateError(f"Tester {root} is dirty or unknown; commit it.")
-    if saved.get("commit") != now["commit"]:
-        raise StateError(f"Tester is at {now['commit'][:12]}, not {str(saved.get('commit'))[:12]}")
+    commit = clean_commit(root)
+    if saved.get("commit") != commit:
+        raise StateError(f"Tester is at {commit[:12]}, not {str(saved.get('commit'))[:12]}")
 
 
 def _is_hex(value: Any, size: int) -> bool:

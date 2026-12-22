@@ -121,7 +121,8 @@ def test_paths_match_workspace(tmp_path: Path) -> None:
     for toolchain, suffix in (("gcc", ""), ("atfe", "-atfe")):
         assert state.size_ref_of(toolchain) == ws.size_ref_of(toolchain) == tmp_path / f"size-ref{suffix}.json"
         assert state.size_build_of(toolchain) == ws.size_build_of(toolchain) == tmp_path / f"size-ref-build{suffix}"
-    assert state.tester == repo_root() and state.tester_cmd() == [sys.executable, "-m", "helia_core_tester"]
+    assert state.tester == repo_root() and state.tester_cmd() == [
+        "uv", "--directory", str(repo_root()), "run", "-q", "helia_core_tester"]
 
 
 @pytest.mark.parametrize("over, commit, dirty, message", [

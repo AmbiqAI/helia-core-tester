@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "judge setup output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "status", "reason", "judge", "state", "extras"],
+  "properties": {
+    "schema": {"const": "judge-setup"},
+    "schema_version": {"const": 1},
+    "status": {"enum": ["ready", "invalid", "refused", "error"]},
+    "reason": {"type": ["string", "null"], "minLength": 1},
+    "judge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "commit"],
+      "properties": {
+        "name": {"const": "hct-kernel"},
+        "version": {"type": "string"},
+        "commit": {"$ref": "#/$defs/commit"}
+      }
+    },
+    "state": {"type": ["string", "null"], "pattern": "^/"},
+    "extras": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dry_run", "base_commit", "legs", "toolchains", "hidden", "baselines"],
+      "properties": {
+        "dry_run": {"type": "boolean"},
+        "base_commit": {"$ref": "#/$defs/commit"},
+        "legs": {"type": ["array", "null"], "items": {"type": "string"}, "minItems": 1},
+        "toolchains": {
+          "type": ["object", "null"],
+          "additionalProperties": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["name", "version"],
+            "properties": {"name": {"type": ["string", "null"]}, "version": {"type": ["string", "null"]}}
+          }
+        },
+        "hidden": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["cases", "seed_commitment"],
+          "properties": {
+            "cases": {"type": ["integer", "null"], "minimum": 1},
+            "seed_commitment": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+          }
+        },
+        "baselines": {
+          "type": ["object", "null"],
+          "additionalProperties": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["sessions"],
+            "properties": {"sessions": {"type": "integer", "minimum": 1}}
+          }
+        }
+      }
+    }
+  },
+  "if": {"properties": {"status": {"const": "ready"}}},
+  "then": {"properties": {"reason": {"type": "null"}}},
+  "else": {"properties": {"reason": {"type": "string"}}},
+  "$defs": {"commit": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"}}
+}
