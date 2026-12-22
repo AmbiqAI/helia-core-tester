@@ -401,10 +401,28 @@ def test_nested_links_refused(desk: Desk) -> None:
         path = desk.out / place
         path.unlink(missing_ok=True)
         make(victim, path)
-        assert "Folder holds links" in desk.refused()
+        for extra in ([], ["--disasm", "arm_fn"]):
+            assert "Folder holds links" in desk.refused(*extra)
         path.unlink()
         (desk.out / judge_cli.CHECK_FILE).touch()
     assert victim.read_text() == "keep"
+
+
+def test_candidate_link_in_out(desk: Desk) -> None:
+    desk.check()
+    desk.calls.clear()
+    link = desk.out / "tree" / "cand"
+    link.symlink_to(desk.candidate)
+    assert "Must not overlap the candidate" in desk.refused(candidate=link)
+    assert link.is_symlink()
+
+
+def test_shared_linked_parent(desk: Desk) -> None:
+    # A linked home is not an overlap.
+    link = desk.tmp / "home"
+    link.symlink_to(desk.tmp)
+    desk.root, desk.candidate, desk.out = (link / p.name for p in (desk.root, desk.candidate, desk.out))
+    assert desk.check()["ok"]
 
 
 def test_staged_links_allow_retry(desk: Desk) -> None:
@@ -443,8 +461,9 @@ def test_linked_folder_leads_nowhere(desk: Desk, monkeypatch) -> None:
     assert "s3cret_case" not in json.dumps(out)
 
 
-@pytest.mark.parametrize("path", ["Source/a.c", "Source"])
+@pytest.mark.parametrize("path", ["Source/a.c", "Source", "Source/sub"])
 def test_unreadable_candidate(desk: Desk, path: str) -> None:
+    (desk.candidate / "Source" / "sub").mkdir()
     (desk.candidate / path).chmod(0)
     out = desk.check(code=1)
     (desk.candidate / path).chmod(0o755)

@@ -431,9 +431,19 @@ def check_places(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any], cand
         private["the hidden folder"] = Path(facts["hidden"]["dir"]).resolve()
     others = {**private, "the candidate": candidate, "the tester": repo_root(), "the kernels repo": spec.kernels_repo}
     for flag, given, folders in (("--candidate", candidate, private), ("--out", out, others)):
-        for (name, folder), place in itertools.product(folders.items(), path_places(given.absolute())):
-            if _inside(place, folder.resolve()) or _inside(folder.resolve(), place):
+        for name, folder in folders.items():
+            # Links count where they sit, too.
+            pairs = [*itertools.product(path_places(given.absolute()), [folder.resolve()]),
+                     *itertools.product([given.resolve()], path_places(folder.absolute()))]
+            if any(_inside(a, b) or _inside(b, a) for a, b in pairs):
                 raise typer.BadParameter(f"Must not overlap {name}", param_hint=flag)
+
+
+def check_links(out: Path) -> None:
+    """Refuse links in an earlier check's folder."""
+    # The tree is deleted, never written through.
+    if first_link(out, lambda path: path == out / "tree"):
+        raise typer.BadParameter("Folder holds links", param_hint="--out")
 
 
 def claim_out(out: Path, create: bool) -> None:
@@ -474,9 +484,7 @@ def check_command(
         claim_out(area, create=disasm is None)
         if disasm is None:
             with file_lock(area / CHECK_FILE, deadline):
-                # The tree is deleted, never written through.
-                if first_link(area, lambda path: path == area / "tree"):
-                    raise typer.BadParameter("Folder holds links", param_hint="--out")
+                check_links(area)
                 # Disassembly needs a finished check.
                 (area / CHECK_FILE).write_text("")
                 ok, extras = run_check(paths, spec, facts["base_commit"], candidate.resolve(), area, deadline)
@@ -487,6 +495,7 @@ def check_command(
         else:
             marker = area / CHECK_FILE
             with file_lock(marker, deadline) if marker.exists() else nullcontext():
+                check_links(area)
                 code, text = disasm_text(spec, area, disasm, toolchain or "")
                 old = code != 2 and marker.read_text() != "ok"
             if old:
