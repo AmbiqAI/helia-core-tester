@@ -3,6 +3,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import json
+import re
 import shlex
 import shutil
 import subprocess
@@ -762,6 +763,94 @@ def test_rerun_init_clears_ready(tmp_path: Path, monkeypatch) -> None:
     with pytest.raises(setup.InitError, match="pin failed"):
         setup.init_workspace(ws, camp, echo=lambda _: None)
     assert "ready" not in ws.load()[1]
+
+
+def _stub_init_steps(monkeypatch) -> None:
+    """Every judge setup step, as a no-op."""
+    from helia_core_tester.agent_loop import setup
+
+    monkeypatch.setattr(setup, "check_paths", lambda ws, c: None)
+    monkeypatch.setattr(setup, "pin_tester", lambda ws, sha: "c" * 40)
+    monkeypatch.setattr(setup, "_git", lambda *a, **k: "b" * 40)
+    monkeypatch.setattr(setup, "shallow_tree", lambda repo, sha, dest, tag=False: dest.mkdir(exist_ok=True))
+    for step in ("make_hidden", "make_baseline", "make_size_ref"):
+        monkeypatch.setattr(setup, step, lambda *a, **k: None)
+    monkeypatch.setattr(setup, "recorded_toolchain", lambda out: None)
+
+
+def _init_cli(tmp_path: Path, **campaign):
+    """Run `agent-loop init` on a small campaign."""
+    from typer.testing import CliRunner
+
+    from helia_core_tester.cli import app
+
+    config = tmp_path / "dw.yaml"
+    # JSON is valid YAML.
+    config.write_text(json.dumps({**BASE, "secrets_dir": str(tmp_path / "s"), **campaign}))
+    return CliRunner().invoke(app, ["agent-loop", "init", str(config), "-w", str(tmp_path / "ws")])
+
+
+def test_init_workspace_writes_no_agent_files(tmp_path: Path, monkeypatch) -> None:
+    from helia_core_tester.agent_loop import setup
+
+    _stub_init_steps(monkeypatch)
+    ws, lines = Workspace(tmp_path / "ws"), []
+    facts = setup.init_workspace(ws, _campaign(secrets_dir=str(tmp_path / "s")), echo=lines.append)
+    # The last step ran.
+    assert lines[-1] == "Building the gcc size reference..." and facts["toolchains"] == {"gcc": None}
+    assert not any(p.exists() for p in (ws.prompt, ws.settings, ws.bin, ws.results, ws.ledger))
+    assert "ready" not in facts and ws.load()[1] == facts
+
+
+def test_init_saves_ready_last(tmp_path: Path, monkeypatch) -> None:
+    from helia_core_tester.agent_loop import setup
+
+    calls = []
+    facts = {"tester_commit": "c" * 40, "base_commit": "b" * 40}
+
+    def fake_init(ws, campaign, echo):
+        calls.append("init_workspace")
+        ws.root.mkdir()
+        return dict(facts)
+
+    save = Workspace.save
+
+    def spy_save(self, campaign, saved):
+        calls.append(("save", dict(saved)))
+        save(self, campaign, saved)
+
+    monkeypatch.setattr(setup, "init_workspace", fake_init)
+    monkeypatch.setattr(agent, "write_agent_files", lambda ws, c, diff: calls.append(("write_agent_files", diff)))
+    monkeypatch.setattr(Workspace, "save", spy_save)
+    patch = tmp_path / "start.diff"
+    patch.write_bytes(b"a diff")
+    result = _init_cli(tmp_path, start_patch=str(patch))
+    assert result.exit_code == 0 and "ready at" in result.output
+    assert calls == ["init_workspace", ("write_agent_files", b"a diff"), ("save", {**facts, "ready": True})]
+    assert Workspace(tmp_path / "ws").load()[1] == {**facts, "ready": True}
+
+
+def test_failed_agent_files_resume(tmp_path: Path, monkeypatch) -> None:
+    _stub_init_steps(monkeypatch)
+
+    def broken(ws, campaign, start_diff):
+        raise ValueError("no baseline sessions")
+
+    monkeypatch.setattr(agent, "write_agent_files", broken)
+    result = _init_cli(tmp_path)
+    ws = Workspace(tmp_path / "ws")
+    assert result.exit_code == 1 and "✗ no baseline sessions" in result.output
+    assert "ready" not in ws.load()[1]
+    monkeypatch.setattr(agent, "write_agent_files", lambda *a: None)
+    result = _init_cli(tmp_path)
+    assert result.exit_code == 0 and "Resuming init." in result.output and ws.load()[1]["ready"] is True
+
+
+def test_setup_skips_agent_modules() -> None:
+    from helia_core_tester.agent_loop import setup
+
+    source = inspect.getsource(setup)
+    assert not re.search(r"^\s*(from|import)\b.*\b(agent|prompt)\b", source, flags=re.M)
 
 
 def test_selftest_probes_are_unique(ws: Workspace) -> None:

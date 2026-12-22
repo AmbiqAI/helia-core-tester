@@ -1,4 +1,4 @@
-"""`agent-loop init`: build a campaign workspace."""
+"""Judge side of `agent-loop init`."""
 
 from __future__ import annotations
 
@@ -20,10 +20,8 @@ from helia_core_tester.hardware.run_summary import bundle_toolchain
 from helia_core_tester.hardware.session_runner import store_env_args
 from helia_core_tester.hardware.toolchain import DEFAULT_TOOLCHAIN, toolchain_spec
 
-from .agent import WRAPPERS, agent_settings, write_wrappers
 from .config import Campaign, ConfigError, Leg
 from .judge import apply_patch, object_sizes
-from .prompt import baseline_rows, render_prompt
 from .workspace import Workspace, kernel_lib
 
 SECRET_BYTES = 32
@@ -209,20 +207,16 @@ def make_size_ref(ws: Workspace, campaign: Campaign, toolchain: str) -> None:
     ref.write_text(json.dumps(sizes, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def write_agent_files(ws: Workspace, campaign: Campaign, start_diff: bytes | None) -> None:
-    """Prompt, settings and wrappers."""
-    rows = baseline_rows(ws.baseline(campaign.runs[0].name))
-    paths = {name: ws.bin / name for name in WRAPPERS} | {"results": ws.results}
-    ws.prompt.write_text(render_prompt(campaign, rows, paths, start_diff), encoding="utf-8")
-    settings = agent_settings(ws, campaign, extra_denies=[repo_root()])
-    ws.settings.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-    write_wrappers(ws)
-    ws.results.mkdir(exist_ok=True)
-    ws.ledger.mkdir(exist_ok=True)
+def read_start_patch(campaign: Campaign) -> bytes | None:
+    """Start patch bytes, or None."""
+    try:
+        return campaign.start_patch.read_bytes() if campaign.start_patch else None
+    except OSError as exc:
+        raise InitError(f"Cannot read start_patch {campaign.start_patch}: {exc.strerror}") from exc
 
 
 def init_workspace(ws: Workspace, campaign: Campaign, echo: Echo = print) -> dict:
-    """Every init step; done steps are skipped."""
+    """Judge setup steps; done steps are skipped."""
     check_paths(ws, campaign)
     facts: dict = {}
     if ws.state.is_file():
@@ -247,10 +241,7 @@ def init_workspace(ws: Workspace, campaign: Campaign, echo: Echo = print) -> dic
     facts["base_commit"] = base
     ws.save(campaign, facts)
     shallow_tree(campaign.kernels_repo, base, ws.base)
-    try:
-        start_diff = campaign.start_patch.read_bytes() if campaign.start_patch else None
-    except OSError as exc:
-        raise InitError(f"Cannot read start_patch {campaign.start_patch}: {exc.strerror}") from exc
+    start_diff = read_start_patch(campaign)
     if not ws.agent.exists():
         # Patched aside, then moved in.
         staging = ws.root / "agent.tmp"
@@ -275,8 +266,4 @@ def init_workspace(ws: Workspace, campaign: Campaign, echo: Echo = print) -> dic
     for toolchain in campaign.toolchains:
         echo(f"Building the {toolchain} size reference...")
         make_size_ref(ws, campaign, toolchain)
-    write_agent_files(ws, campaign, start_diff)
-    # Other commands require this.
-    facts["ready"] = True
-    ws.save(campaign, facts)
     return facts
