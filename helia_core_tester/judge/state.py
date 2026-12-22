@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ from .spec import JudgeSpec
 STATE_FILE = "judge.json"
 SCHEMA = "hct.judge_state"
 SCHEMA_VERSION = 1
+HEX_RE = re.compile(r"[0-9a-f]+")
 
 
 class StateError(RuntimeError):
@@ -131,17 +133,23 @@ def check_tester(facts: dict[str, Any]) -> None:
         raise StateError(f"Tester is at {now['commit'][:12]}, not {str(saved.get('commit'))[:12]}")
 
 
+def _is_hex(value: Any, size: int) -> bool:
+    return isinstance(value, str) and len(value) == size and bool(HEX_RE.fullmatch(value))
+
+
 def _facts_ok(spec: JudgeSpec, facts: dict[str, Any]) -> bool:
     """Every fact a finished setup records."""
     compilers, hidden = facts.get("toolchains"), facts.get("hidden")
-    if not isinstance(facts.get("base_commit"), str) or not isinstance(compilers, dict):
+    if not _is_hex(facts.get("base_commit"), 40) or not isinstance(compilers, dict):
         return False
     # Null means the compiler was unknown.
     if set(compilers) != set(spec.toolchains) or not all(c is None or isinstance(c, dict) for c in compilers.values()):
         return False
     if not spec.hidden_shapes:
         return hidden is None
-    return isinstance(hidden, dict) and all(isinstance(hidden.get(k), str) for k in ("dir", "seed_commitment"))
+    if not isinstance(hidden, dict) or not isinstance(hidden.get("dir"), str) or type(hidden.get("cases")) is not int:
+        return False
+    return hidden["cases"] > 0 and Path(hidden["dir"]).is_absolute() and _is_hex(hidden.get("seed_commitment"), 64)
 
 
 def load_ready(root: Path) -> tuple[JudgeState, JudgeSpec, dict[str, Any]]:

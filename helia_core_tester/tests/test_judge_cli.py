@@ -84,6 +84,7 @@ def test_spec_skips_agent_loop(module) -> None:
 
 
 COMMIT = "c" * 40
+HIDDEN = {"dir": "/h", "seed_commitment": "ab" * 32, "cases": 4}
 
 
 def _saved(root: Path, **over) -> tuple[JudgeState, JudgeSpec, dict]:
@@ -91,7 +92,7 @@ def _saved(root: Path, **over) -> tuple[JudgeState, JudgeSpec, dict]:
     state, spec = JudgeState(root), parse_spec({**SPEC, "min_score": 1.5}, Path("/cfg"))
     facts = {"base_commit": "a" * 40, "tester": {"commit": COMMIT, "root": str(repo_root())},
              "toolchains": {"gcc": {"name": "gcc", "version": "14.2.1"}}, "ready": True,
-             "hidden": {"dir": "/h", "seed_commitment": "ab" * 32, "cases": 4}, **over}
+             "hidden": HIDDEN, **over}
     root.mkdir(exist_ok=True)
     state.save(spec, facts)
     return state, spec, facts
@@ -180,8 +181,10 @@ def test_damaged_spec_refused(tmp_path: Path, over: dict) -> None:
 
 @pytest.mark.parametrize("over", [
     {"toolchains": "gcc"}, {"toolchains": None}, {"toolchains": {}}, {"toolchains": {"gcc": "14.2"}},
-    {"base_commit": None}, {"base_commit": 3}, {"hidden": None}, {"hidden": "/h"}, {"hidden": {}},
-    {"hidden": {"dir": "/h", "seed_commitment": 3}},
+    {"base_commit": None}, {"base_commit": 3}, {"base_commit": "main"}, {"base_commit": "a" * 39},
+    {"hidden": None}, {"hidden": "/h"}, {"hidden": {}}, *({"hidden": {**HIDDEN, **bad}} for bad in (
+        {"dir": "h"}, {"dir": None}, {"seed_commitment": 3}, {"seed_commitment": "xyz"},
+        {"cases": None}, {"cases": 0}, {"cases": True}, {"cases": "4"})),
 ])
 def test_damaged_facts_refused(tmp_path: Path, monkeypatch, over: dict) -> None:
     _saved(tmp_path / "st", **over)
