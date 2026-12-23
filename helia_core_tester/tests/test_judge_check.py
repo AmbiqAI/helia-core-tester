@@ -124,8 +124,8 @@ def desk(tmp_path: Path, monkeypatch) -> Desk:
     monkeypatch.setenv("ATFE_ROOT", str(tmp_path / "atfe"))
     (tmp_path / "atfe" / "bin").mkdir(parents=True)
     (tmp_path / "atfe" / "bin" / "clang").touch(mode=0o755)
-    desk = Desk(tmp_path)
     own_cases(monkeypatch, tmp_path / "tester")
+    desk = Desk(tmp_path)
     for module in (judge_cli, judge_state):
         monkeypatch.setattr(module, "tester_state", lambda root: desk.tester)
     monkeypatch.setattr(judge, "run_bounded", desk.run_tester)

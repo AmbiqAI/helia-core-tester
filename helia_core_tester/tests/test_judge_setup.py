@@ -936,7 +936,7 @@ def test_pin_tester_shares_check(monkeypatch) -> None:
             setup.pin_tester(SimpleNamespace(tester=Path("/none")), sha)
 
 
-@pytest.mark.parametrize("change", ["edit", "remove", "add"])
+@pytest.mark.parametrize("change", ["edit", "remove", "add", "damage"])
 def test_changed_cases_refused(bench: Bench, monkeypatch, change: str) -> None:
     root = generated_tests_dir(bench.tmp / "tester", "cortex-m55", "int") / "ConvolutionFunctions"
 
@@ -954,6 +954,8 @@ def test_changed_cases_refused(bench: Bench, monkeypatch, change: str) -> None:
     judge_cli.check_files(*load_ready(bench.state))
     if change == "remove":
         shutil.rmtree(root / "v0")
+    elif change == "damage":
+        (root / "v0" / "descriptor.yaml").write_text("a: [")
     else:
         write("v0" if change == "edit" else "v1", text="2")
     with pytest.raises(StateError, match="changed since setup"):

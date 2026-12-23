@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import typer
@@ -457,6 +458,25 @@ def test_setup_refused_during_eval(bench: Bench, monkeypatch) -> None:  # noqa: 
     assert bench.setup()["status"] == "ready"
 
 
+def test_interrupt_waits_for_board(tmp_path: Path) -> None:
+    path, ended = tmp_path / "lock", tmp_path / "ended"
+    # The board job cleans up before it exits.
+    job = f"trap 'sleep 1; touch {ended}; exit 1' TERM; echo up; while :; do sleep 0.05; done"
+    code = ("import signal, sys; from pathlib import Path\n"
+            # Background shells start jobs with it ignored.
+            "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "from helia_core_tester.judge import cli\n"
+            "with cli.file_lock(Path(sys.argv[1])) as lock:\n"
+            "    cli.board_runner(lock, 60)(['sh', '-c', sys.argv[2]])\n")
+    parent = subprocess.Popen([sys.executable, "-c", code, str(path), job], stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True)
+    assert parent.stdout.readline() == "up\n"
+    parent.send_signal(signal.SIGINT)
+    with file_lock(path, time.monotonic() + 20):
+        assert ended.exists()
+    parent.wait()
+
+
 def test_board_run_outlives_judge(tmp_path: Path) -> None:
     path = tmp_path / "lock"
     code = ("import sys; from pathlib import Path\n"
@@ -488,9 +508,9 @@ def test_cut_short_leg(monkeypatch, passed: int, given: int, code: int) -> None:
 
     def leg(cmd, **options):
         clock[0] += passed
-        return subprocess.CompletedProcess(cmd, cmd[0])
+        return SimpleNamespace(returncode=cmd[0], communicate=lambda: ("", None))
 
-    monkeypatch.setattr(judge_cli.subprocess, "run", leg)
+    monkeypatch.setattr(judge_cli.subprocess, "Popen", leg)
     runner = judge_cli.board_runner(3, 300)
     # A quick failure says nothing about speed.
     runner([1, "timeout", "300"])

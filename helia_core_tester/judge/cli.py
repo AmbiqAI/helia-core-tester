@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import typer
+import yaml
 
 from helia_core_tester.agent_loop.judge import (
     MIN_EVAL_S, TIMED_OUT, _budget, disasm_text, judge_tree, run_check, toolchain_drift,
@@ -268,8 +269,13 @@ def public_cases(spec: JudgeSpec) -> list[Path]:
     """Generated folders the board runs read."""
     select = CaseSelection((spec.op,), (spec.dtype,), spec.case_ids)
     cpu = normalize_cpu(resolve_board(spec.board).cpu)
-    return [case.directory for suite in normalize_suites(run_suite(select.dtypes) or "int") for family in bridged_families()
-            for case in discover_generated_tests(repo_root(), cpu=cpu, family=family, suite=suite, select=select)]
+    try:
+        return [case.directory for suite in normalize_suites(run_suite(select.dtypes) or "int")
+                for family in bridged_families()
+                for case in discover_generated_tests(repo_root(), cpu=cpu, family=family, suite=suite, select=select)]
+    except (yaml.YAMLError, AttributeError, KeyError, TypeError, ValueError):
+        # A damaged case counts as changed.
+        return []
 
 
 def step_digest(run: Setup, path: Path) -> str:
@@ -579,13 +585,21 @@ def board_runner(lock: int, full_s: int) -> Callable[..., subprocess.CompletedPr
         nonlocal slowest
         began = time.monotonic()
         # Board runs hold the lock too.
-        proc = subprocess.run(cmd, pass_fds=(lock,), **options)
-        if proc.returncode == 0:
+        proc = subprocess.Popen(cmd, pass_fds=(lock,), **options)
+        try:
+            out, _ = proc.communicate()
+        except BaseException:
+            # farm-agent stops its job, then exits.
+            proc.terminate()
+            proc.wait()
+            raise
+        code = proc.returncode
+        if code == 0:
             slowest = max(slowest, time.monotonic() - began)
-        elif proc.returncode == TIMED_OUT and int(cmd[cmd.index("timeout") + 1]) < min(slowest or full_s, full_s):
+        elif code == TIMED_OUT and int(cmd[cmd.index("timeout") + 1]) < min(slowest or full_s, full_s):
             # Less time than a passing leg took.
-            proc.returncode = EXIT_ERROR
-        return proc
+            code = EXIT_ERROR
+        return subprocess.CompletedProcess(cmd, code, stdout=out)
 
     return run
 
