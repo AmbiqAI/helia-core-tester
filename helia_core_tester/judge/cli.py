@@ -517,7 +517,7 @@ def brief_command(
     try:
         commit = tester_state(repo_root())["commit"]
         paths, spec, facts = load_ready(state.resolve())
-        # A brief needs no compiler.
+        # A new compiler changes no facts.
         check_steps(paths, spec, facts)
         body = render_brief(spec, baseline_rows(paths.baseline(spec.leg_names[0])))
         body["facts"]["base_commit"] = facts["base_commit"]

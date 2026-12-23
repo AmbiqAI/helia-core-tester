@@ -17,11 +17,12 @@ from helia_core_tester import __version__
 from helia_core_tester.agent_loop.prompt import BRIEF_TEMPLATE, render_brief, render_prompt
 from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
+from helia_core_tester.hardware.candidate_check import FROZEN_FILES
 from helia_core_tester.hardware.candidate_eval import RunSpec
 from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import cli as judge_cli
 from helia_core_tester.tests.test_agent_loop import (  # noqa: F401
-    CONV_ROWS, DW_ROWS, PATHS, _campaign, atfe_root,
+    CONV_ROWS, DW_ROWS, PATHS, SOFTMAX_ROWS, START_DIFF, TC_ROWS, _campaign, atfe_root,
 )
 from helia_core_tester.tests.test_judge_check import COMMIT, Desk, _files, desk  # noqa: F401
 
@@ -30,10 +31,6 @@ HEAD = {"schema": "judge-brief", "schema_version": 1,
         "judge": {"name": "hct-kernel", "version": __version__, "commit": COMMIT}}
 
 GOLDENS = Path(__file__).parent / "fixtures" / "judge_brief"
-DIFF = b"--- base/Source/a.c\n+++ agent/Source/ConvolutionFunctions/arm_convolve_s8.c\n@@ -1 +1 @@\n-a\n+b\n"
-TC_ROWS = [{"case_id": "a", "timed_symbol": "arm_transpose_conv_s16", "inner_symbol": "", "cycles_per_mac": "9.0"}]
-SOFTMAX_ROWS = [{"case_id": "a", "timed_symbol": "arm_softmax_s8", "inner_symbol": "", "cycles_per_mac": "",
-                 "cycles_per_op": "780.0"}]
 UNTIMED_ROWS = [{**DW_ROWS[0], "cycles_per_mac": ""}]
 # Name -> campaign keys, rows, start patch.
 VARIANTS = {
@@ -41,7 +38,7 @@ VARIANTS = {
     "sram": ({"legs": ["tcm", "mram", "sram"]}, DW_ROWS, None),
     "sram-no-mram": ({"legs": ["tcm", "sram"]}, DW_ROWS, None),
     "convolve-start": ({"op": "Convolve", "legs": ["tcm"], "evals": 8, "start_notes": "- 1x1 path vectorized."},
-                       CONV_ROWS, DIFF),
+                       CONV_ROWS, START_DIFF),
     "transpose-conv": ({"op": "TransposeConv", "dtype": "S16", "legs": ["tcm"]}, TC_ROWS, None),
     "softmax": ({"op": "Softmax", "legs": ["tcm"]}, SOFTMAX_ROWS, None),
     "both-toolchains": ({"toolchains": ["gcc", "atfe"]}, DW_ROWS, None),
@@ -78,11 +75,14 @@ def brief_of(name: str) -> dict:
 @pytest.mark.parametrize("name", VARIANTS)
 def test_brief_has_no_driver_text(name: str, atfe_root: Path) -> None:  # noqa: F811
     brief = brief_of(name)
-    assert list(brief["sections"]) == ["intro", "task", "legs", "verdict"]
+    assert list(brief["sections"]) == ["intro", "task", "legs", "verdict", "notes"]
     prompt = prompt_text(name)
-    for section in brief["sections"].values():
-        assert section in brief["text"] and section in prompt and section == section.strip()
-    for word in ("evals", "submit", "Bash", "size phase", "disasm", "/w/", "working directory", "git tag", "previous attempt", "secret_route", "h0123"):
+    for part, section in brief["sections"].items():
+        assert section in brief["text"] and section == section.strip()
+        # The agent loop covers the notes itself.
+        assert (section in prompt) == (part != "notes")
+    for word in ("evals", "submit", "Bash", "size phase", "disasm", "/w/", "working directory", "git tag",
+                 "previous attempt", "secret_route", "h0123"):
         assert word not in json.dumps(brief)
 
 
@@ -98,7 +98,8 @@ def test_facts_one_toolchain() -> None:
                     "ceiling": 0.5}],
         "legs": [{"name": "tcm", "placement": "tcm", "toolchain": "gcc"},
                  {"name": "mram", "placement": "mram", "toolchain": "gcc"}],
-        "gates": [["tcm", "mram"]], "toolchains": ["gcc"], "edit_paths": ["Source/", "Include/"],
+        "gates": [["tcm", "mram"]], "toolchains": ["gcc"], "min_score": 0.005,
+        "frozen_files": list(FROZEN_FILES), "edit_paths": ["Source/", "Include/"],
         "read_deny": ["Tests/"]}
 
 
@@ -119,6 +120,14 @@ def test_untimed_route_is_null(cycles: str) -> None:
     route = brief["facts"]["routes"][0]
     assert (route["cases"], route["median"], route["best"], brief["facts"]["median"]) == (1, None, None, None)
     assert "median n/a cycles/op, best n/a" in brief["text"] and json.dumps(brief, allow_nan=False)
+
+
+def test_notes_name_bar_and_locks() -> None:
+    assert "above 0.005 (about 0.5 % faster)" in brief_of("depthwise")["sections"]["notes"]
+    brief = render_brief(_campaign(min_score=0.05).spec(), DW_ROWS)
+    notes = brief["sections"]["notes"]
+    assert "above 0.05 (about 5.1 % faster)" in notes and brief["facts"]["min_score"] == 0.05
+    assert all(f"`{name}`" in notes for name in (*FROZEN_FILES, "Tests/", "check.findings", "build"))
 
 
 def test_template_ships_in_wheel() -> None:

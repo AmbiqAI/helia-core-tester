@@ -752,17 +752,18 @@ uv run helia_core_tester judge brief --state ~/judge/dw-s8
 
 It prints what a kernel author needs to know as one JSON object
 (`helia_core_tester/judge/schemas/judge-brief.schema.json`). It needs no
-board, takes no lock and writes nothing. A changed compiler does not matter
+board, takes no lock and leaves the state as it is. A changed compiler does not matter
 here, but `check` and `eval` refuse it. The agent loop's prompt uses the same text.
 
-- `sections`: the text in four parts. `intro` and `task` give the goal, the
+- `sections`: the text in five parts. `intro` and `task` give the goal, the
   routes with their speed on the base tree, and the rules. `legs` says how
   legs run. `verdict` says how to read a result: it names `legs.<leg>`
-  fields, which `judge eval` prints under `extras.legs.<leg>`.
-- `text`: all four parts joined.
+  fields, which `judge eval` prints under `extras.legs.<leg>`. `notes` adds
+  the pass bar, locked files and where a refused candidate's errors are.
+- `text`: all five parts joined.
 - `facts`: the same as data: target, CPU, case counts, median, `routes`,
   `legs`, `gates` (the second placement waits for the first), `toolchains`,
-  `edit_paths` and `read_deny` (folders the author must not read). A
+  `min_score`, `frozen_files`, `edit_paths` and `read_deny` (folders the author must not read). A
   number nobody measured is null.
 
 Hidden cases are only counted. On failure, `reason` replaces `text`,
@@ -772,7 +773,7 @@ Hidden cases are only counted. On failure, `reason` replaces `text`,
 |---|---|
 | 0 | The brief was printed |
 | 2 | Wrong flags |
-| 3 | Setup is missing, unfinished or changed |
+| 3 | Setup is missing, unfinished or changed, or needs an ATfE clang that is missing |
 | 5 | The command crashed |
 
 ### Check a candidate without a board

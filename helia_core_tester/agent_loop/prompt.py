@@ -13,9 +13,11 @@ from typing import Any, Optional
 import jinja2
 
 from helia_core_tester.hardware.boards import resolve_board
+from helia_core_tester.hardware.candidate_check import FROZEN_FILES
 from helia_core_tester.hardware.candidate_eval import read_baseline
 from helia_core_tester.hardware.pmu_explain import classify_route, load_ceilings
 from helia_core_tester.hardware.score import load_bundle
+from helia_core_tester.judge.verdict import pass_bar
 
 from .config import AnySpec, Campaign
 from .judge import EDIT_TREES, READ_DENY
@@ -35,7 +37,8 @@ TOOLCHAIN_TEXT = {"gcc": " Built with gcc.", "atfe": " Built with ATfE clang."}
 # The route facts callers see.
 ROUTE_KEYS = ("timed", "inner", "cases", "median", "best", "ceiling")
 # Section headings, in the joined text only.
-TITLES = {"legs": "Eval legs:\n", "verdict": "Verdict fields, under `extras` in `judge eval` output:\n"}
+TITLES = {"legs": "Eval legs:\n", "verdict": "Verdict fields, under `extras` in `judge eval` output:\n",
+          "notes": "More rules, and results under `extras`:\n"}
 # Spaced, lowercase op names.
 OP_TEXT = {"DepthwiseConv": "depthwise convolution", "Convolve": "convolution", "FullyConnected": "fully connected",
            "TransposeConv": "transpose convolution", "Softmax": "softmax",
@@ -126,6 +129,7 @@ def brief_facts(spec: AnySpec, rows: list[dict]) -> dict[str, Any]:
         "median": round(statistics.median(cpms), 2) if cpms else None,
         "routes": route_facts(rows, board.cpu),
         "legs": [asdict(leg) for leg in spec.runs], "gates": _gates(spec), "toolchains": list(spec.toolchains),
+        "min_score": pass_bar(spec), "frozen_files": list(FROZEN_FILES),
         "edit_paths": [f"{tree}/" for tree in EDIT_TREES], "read_deny": [f"{tree}/" for tree in READ_DENY],
     }
 
@@ -151,6 +155,7 @@ def render_brief(spec: AnySpec, rows: list[dict]) -> dict[str, Any]:
         **facts, **compilers, "dtype_lower": spec.dtype.lower(), "is_depthwise": spec.op == "DepthwiseConv",
         "ceilings": ", ".join(sorted({r["ceiling_text"] for r in routes if r["ceiling_text"]})),
         "bases": sorted({r["basis"] for r in routes if r["basis"]}), "first_leg": spec.runs[0].name,
+        "min_gain_pct": f"{math.expm1(facts['min_score']) * 100:.2g}",
         "legs": [{"name": leg.name, "text": LEG_TEXT[leg.placement] + (TOOLCHAIN_TEXT[leg.toolchain] if named else "")}
                  for leg in spec.runs],
     })
@@ -167,6 +172,7 @@ def render_prompt(campaign: Campaign, rows: list[dict], paths: dict[str, Path],
     if start_diff is not None:
         start = {"files": _patch_files(start_diff), "lines": start_diff.count(b"\n"), "notes": campaign.start_notes}
     return _template(TEMPLATE).render(
-        brief=brief["sections"], base_ref=campaign.base_ref, cpu=brief["facts"]["cpu"], has_mve=brief["facts"]["has_mve"], **_compilers(campaign),
+        brief=brief["sections"], base_ref=campaign.base_ref, cpu=brief["facts"]["cpu"],
+        has_mve=brief["facts"]["has_mve"], **_compilers(campaign),
         evals=campaign.evals, size_evals=campaign.size_budget, start=start, **{k: str(v) for k, v in paths.items()},
     )

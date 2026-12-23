@@ -22,18 +22,19 @@
     "sections": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["intro", "task", "legs", "verdict"],
+      "required": ["intro", "task", "legs", "verdict", "notes"],
       "properties": {
         "intro": {"$ref": "#/$defs/word"}, "task": {"$ref": "#/$defs/word"},
-        "legs": {"$ref": "#/$defs/word"}, "verdict": {"$ref": "#/$defs/word"}
+        "legs": {"$ref": "#/$defs/word"}, "verdict": {"$ref": "#/$defs/word"},
+        "notes": {"$ref": "#/$defs/word"}
       }
     },
     "facts": {
       "type": "object",
       "additionalProperties": false,
       "required": ["op", "dtype", "op_text", "cpu", "cpu_text", "has_mve", "base_ref", "base_commit", "public_cases",
-                   "hidden_cases", "unit", "median", "routes", "legs", "gates", "toolchains", "edit_paths",
-                   "read_deny"],
+                   "hidden_cases", "unit", "median", "routes", "legs", "gates", "toolchains", "min_score",
+                   "frozen_files", "edit_paths", "read_deny"],
       "properties": {
         "op": {"$ref": "#/$defs/word"}, "dtype": {"$ref": "#/$defs/word"}, "op_text": {"$ref": "#/$defs/word"},
         "cpu": {"$ref": "#/$defs/word"}, "cpu_text": {"$ref": "#/$defs/word"}, "has_mve": {"type": "boolean"},
@@ -60,6 +61,7 @@
           }
         }},
         "gates": {"type": "array", "items": {"$ref": "#/$defs/words", "minItems": 2, "maxItems": 2}},
+        "min_score": {"type": "number"}, "frozen_files": {"$ref": "#/$defs/words"},
         "toolchains": {"$ref": "#/$defs/words"}, "edit_paths": {"$ref": "#/$defs/words"},
         "read_deny": {"$ref": "#/$defs/words"}
       }

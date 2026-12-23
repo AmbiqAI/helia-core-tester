@@ -675,6 +675,12 @@ PATHS = {"submit": Path("/w/bin/submit"), "check": Path("/w/bin/check"), "disasm
          "results": Path("/w/agent-results")}
 
 
+START_DIFF = b"--- base/Source/a.c\n+++ agent/Source/ConvolutionFunctions/arm_convolve_s8.c\n@@ -1 +1 @@\n-a\n+b\n"
+TC_ROWS = [{"case_id": "a", "timed_symbol": "arm_transpose_conv_s16", "inner_symbol": "", "cycles_per_mac": "9.0"}]
+SOFTMAX_ROWS = [{"case_id": "a", "timed_symbol": "arm_softmax_s8", "inner_symbol": "", "cycles_per_mac": "",
+                 "cycles_per_op": "780.0"}]
+
+
 def test_route_facts_skip_hidden() -> None:
     facts = route_facts(DW_ROWS, "cortex-m55")
     assert [(f["timed"], f["inner"], f["cases"], f["median"], f["best"]) for f in facts] == [
@@ -707,9 +713,8 @@ def test_prompt_sram_leg() -> None:
 
 def test_prompt_convolve_has_no_depthwise() -> None:
     camp = _campaign(op="Convolve", legs=["tcm"], evals=8)
-    diff = b"--- base/Source/a.c\n+++ agent/Source/ConvolutionFunctions/arm_convolve_s8.c\n@@ -1 +1 @@\n-a\n+b\n"
     camp = Campaign(**{**camp.__dict__, "start_notes": "- 1x1 path vectorized."})
-    text = render_prompt(camp, CONV_ROWS, PATHS, start_diff=diff)
+    text = render_prompt(camp, CONV_ROWS, PATHS, start_diff=START_DIFF)
     assert "s8 convolution faster" in text and "depthwise" not in text.lower()
     assert "ceiling 0.125" in text and "leg `mram`" not in text and "you have 8 evaluations" in text
     assert "mram leg runs" not in text
@@ -718,16 +723,13 @@ def test_prompt_convolve_has_no_depthwise() -> None:
 
 
 def test_prompt_transpose_conv() -> None:
-    rows = [{"case_id": "a", "timed_symbol": "arm_transpose_conv_s16", "inner_symbol": "", "cycles_per_mac": "9.0"}]
-    text = render_prompt(_campaign(op="TransposeConv", dtype="S16", legs=["tcm"]), rows, PATHS)
+    text = render_prompt(_campaign(op="TransposeConv", dtype="S16", legs=["tcm"]), TC_ROWS, PATHS)
     assert "s16 transpose convolution faster" in text and "`arm_transpose_conv_s16`: 1 case" in text
     assert "depthwise" not in text.lower()
 
 
 def test_prompt_softmax_per_op() -> None:
-    rows = [{"case_id": "a", "timed_symbol": "arm_softmax_s8", "inner_symbol": "", "cycles_per_mac": "",
-             "cycles_per_op": "780.0"}]
-    text = render_prompt(_campaign(op="Softmax", legs=["tcm"]), rows, PATHS)
+    text = render_prompt(_campaign(op="Softmax", legs=["tcm"]), SOFTMAX_ROWS, PATHS)
     assert "s8 softmax faster" in text and "median 780.0 cycles/op" in text and "ceiling 4.0" in text
     assert "cycles per op" in text and "cycles/MAC" not in text
 
