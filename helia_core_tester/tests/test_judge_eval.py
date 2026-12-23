@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -12,19 +11,16 @@ import threading
 import time
 from pathlib import Path
 
-import click
 import pytest
 import typer
-from typer.testing import CliRunner
 
-from helia_core_tester.agent_loop import judge, loop
+from helia_core_tester.agent_loop import judge
 from helia_core_tester.agent_loop.legs import file_lock
-from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import cli as judge_cli
 from helia_core_tester.judge.state import CompilerChanged, StateError
-from helia_core_tester.tests.test_agent_loop import FakeBoard, _leg, _ok_check, ws  # noqa: F401
+from helia_core_tester.tests.test_agent_loop import FakeBoard, _leg
 from helia_core_tester.tests.test_judge_check import Desk, _files, desk  # noqa: F401
 from helia_core_tester.tests.test_judge_setup import Bench, bench  # noqa: F401
 from helia_core_tester.tests.test_judge_verdict import CODES, COMMIT, CRASH, HANG, HIDDEN, HangBoard, _outcome, _valid
@@ -44,12 +40,10 @@ class Court:
 
     def script(self, *outputs) -> None:
         self.board = HangBoard(list(outputs))
-        self.patch.setattr(judge_cli, "board_runner", lambda lock: self.board)
+        self.patch.setattr(judge_cli, "board_runner", lambda lock, full_s: self.board)
 
     def invoke(self, *extra: str, **paths: Path):
-        given = {"state": self.desk.root, "candidate": self.desk.candidate, "out": self.desk.out, **paths}
-        flags = [part for name, path in given.items() for part in (f"--{name}", str(path))]
-        return CliRunner().invoke(app, ["judge", "eval", *flags, *extra])
+        return self.desk.invoke(*extra, command="eval", **paths)
 
     def judge(self, *extra: str, saved: bool = True, **paths: Path) -> dict:
         """One valid verdict, on stdout and saved."""
@@ -63,9 +57,9 @@ class Court:
 
     def usage(self, *extra: str, **paths: Path) -> str:
         """A usage error prints no JSON."""
-        result = self.invoke(*extra, **paths)
-        assert result.exit_code == 2 and result.stdout == "" and self.board.calls == []
-        return " ".join(click.unstyle(result.stderr).replace("│", " ").split())
+        assert self.board.calls == []
+        self.desk.calls.clear()
+        return self.desk.refused(*extra, command="eval", **paths)
 
 
 @pytest.fixture
@@ -257,7 +251,7 @@ def test_verdict_replaces_links(court: Court, monkeypatch) -> None:
             (court.desk.out / name).symlink_to(victim)
         return board(cmd, **kwargs)
 
-    monkeypatch.setattr(judge_cli, "board_runner", lambda lock: linking)
+    monkeypatch.setattr(judge_cli, "board_runner", lambda lock, full_s: linking)
     assert court.judge()["status"] == "fail"
     assert victim.read_text() == "keep" and not (court.desk.out / "verdict.json").is_symlink()
 
@@ -270,7 +264,7 @@ def test_hidden_ids_stay_out(court: Court) -> None:
         kwargs["stderr"].write(f"{HIDDEN} text\n")
         return real(cmd, **kwargs)
 
-    court.patch.setattr(judge_cli, "board_runner", lambda lock: noisy)
+    court.patch.setattr(judge_cli, "board_runner", lambda lock, full_s: noisy)
     assert court.judge()["stage"] == "board" and HIDDEN not in court.stdout + court.stderr
     # Raw files keep them for the operator.
     for name in ("eval.tcm.1.json", "eval.mram.2.json", "eval.mram.err"):
@@ -387,7 +381,7 @@ def test_evals_never_overlap(court: Court) -> None:
         assert not other.exists()
         return board(cmd, **kwargs)
 
-    court.patch.setattr(judge_cli, "board_runner", lambda lock: second)
+    court.patch.setattr(judge_cli, "board_runner", lambda lock, full_s: second)
     assert court.judge()["status"] == "fail" and seen == [BUSY]
     court.script(_leg("fail"))
     assert court.judge(out=court.desk.tmp / "out2")["status"] == "fail"
@@ -452,7 +446,7 @@ def test_setup_refused_during_eval(bench: Bench, monkeypatch) -> None:  # noqa: 
         seen.append(bench.setup())
         return board(cmd, **kwargs)
 
-    monkeypatch.setattr(judge_cli, "board_runner", lambda lock: during)
+    monkeypatch.setattr(judge_cli, "board_runner", lambda lock, full_s: during)
     assert court.judge()["status"] == "fail" and bench.steps == []
     assert [(out["status"], out["reason"]) for out in seen] == [("refused", "Another setup is using this state")]
     # Afterwards both work again.
@@ -464,7 +458,7 @@ def test_board_run_outlives_judge(tmp_path: Path) -> None:
     code = ("import sys; from pathlib import Path\n"
             "from helia_core_tester.judge import cli\n"
             "with cli.file_lock(Path(sys.argv[1])) as lock:\n"
-            "    cli.board_runner(lock)(['sh', '-c', 'echo up; sleep 2'])\n")
+            "    cli.board_runner(lock, 60)(['sh', '-c', 'echo up; sleep 2'])\n")
     parent = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE, text=True)
     assert parent.stdout.readline() == "up\n"
     parent.send_signal(signal.SIGKILL)
@@ -475,19 +469,38 @@ def test_board_run_outlives_judge(tmp_path: Path) -> None:
         pass
 
 
-# --- the agent loop stays as it was -----------------------------------------------------
+# --- hangs and short legs ---------------------------------------------------------------
 
 
-def test_agent_loop_unchanged(ws, capsys, monkeypatch) -> None:  # noqa: F811
-    monkeypatch.delenv("HCT_BLOB_STORE", raising=False)
-    board = FakeBoard([_leg("fail")])
-    assert loop.submit(ws, runner=board, checker=_ok_check) == 1
-    call = board.calls[0]
-    assert re.fullmatch(r"2[34]\d", call[6])
-    assert [*call[:6], *call[7:]] == [
-        "farm-agent", "run", "apollo330mP_evb", "--reason", "agent-loop dw-s8 001 tcm", "--timeout", "--", "timeout",
-        "300", "uv", "--directory", str(ws.tester), "run", "-q", "helia_core_tester", "candidate", "eval", "--kernels",
-        str(ws.submit_dir / "tree"), "--baseline", str(ws.baseline("tcm"))]
-    diff = re.sub(rb"\t.*", b"", (ws.ledger / "001.diff").read_bytes())
-    assert diff == (b"diff -ruN base/Source/a.c submit/tree/Source/a.c\n--- base/Source/a.c\n+++ submit/tree/Source/a.c\n"
-                    b"@@ -1 +1 @@\n-int a;\n+int a = 1;\n")
+@pytest.mark.parametrize("passed, given, code", [
+    # Nothing ran yet: only a full slot counts.
+    (0, 300, 124), (0, 299, 5),
+    # A passing leg took 100 s.
+    (100, 101, 124), (100, 99, 5), (400, 300, 124), (400, 299, 5),
+])
+def test_cut_short_leg(monkeypatch, passed: int, given: int, code: int) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(judge_cli.time, "monotonic", lambda: clock[0])
+
+    def leg(cmd, **options):
+        clock[0] += passed
+        return subprocess.CompletedProcess(cmd, cmd[0])
+
+    monkeypatch.setattr(judge_cli.subprocess, "run", leg)
+    runner = judge_cli.board_runner(3, 300)
+    # A quick failure says nothing about speed.
+    runner([1, "timeout", "300"])
+    if passed:
+        runner([0, "timeout", "300"])
+    assert runner([judge.TIMED_OUT, "timeout", str(given)]).returncode == code
+
+
+def test_cut_short_is_infra(court: Court, monkeypatch) -> None:
+    monkeypatch.setattr(judge_cli, "board_runner", REAL_RUNNER)
+    tools = court.desk.tmp / "bin"
+    tools.mkdir()
+    (tools / "farm-agent").write_text("#!/bin/sh\nexit 124\n")
+    (tools / "farm-agent").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    assert _outcome(court.judge("--deadline-s", "200"))[:3] == ("error", "board", "infra")
+    assert _outcome(court.judge(out=court.desk.tmp / "out2"))[:3] == ("error", "run", "candidate")

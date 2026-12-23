@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -95,10 +96,10 @@ class Desk:
         lib.touch()
         return subprocess.CompletedProcess(cmd, 0)
 
-    def invoke(self, *extra: str, **paths: Path):
+    def invoke(self, *extra: str, command: str = "check", **paths: Path):
         given = {"state": self.root, "candidate": self.candidate, "out": self.out, **paths}
         flags = [part for name, path in given.items() for part in (f"--{name}", str(path))]
-        return CliRunner().invoke(app, ["judge", "check", *flags, *extra])
+        return CliRunner().invoke(app, ["judge", command, *flags, *extra])
 
     def check(self, *extra: str, code: int = 0) -> dict:
         """One JSON document that fits the schema."""
@@ -110,9 +111,9 @@ class Desk:
         self.stderr = result.stderr
         return out
 
-    def refused(self, *extra: str, **paths: Path) -> str:
+    def refused(self, *extra: str, command: str = "check", **paths: Path) -> str:
         """A usage error prints no JSON."""
-        result = self.invoke(*extra, **paths)
+        result = self.invoke(*extra, command=command, **paths)
         assert result.exit_code == 2 and result.stdout == "" and self.calls == []
         # Rich may wrap and box the text.
         return " ".join(click.unstyle(result.stderr).replace("│", " ").split())
@@ -210,6 +211,16 @@ def test_unmeasured_size(desk: Desk, monkeypatch, toolchains) -> None:
     assert (out["stage"], out["reason"]) == ("build", "Could not measure the code size")
     assert "size failed" in json.dumps(out["extras"]["code_size"])
     assert desk.check("--disasm", "arm_fn", code=2)["reason"] == "no build yet: run check first"
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.ENOTDIR, errno.ELOOP])
+def test_tree_changes_while_copied(desk: Desk, monkeypatch, code: int) -> None:
+    def vanished(*_):
+        raise OSError(code, "gone")
+
+    monkeypatch.setattr(judge, "copy_tree", vanished)
+    out = desk.check(code=1)
+    assert out["stage"] == "check" and "Cannot copy the tree" in out["extras"]["check"]["error"]
 
 
 def test_busy_build_times_out(desk: Desk, monkeypatch) -> None:

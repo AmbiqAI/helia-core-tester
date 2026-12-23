@@ -927,3 +927,25 @@ def test_pin_tester_shares_check(monkeypatch) -> None:
     for sha in (None, COMMIT):
         with pytest.raises(InitError, match=r"^Tester .* is dirty or unknown; commit it\.$"):
             setup.pin_tester(SimpleNamespace(tester=Path("/none")), sha)
+
+
+@pytest.mark.parametrize("change", ["edit", "remove"])
+def test_changed_cases_refused(bench: Bench, monkeypatch, change: str) -> None:
+    root = bench.tmp / "generated"
+    monkeypatch.setattr(judge_cli, "generated_tests_root", lambda _: root)
+    for name in ("v0", "other"):
+        (root / "int/cortex-m55/op" / name).mkdir(parents=True)
+        (root / "int/cortex-m55/op" / name / "a.c").write_text("1")
+    assert bench.setup()["status"] == "ready"
+    paths, spec, facts = load_ready(bench.state)
+    monkeypatch.setattr(judge_cli, "toolchain_drift", lambda *_: False)
+    # Cases this judge never measured may change.
+    (root / "int/cortex-m55/op/other/a.c").write_text("2")
+    judge_cli.check_files(paths, spec, facts)
+    measured = root / "int/cortex-m55/op/v0/a.c"
+    measured.write_text("2") if change == "edit" else measured.unlink()
+    with pytest.raises(StateError, match="changed since setup"):
+        judge_cli.check_files(paths, spec, facts)
+    # Setup measures again, then works.
+    assert bench.setup()["status"] == "ready"
+    judge_cli.check_files(*load_ready(bench.state))

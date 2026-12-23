@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import itertools
 import json
@@ -13,25 +14,26 @@ import traceback
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import typer
 
 from helia_core_tester.agent_loop.judge import (
-    MIN_EVAL_S, _budget, disasm_text, judge_tree, run_check, toolchain_drift,
+    MIN_EVAL_S, TIMED_OUT, _budget, disasm_text, judge_tree, run_check, toolchain_drift,
 )
 from helia_core_tester.agent_loop.legs import LockBusy, file_lock
 from helia_core_tester.agent_loop.setup import (
     OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree, tree_at,
 )
 from helia_core_tester.agent_loop.workspace import InitError
-from helia_core_tester.core.path_layout import artifacts_root
+from helia_core_tester.core.cpu_targets import normalize_cpu
+from helia_core_tester.core.path_layout import artifacts_root, generated_tests_root
 from helia_core_tester.generation.random_shapes import seed_commitment
 from helia_core_tester.hardware.boards import repo_root, resolve_board
 from helia_core_tester.hardware.candidate_eval import BASELINE_FILE, EXIT_ERROR, GRAPH_FILE, read_baseline
 from helia_core_tester.hardware.errors import RunRefused
+from helia_core_tester.hardware.generated_test_bridge import HW_CASE_SUFFIX
 from helia_core_tester.hardware.hardware_pipeline import hidden_record
 from helia_core_tester.hardware.harness_lock import tester_state
 from helia_core_tester.hardware.score import EXIT_REFUSED
@@ -260,6 +262,20 @@ def tree_digest(paths: list[Path]) -> str:
     return digest.hexdigest()
 
 
+def public_cases(run: Setup, baseline: Path) -> list[Path]:
+    """Generated folders of the measured cases."""
+    root = generated_tests_root(repo_root())
+    cpu, folders = normalize_cpu(resolve_board(run.spec.board).cpu), set()
+    for file in baseline.glob("bundles/*/cases.json"):
+        try:
+            names = [case["case_id"].removesuffix(HW_CASE_SUFFIX) for case in json.loads(file.read_bytes())]
+        except (ValueError, TypeError, KeyError, AttributeError):
+            # Its own digest catches damage.
+            continue
+        folders.update(folder for name in names for folder in root.glob(f"*/{cpu}/*/{glob.escape(name)}"))
+    return sorted(folders)
+
+
 def step_digest(run: Setup, path: Path) -> str:
     """What evals read from a finished step."""
     if path == run.hidden:
@@ -267,7 +283,8 @@ def step_digest(run: Setup, path: Path) -> str:
         return tree_digest([artifacts_root(path) / name for name in ("generated_tests", "random_shapes")])
     if path.parent == run.state.root / "baselines":
         # Evals add logs and a snapshot.
-        return tree_digest([path / name for name in (BASELINE_FILE, GRAPH_FILE, "bundles", "kernels.git")])
+        parts = [path / name for name in (BASELINE_FILE, GRAPH_FILE, "bundles", "kernels.git")]
+        return tree_digest([*parts, *public_cases(run, path)])
     return tree_digest([path])
 
 
@@ -558,9 +575,23 @@ def claim_new(out: Path) -> None:
         raise typer.BadParameter(f"Cannot use the folder: {exc.strerror}", param_hint="--out") from None
 
 
-def board_runner(lock: int) -> Callable[..., subprocess.CompletedProcess]:
-    """Board runs hold the lock too."""
-    return partial(subprocess.run, pass_fds=(lock,))
+def board_runner(lock: int, full_s: int) -> Callable[..., subprocess.CompletedProcess]:
+    """Run legs; blame only fairly timed hangs."""
+    slowest = 0.0
+
+    def run(cmd: list[str], **options: Any) -> subprocess.CompletedProcess:
+        nonlocal slowest
+        began = time.monotonic()
+        # Board runs hold the lock too.
+        proc = subprocess.run(cmd, pass_fds=(lock,), **options)
+        if proc.returncode == 0:
+            slowest = max(slowest, time.monotonic() - began)
+        elif proc.returncode == TIMED_OUT and int(cmd[cmd.index("timeout") + 1]) < min(slowest or full_s, full_s):
+            # Less time than a passing leg took.
+            proc.returncode = EXIT_ERROR
+        return proc
+
+    return run
 
 
 def check_sized(paths: JudgeState, spec: JudgeSpec, *args: Any) -> tuple[bool, dict[str, Any]]:
@@ -575,8 +606,8 @@ def judge_candidate(paths: JudgeState, spec: JudgeSpec, facts: dict[str, Any], c
     commit = facts["tester"]["commit"]
     if _budget(spec, deadline) is None:
         return unjudged_core("error", "board", "Too little time left for a board run", commit, spec)
-    judged = judge_tree(paths, spec, facts, candidate, area, label, area, deadline, board_runner(lock), check_sized,
-                        reason_prefix="judge")
+    judged = judge_tree(paths, spec, facts, candidate, area, label, area, deadline,
+                        board_runner(lock, spec.eval_timeout_s), check_sized, reason_prefix="judge")
     if size_failed(judged.checked.get("code_size") or {}, spec):
         return unjudged_core("error", "build", UNSIZED, commit, spec)
     return kernel_core(judged, spec, facts)

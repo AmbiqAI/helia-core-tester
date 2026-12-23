@@ -36,7 +36,7 @@ RETRY_PAUSE_S = 30
 # `timeout` exits 124 on expiry.
 TIMED_OUT = 124
 # Copy errors only a candidate causes.
-COPY_ERRORS = (errno.EACCES, errno.ENAMETOOLONG)
+COPY_ERRORS = (errno.EACCES, errno.ENAMETOOLONG, errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
 # Least lock wait and eval time.
 MIN_LOCK_S = 10
 MIN_EVAL_S = 60

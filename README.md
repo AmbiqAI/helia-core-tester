@@ -786,6 +786,8 @@ uv run helia_core_tester judge eval --state ~/judge/dw-s8 --candidate ~/ns-cmsis
   at most.
 - `--deadline-s` (default 540) covers the whole eval. Too little time left
   for a board run is an `error` with source `infra`.
+- Do not clean or change the measured cases in `artifacts/generated_tests/`
+  after setup. Check and eval refuse until you run setup again.
 - One state runs one eval at a time. A second eval waits for the first,
   until 60 seconds before its deadline. `judge setup` is refused meanwhile.
 
@@ -822,6 +824,12 @@ or the setup failed, so the candidate was not judged: fix it or try again.
 Then there are no metrics, and `extras` holds no scores. `candidate` means
 the candidate caused the result. A candidate refused at stage `check` or
 `build` also has source `candidate`, though it never reached the board.
+Do not charge for those two: a timeout or a full disk there looks the same
+as the candidate's own fault.
+
+A leg that times out is the candidate's hang only if it had enough time:
+its full `eval_timeout_s`, or as long as a leg that passed. Otherwise the
+deadline cut it short, and the result is `error` at `board`, `infra`.
 
 Each leg's `candidate eval` verdict maps to the core like this. The worst
 leg that ran decides the overall status, and `pass` needs every leg.
