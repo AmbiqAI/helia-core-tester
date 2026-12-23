@@ -14,6 +14,7 @@ from typing import Any, Iterable, Optional
 from helia_core_tester.hardware.boards import repo_root
 
 from .config import Campaign
+from .judge import READ_DENY
 from .ledger import Ledger, passing_evals, phase_text
 from .legs import skipped
 from .prompt import baseline_rows, render_prompt
@@ -46,7 +47,8 @@ def agent_settings(ws: Workspace, campaign: Campaign, extra_denies: Iterable[Pat
             *(build for build, _ in sizes), root / "agent.tmp")
     files = (*(ref for _, ref in sizes), ws.state, ws.run_meta, ws.prompt, ws.settings)
     deny = [f"Read({_rule_path(d)}/**)" for d in dirs] + [f"Read({_rule_path(f)})" for f in files]
-    deny += [f"Read({_rule_path(ws.agent / 'Tests')}/**)", f"Read({_rule_path(campaign.secrets_dir)}/**)",
+    deny += [f"Read({_rule_path(ws.agent / tree)}/**)" for tree in READ_DENY]
+    deny += [f"Read({_rule_path(campaign.secrets_dir)}/**)",
              f"Read({_rule_path(campaign.kernels_repo)}/**)", "Read(~/.claude/**)"]
     deny += [f"Read({_rule_path(p)}/**)" for p in extra_denies]
     deny += ["WebFetch", "WebSearch"]

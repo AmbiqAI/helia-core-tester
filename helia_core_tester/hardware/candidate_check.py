@@ -148,7 +148,9 @@ _EMPTY_TAR = bytes(1024)
 # Largest kernel file today: 0.5 MiB.
 MAX_FILE_BYTES = 4 << 20
 # Ignore user and system git config.
-_GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_REPLACE_OBJECTS": "1"}
+# Status must not rewrite the index.
+_GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0"}
 
 
 # Never let repo config run code.

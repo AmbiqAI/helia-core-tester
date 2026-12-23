@@ -30,6 +30,8 @@ from .legs import SKIPPED, LockBusy, file_lock, is_infra, merge_legs, skip_reaso
 from .workspace import Workspace, kernel_lib
 
 EDIT_TREES = ("Source", "Include")
+# Trees a candidate author must not read.
+READ_DENY = ("Tests",)
 FN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 DISASM_LINES = 600
 BUILD_ERRORS = 40

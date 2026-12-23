@@ -25,7 +25,7 @@ uv run helia_core_tester --help
 - `uv run helia_core_tester score <baseline...> --candidate <bundle> --check <check.json>` (`--no-check` instead, for humans scoring harness changes; `candidate eval` runs this for you)
 - `uv run helia_core_tester candidate check <tree> --base <sha>`, `candidate baseline`, `candidate eval` (see [Agent loop](#agent-loop))
 - `uv run helia_core_tester agent-loop init|selftest|launch|status|stop` (see [Running an agent campaign](#running-an-agent-campaign))
-- `uv run helia_core_tester judge setup|check|eval` (see [Judge commands](#judge-commands))
+- `uv run helia_core_tester judge setup|brief|check|eval` (see [Judge commands](#judge-commands))
 
 Removed interfaces:
 - `gap-check` subcommand
@@ -743,6 +743,37 @@ unknown flag prints no JSON, just the usage error.
 | 2 | `invalid` | Bad spec or flags |
 | 3 | `refused` | Dirty tester, bad paths or seed, unknown kernels ref, or a state that is in use or does not match |
 | 5 | `error` | A build, board or generate step failed, or anything unexpected |
+
+### Print the task for a kernel author
+
+```bash
+uv run helia_core_tester judge brief --state ~/judge/dw-s8
+```
+
+It prints what a kernel author needs to know as one JSON object
+(`helia_core_tester/judge/schemas/judge-brief.schema.json`). It needs no
+board, takes no lock and writes nothing. A changed compiler does not matter
+here, but `check` and `eval` refuse it. The agent loop's prompt uses the same text.
+
+- `sections`: the text in four parts. `intro` and `task` give the goal, the
+  routes with their speed on the base tree, and the rules. `legs` says how
+  legs run. `verdict` says how to read a result: it names `legs.<leg>`
+  fields, which `judge eval` prints under `extras.legs.<leg>`.
+- `text`: all four parts joined.
+- `facts`: the same as data: target, CPU, case counts, median, `routes`,
+  `legs`, `gates` (the second placement waits for the first), `toolchains`,
+  `edit_paths` and `read_deny` (folders the author must not read). A
+  number nobody measured is null.
+
+Hidden cases are only counted. On failure, `reason` replaces `text`,
+`sections` and `facts`. A missing `--state` flag prints only the usage error.
+
+| Exit | Meaning |
+|---|---|
+| 0 | The brief was printed |
+| 2 | Wrong flags |
+| 3 | Setup is missing, unfinished or changed |
+| 5 | The command crashed |
 
 ### Check a candidate without a board
 
