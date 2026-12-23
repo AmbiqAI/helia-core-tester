@@ -7,17 +7,21 @@ import itertools
 import json
 import os
 import stat
+import subprocess
 import time
 import traceback
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import typer
 
-from helia_core_tester.agent_loop.judge import disasm_text, run_check, toolchain_drift
+from helia_core_tester.agent_loop.judge import (
+    MIN_EVAL_S, _budget, disasm_text, judge_tree, run_check, toolchain_drift,
+)
 from helia_core_tester.agent_loop.legs import LockBusy, file_lock
 from helia_core_tester.agent_loop.setup import (
     OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree, tree_at,
@@ -32,9 +36,11 @@ from helia_core_tester.hardware.hardware_pipeline import hidden_record
 from helia_core_tester.hardware.harness_lock import tester_state
 from helia_core_tester.hardware.score import EXIT_REFUSED
 
-from .spec import ConfigError, JudgeSpec, Leg, load_spec
-from .state import JudgeState, StateError, _facts_ok, _is_hex, check_tester, clean_commit, load_ready
-from .verdict import check_result, judge_identity, short_reason
+from .spec import NAME_RE, ConfigError, JudgeSpec, Leg, load_spec
+from .state import (
+    CompilerChanged, JudgeState, StateError, _facts_ok, _is_hex, check_tester, clean_commit, load_ready, write_state,
+)
+from .verdict import check_result, judge_identity, kernel_core, short_reason, unjudged_core
 
 judge_app = typer.Typer(help="Judge kernels against a recorded baseline.", no_args_is_help=True)
 
@@ -43,6 +49,10 @@ LOCK_FILE = ".setup.lock"
 # Marks a folder judge check made.
 CHECK_FILE = ".judge-check"
 CHECK_DEADLINE_S = 540
+# One eval owns a folder with this.
+EVAL_FILE = ".judge-eval"
+VERDICT_FILE = "verdict.json"
+UNSIZED = "Could not measure the code size"
 # A stopped first save leaves only these.
 LEFTOVERS = {LOCK_FILE, "judge.tmp"}
 HIDDEN_EXISTS = "Hidden folder already exists; use a new one"
@@ -421,7 +431,7 @@ def check_files(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> No
     if not same:
         raise StateError("Judge files changed since setup; run setup again")
     if toolchain_drift(spec, facts):
-        raise StateError("Compiler changed since setup; run setup again")
+        raise CompilerChanged("Compiler changed since setup; run setup again")
 
 
 def check_places(state: Path, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, out: Path) -> None:
@@ -504,7 +514,7 @@ def check_command(
                 result = check_result(extras, spec)
                 stage, reason, code = result["stage"], result["reason"], 1
             elif unsized:
-                stage, reason, code = "build", "Could not measure the code size", EXIT_ERROR
+                stage, reason, code = "build", UNSIZED, EXIT_ERROR
         else:
             marker = area / CHECK_FILE
             with file_lock(marker, deadline) if marker.exists() else nullcontext():
@@ -531,3 +541,87 @@ def check_command(
         "reason": reason, "judge": judge_identity(commit), "extras": extras,
     }, indent=2))
     raise typer.Exit(code)
+
+
+def claim_new(out: Path) -> None:
+    """Take a new or empty folder, once."""
+    try:
+        out.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if any(out.iterdir()):
+            raise FileExistsError
+        out.chmod(0o700)
+        # Only one of two evals creates it.
+        (out / EVAL_FILE).touch(exist_ok=False)
+    except FileExistsError:
+        raise typer.BadParameter("Folder must be new or empty", param_hint="--out") from None
+    except OSError as exc:
+        raise typer.BadParameter(f"Cannot use the folder: {exc.strerror}", param_hint="--out") from None
+
+
+def board_runner(lock: int) -> Callable[..., subprocess.CompletedProcess]:
+    """Board runs hold the lock too."""
+    return partial(subprocess.run, pass_fds=(lock,))
+
+
+def check_sized(paths: JudgeState, spec: JudgeSpec, *args: Any) -> tuple[bool, dict[str, Any]]:
+    """Check; an unmeasured size stops the legs."""
+    ok, checked = run_check(paths, spec, *args)
+    return ok and not size_failed(checked["code_size"], spec), checked
+
+
+def judge_candidate(paths: JudgeState, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, area: Path, label: str,
+                    deadline: float, lock: int) -> dict[str, Any]:
+    """Check, run every leg, map the result."""
+    commit = facts["tester"]["commit"]
+    if _budget(spec, deadline) is None:
+        return unjudged_core("error", "board", "Too little time left for a board run", commit, spec)
+    judged = judge_tree(paths, spec, facts, candidate, area, label, area, deadline, board_runner(lock), check_sized,
+                        reason_prefix="judge")
+    if size_failed(judged.checked.get("code_size") or {}, spec):
+        return unjudged_core("error", "build", UNSIZED, commit, spec)
+    return kernel_core(judged, spec, facts)
+
+
+@judge_app.command("eval")
+def eval_command(
+    state: Path = typer.Option(..., "--state", exists=True, file_okay=False, help="Finished judge state folder."),
+    candidate: Path = typer.Option(..., "--candidate", exists=True, file_okay=False, help="Kernels tree to judge."),
+    out: Path = typer.Option(..., "--out", file_okay=False, help="New or empty folder; keep agents out."),
+    label: str = typer.Option("eval", "--label", help="Names the files and the farm reason."),
+    deadline_s: int = typer.Option(540, "--deadline-s", min=1, help="Most seconds for the whole eval."),
+) -> None:
+    """Judge a candidate on the board; print one verdict."""
+    if not NAME_RE.fullmatch(label):
+        raise typer.BadParameter("Use lowercase letters, digits and dashes", param_hint="--label")
+    commit, spec, area = None, None, None
+    try:
+        deadline = time.monotonic() + deadline_s
+        commit = tester_state(repo_root())["commit"]
+        paths, spec, _ = load_ready(state.resolve())
+        with file_lock(paths.root / LOCK_FILE, deadline - MIN_EVAL_S) as lock:
+            # Setup may have run while we waited.
+            paths, spec, facts = load_ready(paths.root)
+            check_files(paths, spec, facts)
+            check_places(state, spec, facts, candidate, out)
+            folder = out.resolve()
+            claim_new(folder)
+            area = folder
+            verdict = judge_candidate(paths, spec, facts, candidate.resolve(), area, label, deadline, lock)
+    except typer.BadParameter:
+        raise
+    except CompilerChanged as exc:
+        verdict = unjudged_core("error", "setup", str(exc), commit, spec)
+    except StateError as exc:
+        verdict = unjudged_core("refused", "setup", str(exc), commit, spec)
+    except LockBusy:
+        verdict = unjudged_core("error", "board", "Another judge command is using this state", commit, spec)
+    except Exception as exc:
+        verdict = unjudged_core("error", "eval", crash_reason(exc), commit, spec)
+    if area is not None:
+        try:
+            # The same bytes as stdout.
+            write_state(area / VERDICT_FILE, verdict)
+        except Exception as exc:
+            verdict = unjudged_core("error", "eval", crash_reason(exc), commit, spec)
+    typer.echo(json.dumps(verdict, indent=2))
+    raise typer.Exit(verdict["exit_code"])

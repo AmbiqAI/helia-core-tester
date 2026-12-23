@@ -24,6 +24,10 @@ class StateError(RuntimeError):
     """The judge state is unusable."""
 
 
+class CompilerChanged(StateError):
+    """A compiler differs from setup's."""
+
+
 class JudgePaths(Protocol):
     """What the shared judge helpers use."""
 
