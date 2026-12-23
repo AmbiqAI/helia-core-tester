@@ -7,7 +7,7 @@ where = ["."]
 include = ["helia_core_tester*"]
 
 [tool.setuptools.package-data]
-"helia_core_tester.judge" = ["schemas/*.json"]
+"helia_core_tester.judge" = ["brief.md.j2", "schemas/*.json"]
 "helia_core_tester.mutation" = ["host/*.h", "host/*.c"]
 "helia_core_tester.agent_loop" = ["prompt.md.j2"]
 "helia_core_tester.generation" = ["descriptors/schema.json"]

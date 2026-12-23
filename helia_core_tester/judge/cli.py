@@ -25,6 +25,7 @@ from helia_core_tester.agent_loop.judge import (
     run_check, run_legs, toolchain_drift,
 )
 from helia_core_tester.agent_loop.legs import LockBusy, file_lock
+from helia_core_tester.agent_loop.prompt import baseline_rows, render_brief
 from helia_core_tester.agent_loop.setup import (
     OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree, tree_at,
 )
@@ -442,8 +443,8 @@ def setup_command(
     raise typer.Exit(EXIT[run.status])
 
 
-def check_files(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> None:
-    """Refuse a state that changed since setup."""
+def check_steps(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> None:
+    """Refuse files that changed since setup."""
     hidden = facts["hidden"] and Path(facts["hidden"]["dir"])
     run = Setup(dry_run=True, state=state, hidden=hidden, spec=spec, facts=facts)
     try:
@@ -453,6 +454,11 @@ def check_files(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> No
         same = False
     if not same:
         raise StateError("Judge files changed since setup; run setup again")
+
+
+def check_files(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> None:
+    """Refuse files or compilers changed since setup."""
+    check_steps(state, spec, facts)
     if toolchain_drift(spec, facts):
         raise CompilerChanged("Compiler changed since setup; run setup again")
 
@@ -500,6 +506,28 @@ def claim_out(out: Path, create: bool) -> None:
                 (out / CHECK_FILE).touch()
     except OSError as exc:
         raise typer.BadParameter(f"Cannot use the folder: {exc.strerror}", param_hint="--out") from None
+
+
+@judge_app.command("brief")
+def brief_command(
+    state: Path = typer.Option(..., "--state", help="Finished judge state folder."),
+) -> None:
+    """Print the task facts a kernel author needs."""
+    commit, code = None, 0
+    try:
+        commit = tester_state(repo_root())["commit"]
+        paths, spec, facts = load_ready(state.resolve())
+        # A new compiler changes no facts.
+        check_steps(paths, spec, facts)
+        body = render_brief(spec, baseline_rows(paths.baseline(spec.leg_names[0])))
+        body["facts"]["base_commit"] = facts["base_commit"]
+    except StateError as exc:
+        body, code = {"reason": short_reason(str(exc))}, EXIT_REFUSED
+    except Exception as exc:
+        body, code = {"reason": crash_reason(exc)}, EXIT_ERROR
+    head = {"schema": "judge-brief", "schema_version": 1, "judge": judge_identity(commit)}
+    typer.echo(json.dumps({**head, **body}, indent=2))
+    raise typer.Exit(code)
 
 
 @judge_app.command("check")

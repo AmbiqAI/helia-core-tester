@@ -146,12 +146,17 @@ def _metrics(legs: dict[str, dict], size: dict[str, Any], spec: JudgeSpec) -> li
     return out
 
 
+def pass_bar(spec: JudgeSpec) -> float:
+    """The score every leg must beat."""
+    return DEFAULT_MIN_SCORE if spec.min_score is None else spec.min_score
+
+
 def _document(result: dict[str, Any], source: Optional[str], commit: Optional[str], spec: Optional[JudgeSpec],
               **parts: Any) -> dict[str, Any]:
     """The judge-verdict v1 shape."""
     threshold = None
     if spec is not None:
-        threshold = DEFAULT_MIN_SCORE if spec.min_score is None else spec.min_score
+        threshold = pass_bar(spec)
     return _finite({
         "schema": "judge-verdict", "schema_version": 1, "status": result["status"],
         "exit_code": VERDICT_EXITS[result["status"]], "stage": result["stage"], "source": source,
