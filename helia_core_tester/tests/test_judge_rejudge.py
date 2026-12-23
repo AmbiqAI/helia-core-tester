@@ -300,6 +300,20 @@ def test_deadline_restarts_after_recording(retrial: Retrial, monkeypatch) -> Non
     assert late[0] >= 3000 and 500 < left <= 540
 
 
+def test_fresh_state_stays_locked(retrial: Retrial) -> None:
+    book, seen = retrial.court.farm, []
+
+    def booking(cmd, **options):
+        for root in (retrial.main, retrial.folder()):
+            with pytest.raises(judge.LockBusy), file_lock(root / judge_cli.LOCK_FILE, 0):
+                pass
+            seen.append(root)
+        return book(cmd, **options)
+
+    retrial.court.farm = booking
+    assert retrial.run()["status"] == "pass" and len(seen) == 2
+
+
 def test_evals_wait_meanwhile(retrial: Retrial, monkeypatch) -> None:
     seen = []
 

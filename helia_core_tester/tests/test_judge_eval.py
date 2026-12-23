@@ -16,7 +16,7 @@ import typer
 from typer.testing import CliRunner
 
 from helia_core_tester.agent_loop import judge
-from helia_core_tester.agent_loop.legs import file_lock
+from helia_core_tester.agent_loop.legs import HELD_LOCKS, file_lock
 from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.toolchain import ToolchainSpec
@@ -46,12 +46,12 @@ class Court:
     def script(self, *outputs) -> None:
         self.board = HangBoard(list(outputs))
 
-    def run_board(self, cmd: list[str], lock: int | None = None, **options) -> subprocess.CompletedProcess:
+    def run_board(self, cmd: list[str], **options) -> subprocess.CompletedProcess:
         """The booking, or one leg inside it."""
         if cmd[0] != "farm-agent":
-            assert lock is None and "farm-agent" not in cmd
+            assert "farm-agent" not in cmd
             return self.board(cmd, **options)
-        assert lock is not None and options["cwd"] == repo_root()
+        assert HELD_LOCKS and options["cwd"] == repo_root()
         self.bookings.append(cmd)
         return self.farm(cmd, **options)
 
@@ -562,8 +562,8 @@ def test_interrupt_waits_for_board(tmp_path: Path) -> None:
             "    print('up', flush=True)\n"
             "    return wait(proc, **options)\n"
             "cli.subprocess.Popen.communicate = told\n"
-            "with cli.file_lock(Path(sys.argv[1])) as lock:\n"
-            "    cli.run_board(['sh', '-c', sys.argv[2]], lock)\n")
+            "with cli.file_lock(Path(sys.argv[1])):\n"
+            "    cli.run_board(['sh', '-c', sys.argv[2]])\n")
     parent = subprocess.Popen([sys.executable, "-c", code, str(path), job], stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True)
     # The job runs and the judge waits.
@@ -580,14 +580,14 @@ def test_stopped_eval_stops_the_leg(court: Court, monkeypatch, tmp_path: Path, s
     out.mkdir()
     fake_tools(monkeypatch, tmp_path / "bin", f"""trap 'sleep 1; touch {ended}; exit 1' TERM
         touch {up}; while :; do sleep 0.05; done""")
-    code = ("import signal, sys, time; from functools import partial; from pathlib import Path\n"
+    code = ("import signal, sys, time; from pathlib import Path\n"
             "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
             "from helia_core_tester.judge import cli\n"
             "root, lock_file, out = map(Path, sys.argv[1:])\n"
             "state = cli.JudgeState(root)\n"
-            "with cli.file_lock(lock_file) as lock:\n"
+            "with cli.file_lock(lock_file):\n"
             "    cli.book_legs(state, state.load()[0], out / 'tree', 'x', out, time.monotonic() + 400,\n"
-            "                  partial(cli.run_board, lock=lock))\n")
+            "                  cli.run_board)\n")
     parent = subprocess.Popen([sys.executable, "-c", code, str(court.desk.root), str(tmp_path / "lock"), str(out)],
                               stderr=subprocess.DEVNULL)
     wait_for(up)
@@ -658,12 +658,17 @@ def test_nohup_is_kept() -> None:
         signal.signal(signal.SIGHUP, old)
 
 
-def test_board_run_outlives_judge(tmp_path: Path) -> None:
+@pytest.mark.parametrize("job", [
+    "    cli.run_board(['sh', '-c', 'echo up; sleep 2'])\n",
+    # Setup's steps keep the lock, too.
+    "    setup._run(['sh', '-c', 'echo up >/proc/$PPID/fd/1; sleep 2'], Path(sys.argv[1] + '.log'))\n",
+])
+def test_board_run_outlives_judge(tmp_path: Path, job: str) -> None:
     path = tmp_path / "lock"
     code = ("import sys; from pathlib import Path\n"
+            "from helia_core_tester.agent_loop import setup\n"
             "from helia_core_tester.judge import cli\n"
-            "with cli.file_lock(Path(sys.argv[1])) as lock:\n"
-            "    cli.run_board(['sh', '-c', 'echo up; sleep 2'], lock)\n")
+            "with cli.file_lock(Path(sys.argv[1])):\n" + job)
     parent = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE, text=True)
     assert parent.stdout.readline() == "up\n"
     parent.send_signal(signal.SIGKILL)

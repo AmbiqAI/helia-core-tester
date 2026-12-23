@@ -10,12 +10,11 @@ import stat
 import subprocess
 import time
 import traceback
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import typer
 import yaml
@@ -710,13 +709,13 @@ def check_sized(paths: JudgeState, spec: JudgeSpec, *args: Any) -> tuple[bool, d
 
 
 def judge_candidate(paths: JudgeState, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, area: Path, label: str,
-                    deadline: float, lock: int) -> dict[str, Any]:
+                    deadline: float) -> dict[str, Any]:
     """Check, run every leg, map the result."""
     commit = facts["tester"]["commit"]
     if _budget(spec, deadline) is None:
         return unjudged_core("error", "board", "Too little time left for a board run", commit, spec)
     judged = judge_tree(paths, spec, facts, candidate, area, label, area, deadline,
-                        partial(run_board, lock=lock), check_sized, book_legs)
+                        run_board, check_sized, book_legs)
     if size_failed(judged.checked.get("code_size") or {}, spec):
         return unjudged_core("error", "build", UNSIZED, commit, spec)
     return kernel_core(judged, spec, facts)
@@ -748,15 +747,18 @@ def plan_fresh(state: Path, spec: JudgeSpec, facts: dict[str, Any], candidate: P
                  spec=base)
 
 
-def record_fresh(run: Setup) -> tuple[JudgeState, JudgeSpec, dict[str, Any]]:
-    """Set up or resume the new seed's state."""
+@contextmanager
+def hold_fresh(run: Setup) -> Iterator[tuple[JudgeState, JudgeSpec, dict[str, Any]]]:
+    """Record the new seed's state; keep it locked."""
     try:
         prepare_state(run)
     except SETUP_ERRORS as exc:
         raise SetupFailed(run.status, failure_reason(run, exc)) from exc
-    if toolchain_drift(run.spec, run.facts):
-        raise CompilerChanged("Compiler changed since setup; run setup again")
-    return run.state, run.spec, run.facts
+    with file_lock(run.state.root / LOCK_FILE, time.monotonic()):
+        # Setup released it for a moment.
+        paths, spec, facts = load_ready(run.state.root)
+        check_files(paths, spec, facts)
+        yield paths, spec, facts
 
 
 def judge_once(state: Path, candidate: Path, out: Path, label: str, deadline_s: int,
@@ -771,7 +773,7 @@ def judge_once(state: Path, candidate: Path, out: Path, label: str, deadline_s: 
         # Setup may still be running; wait.
         paths = JudgeState(state.resolve())
         spec, _ = paths.load()
-        with file_lock(paths.root / LOCK_FILE, deadline - MIN_EVAL_S) as lock:
+        with file_lock(paths.root / LOCK_FILE, deadline - MIN_EVAL_S):
             paths, spec, facts = load_ready(paths.root)
             check_files(paths, spec, facts)
             check_places(state, spec, facts, candidate, out)
@@ -779,13 +781,13 @@ def judge_once(state: Path, candidate: Path, out: Path, label: str, deadline_s: 
             folder = out.resolve()
             claim_new(folder)
             area = folder
-            if run is not None:
-                paths, spec, facts = record_fresh(run)
-                hidden = facts["hidden"]
-                inputs["rejudge"] = {"seed_commitment": hidden["seed_commitment"], "hidden_cases": hidden["cases"]}
-                # Recording baselines costs the eval no time.
-                deadline = time.monotonic() + deadline_s
-            verdict = judge_candidate(paths, spec, facts, candidate.resolve(), area, label, deadline, lock)
+            with hold_fresh(run) if run else nullcontext((paths, spec, facts)) as (paths, spec, facts):
+                if run is not None:
+                    hidden = facts["hidden"]
+                    inputs["rejudge"] = {"seed_commitment": hidden["seed_commitment"], "hidden_cases": hidden["cases"]}
+                    # Recording baselines costs the eval no time.
+                    deadline = time.monotonic() + deadline_s
+                verdict = judge_candidate(paths, spec, facts, candidate.resolve(), area, label, deadline)
             if run is not None and verdict["extras"]:
                 verdict["extras"]["kind"] = "hct.kernel_rejudge"
     except typer.BadParameter:

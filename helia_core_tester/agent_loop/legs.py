@@ -31,6 +31,8 @@ class LockBusy(Exception):
 
 
 LOCK_POLL_S = 0.5
+# Board runs keep these if we die.
+HELD_LOCKS: set[int] = set()
 
 
 @contextmanager
@@ -46,9 +48,11 @@ def file_lock(path: Path, deadline: Optional[float] = None) -> Iterator[int]:
                 if time.monotonic() >= deadline:
                     raise LockBusy(str(path)) from None
                 time.sleep(LOCK_POLL_S)
+        HELD_LOCKS.add(handle.fileno())
         try:
             yield handle.fileno()
         finally:
+            HELD_LOCKS.discard(handle.fileno())
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
