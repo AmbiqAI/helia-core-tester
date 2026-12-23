@@ -154,9 +154,16 @@ class Bench:
 ALL_STEPS = ["hidden.log", "baseline-tcm.log", "baseline-mram.log", "size-ref.log"]
 
 
+def own_cases(monkeypatch, tester: Path) -> None:
+    """Read public cases here, not the checkout's."""
+    real = judge_cli.discover_generated_tests
+    monkeypatch.setattr(judge_cli, "discover_generated_tests", lambda root, **options: real(tester, **options))
+
+
 @pytest.fixture
 def bench(tmp_path: Path, monkeypatch) -> Bench:
     bench = Bench(tmp_path)
+    own_cases(monkeypatch, tmp_path / "tester")
     for module in (judge_cli, judge_state):
         monkeypatch.setattr(module, "tester_state", lambda root: bench.tester)
     monkeypatch.setattr(setup, "_run", bench.fake_run)
@@ -929,23 +936,28 @@ def test_pin_tester_shares_check(monkeypatch) -> None:
             setup.pin_tester(SimpleNamespace(tester=Path("/none")), sha)
 
 
-@pytest.mark.parametrize("change", ["edit", "remove"])
+@pytest.mark.parametrize("change", ["edit", "remove", "add"])
 def test_changed_cases_refused(bench: Bench, monkeypatch, change: str) -> None:
-    root = bench.tmp / "generated"
-    monkeypatch.setattr(judge_cli, "generated_tests_root", lambda _: root)
-    for name in ("v0", "other"):
-        (root / "int/cortex-m55/op" / name).mkdir(parents=True)
-        (root / "int/cortex-m55/op" / name / "a.c").write_text("1")
+    root = generated_tests_dir(bench.tmp / "tester", "cortex-m55", "int") / "ConvolutionFunctions"
+
+    def write(name: str, dtype: str = "S8", text: str = "1") -> None:
+        (root / name).mkdir(parents=True, exist_ok=True)
+        (root / name / "descriptor.yaml").write_text(
+            f"name: {name}\noperator: DepthwiseConv\nactivation_dtype: {dtype}\nweight_dtype: S8\n# {text}\n")
+
+    write("v0")
+    write("other", "S16")
     assert bench.setup()["status"] == "ready"
-    paths, spec, facts = load_ready(bench.state)
     monkeypatch.setattr(judge_cli, "toolchain_drift", lambda *_: False)
-    # Cases this judge never measured may change.
-    (root / "int/cortex-m55/op/other/a.c").write_text("2")
-    judge_cli.check_files(paths, spec, facts)
-    measured = root / "int/cortex-m55/op/v0/a.c"
-    measured.write_text("2") if change == "edit" else measured.unlink()
+    # Cases this judge never reads may change.
+    write("other", "S16", "2")
+    judge_cli.check_files(*load_ready(bench.state))
+    if change == "remove":
+        shutil.rmtree(root / "v0")
+    else:
+        write("v0" if change == "edit" else "v1", text="2")
     with pytest.raises(StateError, match="changed since setup"):
-        judge_cli.check_files(paths, spec, facts)
+        judge_cli.check_files(*load_ready(bench.state))
     # Setup measures again, then works.
     assert bench.setup()["status"] == "ready"
     judge_cli.check_files(*load_ready(bench.state))

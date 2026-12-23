@@ -27,7 +27,7 @@ from helia_core_tester.judge import cli as judge_cli
 from helia_core_tester.judge import state as judge_state
 from helia_core_tester.judge.spec import parse_spec
 from helia_core_tester.judge.state import JudgeState
-from helia_core_tester.tests.test_judge_setup import _git
+from helia_core_tester.tests.test_judge_setup import _git, own_cases
 
 SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-check.schema.json").read_text())
 COMMIT = "c" * 40
@@ -125,6 +125,7 @@ def desk(tmp_path: Path, monkeypatch) -> Desk:
     (tmp_path / "atfe" / "bin").mkdir(parents=True)
     (tmp_path / "atfe" / "bin" / "clang").touch(mode=0o755)
     desk = Desk(tmp_path)
+    own_cases(monkeypatch, tmp_path / "tester")
     for module in (judge_cli, judge_state):
         monkeypatch.setattr(module, "tester_state", lambda root: desk.tester)
     monkeypatch.setattr(judge, "run_bounded", desk.run_tester)

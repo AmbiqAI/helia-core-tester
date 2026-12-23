@@ -189,9 +189,6 @@ def test_plain_folder_gets_no_lock(court: Court) -> None:
     folder = court.desk.tmp / "plain"
     folder.mkdir()
     assert court.judge(saved=False, state=folder)["exit_code"] == 3 and list(folder.iterdir()) == []
-    court.desk.save(ready=False)
-    court.judge(saved=False)
-    assert not (court.desk.root / judge_cli.LOCK_FILE).exists()
 
 
 def test_changed_compiler(court: Court, monkeypatch) -> None:
@@ -412,13 +409,19 @@ def test_eval_waits_its_turn(court: Court) -> None:
     assert early == [] and court.desk.calls
 
 
-@pytest.mark.parametrize("change", ["spec", "unready", "files"])
+@pytest.mark.parametrize("change", ["spec", "ready", "unready", "files"])
 def test_state_reread_after_waiting(court: Court, monkeypatch, change: str) -> None:
     lock, desk = judge_cli.file_lock, court.desk
+    works = change in ("spec", "ready")
+    if change == "ready":
+        # Setup is still running.
+        desk.edit_state(ready=False)
 
     def setup_ran(path, deadline):
         if change == "spec":
             desk.save("atfe")
+        elif change == "ready":
+            desk.edit_state(ready=True)
         elif change == "unready":
             desk.edit_state(ready=False)
         else:
@@ -427,9 +430,10 @@ def test_state_reread_after_waiting(court: Court, monkeypatch, change: str) -> N
 
     monkeypatch.setattr(judge_cli, "file_lock", setup_ran)
     court.script(_leg("fail"))
-    doc = court.judge(saved=change == "spec")
-    if change == "spec":
-        assert [leg["name"] for leg in doc["legs"]] == ["tcm-atfe", "mram-atfe"]
+    doc = court.judge(saved=works)
+    if works:
+        suffix = "-atfe" if change == "spec" else ""
+        assert [leg["name"] for leg in doc["legs"]] == [f"tcm{suffix}", f"mram{suffix}"]
     else:
         assert (doc["status"], doc["stage"]) == ("refused", "setup") and desk.calls == []
 

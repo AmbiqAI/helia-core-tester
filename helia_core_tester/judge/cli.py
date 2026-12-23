@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import glob
 import hashlib
 import itertools
 import json
@@ -28,15 +27,18 @@ from helia_core_tester.agent_loop.setup import (
 )
 from helia_core_tester.agent_loop.workspace import InitError
 from helia_core_tester.core.cpu_targets import normalize_cpu
-from helia_core_tester.core.path_layout import artifacts_root, generated_tests_root
+from helia_core_tester.core.path_layout import artifacts_root
 from helia_core_tester.generation.random_shapes import seed_commitment
 from helia_core_tester.hardware.boards import repo_root, resolve_board
-from helia_core_tester.hardware.candidate_eval import BASELINE_FILE, EXIT_ERROR, GRAPH_FILE, read_baseline
+from helia_core_tester.hardware.candidate_eval import BASELINE_FILE, EXIT_ERROR, GRAPH_FILE, read_baseline, run_suite
 from helia_core_tester.hardware.errors import RunRefused
-from helia_core_tester.hardware.generated_test_bridge import HW_CASE_SUFFIX
+from helia_core_tester.hardware.generated_test_bridge import (
+    CaseSelection, bridged_families, discover_generated_tests,
+)
 from helia_core_tester.hardware.hardware_pipeline import hidden_record
 from helia_core_tester.hardware.harness_lock import tester_state
 from helia_core_tester.hardware.score import EXIT_REFUSED
+from helia_core_tester.hardware.session_runner import normalize_suites
 
 from .spec import NAME_RE, ConfigError, JudgeSpec, Leg, load_spec
 from .state import (
@@ -262,18 +264,12 @@ def tree_digest(paths: list[Path]) -> str:
     return digest.hexdigest()
 
 
-def public_cases(run: Setup, baseline: Path) -> list[Path]:
-    """Generated folders of the measured cases."""
-    root = generated_tests_root(repo_root())
-    cpu, folders = normalize_cpu(resolve_board(run.spec.board).cpu), set()
-    for file in baseline.glob("bundles/*/cases.json"):
-        try:
-            names = [case["case_id"].removesuffix(HW_CASE_SUFFIX) for case in json.loads(file.read_bytes())]
-        except (ValueError, TypeError, KeyError, AttributeError):
-            # Its own digest catches damage.
-            continue
-        folders.update(folder for name in names for folder in root.glob(f"*/{cpu}/*/{glob.escape(name)}"))
-    return sorted(folders)
+def public_cases(spec: JudgeSpec) -> list[Path]:
+    """Generated folders the board runs read."""
+    select = CaseSelection((spec.op,), (spec.dtype,), spec.case_ids)
+    cpu = normalize_cpu(resolve_board(spec.board).cpu)
+    return [case.directory for suite in normalize_suites(run_suite(select.dtypes) or "int") for family in bridged_families()
+            for case in discover_generated_tests(repo_root(), cpu=cpu, family=family, suite=suite, select=select)]
 
 
 def step_digest(run: Setup, path: Path) -> str:
@@ -284,7 +280,7 @@ def step_digest(run: Setup, path: Path) -> str:
     if path.parent == run.state.root / "baselines":
         # Evals add logs and a snapshot.
         parts = [path / name for name in (BASELINE_FILE, GRAPH_FILE, "bundles", "kernels.git")]
-        return tree_digest([*parts, *public_cases(run, path)])
+        return tree_digest([*parts, *public_cases(run.spec)])
     return tree_digest([path])
 
 
@@ -628,9 +624,10 @@ def eval_command(
     try:
         deadline = time.monotonic() + deadline_s
         commit = tester_state(repo_root())["commit"]
-        paths, spec, _ = load_ready(state.resolve())
+        # Setup may still be running; wait.
+        paths = JudgeState(state.resolve())
+        spec, _ = paths.load()
         with file_lock(paths.root / LOCK_FILE, deadline - MIN_EVAL_S) as lock:
-            # Setup may have run while we waited.
             paths, spec, facts = load_ready(paths.root)
             check_files(paths, spec, facts)
             check_places(state, spec, facts, candidate, out)
