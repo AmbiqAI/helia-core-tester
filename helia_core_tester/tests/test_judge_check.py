@@ -201,12 +201,15 @@ def test_unmeasured_size(desk: Desk, monkeypatch, toolchains) -> None:
     desk.save(*toolchains)
 
     def broken(tool, args):
-        raise ValueError("size failed")
+        if "size" in tool:
+            raise ValueError("size failed")
+        return ASM
 
     monkeypatch.setattr(judge, "run_binutil", broken)
     out = desk.check(code=5)
     assert (out["stage"], out["reason"]) == ("build", "Could not measure the code size")
     assert "size failed" in json.dumps(out["extras"]["code_size"])
+    assert desk.check("--disasm", "arm_fn", code=2)["reason"] == "no build yet: run check first"
 
 
 def test_busy_build_times_out(desk: Desk, monkeypatch) -> None:

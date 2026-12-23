@@ -494,11 +494,12 @@ def check_command(
                 # Disassembly needs a finished check.
                 (area / CHECK_FILE).write_text("")
                 ok, extras = run_check(paths, spec, facts["base_commit"], candidate.resolve(), area, deadline)
-                (area / CHECK_FILE).write_text("ok" if ok else "")
+                unsized = ok and size_failed(extras["code_size"], spec)
+                (area / CHECK_FILE).write_text("ok" if ok and not unsized else "")
             if not ok:
                 result = check_result(extras, spec)
                 stage, reason, code = result["stage"], result["reason"], 1
-            elif size_failed(extras["code_size"], spec):
+            elif unsized:
                 stage, reason, code = "build", "Could not measure the code size", EXIT_ERROR
         else:
             marker = area / CHECK_FILE
