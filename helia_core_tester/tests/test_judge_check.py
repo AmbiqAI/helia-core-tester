@@ -77,6 +77,10 @@ class Desk:
         facts["digests"] = {str(path): judge_cli.step_digest(run, path) for path in judge_cli.setup_steps(run)}
         self.state.save(spec, facts)
 
+    def edit_state(self, **facts) -> None:
+        saved = json.loads(self.state.state.read_text())
+        self.state.state.write_text(json.dumps({**saved, **facts}))
+
     def run_tester(self, cmd, deadline, stdout=None, stderr=None, cwd=None, lock=None) -> subprocess.CompletedProcess:
         """Stands in for every tester subprocess."""
         self.calls.append(cmd)
@@ -192,6 +196,19 @@ def test_busy_folder(desk: Desk, monkeypatch) -> None:
     assert (out["stage"], out["reason"], desk.calls) == ("check", "Another check is using this folder", [])
 
 
+@pytest.mark.parametrize("toolchains", [("gcc",), ("gcc", "atfe")])
+def test_unmeasured_size(desk: Desk, monkeypatch, toolchains) -> None:
+    desk.save(*toolchains)
+
+    def broken(tool, args):
+        raise ValueError("size failed")
+
+    monkeypatch.setattr(judge, "run_binutil", broken)
+    out = desk.check(code=5)
+    assert (out["stage"], out["reason"]) == ("build", "Could not measure the code size")
+    assert "size failed" in json.dumps(out["extras"]["code_size"])
+
+
 def test_busy_build_times_out(desk: Desk, monkeypatch) -> None:
     # A killed check's build holds this lock.
     desk.check()
@@ -213,6 +230,8 @@ def test_busy_build_times_out(desk: Desk, monkeypatch) -> None:
     (lambda desk: desk.state.size_ref_of("gcc").unlink(), "changed since setup"),
     (lambda desk: desk.state.size_ref_of("gcc").write_text("[]"), "changed since setup"),
     (lambda desk: shutil.rmtree(desk.state.base), "changed since setup"),
+    (lambda desk: desk.edit_state(digests=None), "changed since setup"),
+    (lambda desk: desk.edit_state(digests=[1]), "changed since setup"),
 ])
 def test_unready_state(desk: Desk, damage, reason: str) -> None:
     damage(desk)
@@ -397,7 +416,8 @@ def test_nested_links_refused(desk: Desk) -> None:
     victim.write_text("keep")
     desk.check()
     desk.calls.clear()
-    for make, place in ((os.symlink, "build/deep.yml"), (os.link, "build/deep.yml"), (os.link, judge_cli.CHECK_FILE)):
+    for make, place in ((os.symlink, "build/deep.yml"), (os.link, "build/deep.yml"), (os.link, judge_cli.CHECK_FILE),
+                        (lambda _, path: os.mkfifo(path), "build.log")):
         path = desk.out / place
         path.unlink(missing_ok=True)
         make(victim, path)

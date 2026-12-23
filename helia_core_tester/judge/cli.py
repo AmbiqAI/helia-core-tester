@@ -149,7 +149,7 @@ def error_text(run: Setup, exc: OSError) -> str:
 
 
 def first_link(root: Path, skip: Callable[[Path], bool]) -> Optional[Path]:
-    """A symlink or hard link under root."""
+    """A link or special file under root."""
     def unread(exc: OSError) -> None:
         # A new folder may not exist yet.
         if not isinstance(exc, FileNotFoundError):
@@ -162,8 +162,8 @@ def first_link(root: Path, skip: Callable[[Path], bool]) -> Optional[Path]:
             except FileNotFoundError:
                 # A running build removes files.
                 continue
-            # Hard links reach other files too.
-            if stat.S_ISLNK(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            # Hard links reach other files; pipes block.
+            if not stat.S_ISDIR(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1):
                 return path
         dirs[:] = [name for name in dirs if not skip(Path(folder) / name)]
     return None
@@ -412,9 +412,9 @@ def setup_command(
 def check_files(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> None:
     """Refuse a state that changed since setup."""
     hidden = facts["hidden"] and Path(facts["hidden"]["dir"])
-    run = Setup(dry_run=True, state=state, hidden=hidden, spec=spec, facts={"digests": {}, **facts})
+    run = Setup(dry_run=True, state=state, hidden=hidden, spec=spec, facts=facts)
     try:
-        same = tree_at(state.base, facts["base_commit"], tag=False)
+        same = isinstance(facts.get("digests"), dict) and tree_at(state.base, facts["base_commit"], tag=False)
         same = same and not any(step_changed(run, path) for path in setup_steps(run))
     except OSError:
         same = False
@@ -443,7 +443,13 @@ def check_links(out: Path) -> None:
     """Refuse links in an earlier check's folder."""
     # The tree is deleted, never written through.
     if first_link(out, lambda path: path == out / "tree"):
-        raise typer.BadParameter("Folder holds links", param_hint="--out")
+        raise typer.BadParameter("Folder holds links or special files", param_hint="--out")
+
+
+def size_failed(size: dict[str, Any], spec: JudgeSpec) -> bool:
+    """Any toolchain's size is missing."""
+    sizes = [size] if len(spec.toolchains) < 2 else size.values()
+    return any("error" in one for one in sizes)
 
 
 def claim_out(out: Path, create: bool) -> None:
@@ -492,6 +498,8 @@ def check_command(
             if not ok:
                 result = check_result(extras, spec)
                 stage, reason, code = result["stage"], result["reason"], 1
+            elif size_failed(extras["code_size"], spec):
+                stage, reason, code = "build", "Could not measure the code size", EXIT_ERROR
         else:
             marker = area / CHECK_FILE
             with file_lock(marker, deadline) if marker.exists() else nullcontext():
