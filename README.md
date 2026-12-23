@@ -25,7 +25,7 @@ uv run helia_core_tester --help
 - `uv run helia_core_tester score <baseline...> --candidate <bundle> --check <check.json>` (`--no-check` instead, for humans scoring harness changes; `candidate eval` runs this for you)
 - `uv run helia_core_tester candidate check <tree> --base <sha>`, `candidate baseline`, `candidate eval` (see [Agent loop](#agent-loop))
 - `uv run helia_core_tester agent-loop init|selftest|launch|status|stop` (see [Running an agent campaign](#running-an-agent-campaign))
-- `uv run helia_core_tester judge setup` (see [Judge commands](#judge-commands))
+- `uv run helia_core_tester judge setup|check|eval` (see [Judge commands](#judge-commands))
 
 Removed interfaces:
 - `gap-check` subcommand
@@ -736,6 +736,129 @@ unknown flag prints no JSON, just the usage error.
 | 2 | `invalid` | Bad spec or flags |
 | 3 | `refused` | Dirty tester, bad paths or seed, unknown kernels ref, or a state that is in use or does not match |
 | 5 | `error` | A build, board or generate step failed, or anything unexpected |
+
+### Check a candidate without a board
+
+```bash
+uv run helia_core_tester judge check --state ~/judge/dw-s8 --candidate ~/ns-cmsis-nn \
+  --out ~/judge/check [--disasm FN [--toolchain gcc|atfe]]
+```
+
+- Only `Source/`, `Include/`, `cmake/` and `nsx/` are read from the
+  candidate. Edits anywhere else are ignored.
+- It copies those trees into a fresh clone of the base, runs `candidate
+  check`, then builds and sizes the kernels once per toolchain.
+- `--out` takes a new or empty folder, or one from an earlier check. It
+  gets the copied tree (`tree/`), the builds (`build/`, `build-atfe/`) and
+  their logs (`check.err`, `build.log`, `build-atfe.log`).
+- `--disasm FN` shows one function from the last check that passed, without
+  a new build. `--toolchain` picks the build; the default is the first.
+- A check stops after 540 seconds.
+
+It prints one JSON object on stdout
+(`helia_core_tester/judge/schemas/judge-check.schema.json`). Wrong flags or
+folders print only the usage error.
+
+| Exit | Meaning |
+|---|---|
+| 0 | The candidate passed, or the function was found |
+| 1 | A rule was broken, a build failed, time ran out, or the function was not found |
+| 2 | Wrong flags or folders, or nothing to disassemble yet |
+| 3 | Setup is missing, unfinished or changed |
+| 5 | The code size could not be measured, or the check crashed |
+
+### Judge a candidate on the board
+
+```bash
+uv run helia_core_tester judge eval --state ~/judge/dw-s8 --candidate ~/ns-cmsis-nn \
+  --out ~/judge/evals/001 [--label 001] [--deadline-s 540]
+```
+
+`judge eval` runs the same check, then every leg on the board under
+`farm-agent run`. Legs are skipped and retried as in
+[`submit`](#what-the-agent-sees).
+
+- `--out` must be a new or empty folder, every time. Agents must not be
+  able to read it: raw files may name hidden kernels. Eval sets its mode to
+  0700, which does not stop an agent that runs as you.
+- `--label` (default `eval`) names the files and the farm reason, `judge
+  <spec name> <label> <leg>`. Use lowercase letters, digits and dashes, 48
+  at most.
+- `--deadline-s` (default 540) covers the whole eval. Too little time left
+  for a board run is an `error` with source `infra`.
+- One state runs one eval at a time. A second eval waits for the first,
+  until 60 seconds before its deadline. `judge setup` is refused meanwhile.
+
+Beside the check's files, `--out` gets:
+
+- `verdict.json`: the same bytes as stdout.
+- `<label>.diff`: the judged `Source/` and `Include/` against the base, also
+  for a refused candidate. A new symlink leaves no trace in it.
+- `<label>.<leg>.<attempt>.json` and `<label>.<leg>.err`: each leg's raw
+  `candidate eval` verdict and stderr.
+
+Eval prints one `judge-verdict` JSON object on stdout
+(`helia_core_tester/judge/schemas/judge-verdict.schema.json`), also after a
+crash. Wrong flags or folders exit 2 with only the usage error. If it stops
+before it takes `--out`, it writes no file. The core fields mean the same
+for every kind of judge:
+
+| Field | Meaning |
+|---|---|
+| `status` | `pass`, `fail`, `refused`, `no_gain` or `error` |
+| `exit_code` | The command's exit code, see below |
+| `stage` | Where it stopped, such as `setup`, `check`, `build`, `board`, `run` or `score`; null on pass |
+| `source` | Who caused it: `candidate` or `infra`; null on pass |
+| `reason` | One short line; null on pass |
+| `judge` | Name, version and commit of the judge |
+| `decision` | The metric that decides, its direction and its threshold |
+| `legs` | Per leg: status, stage, reason, rule and settings |
+| `metrics` | Per value: candidate, baseline, ratio, noise band and direction |
+| `inputs` | Empty for now |
+| `extras` | Anything this judge adds; do not rely on it across judges |
+
+`source` tells a caller whom to charge. `infra` means the board, the tester
+or the setup failed, so the candidate was not judged: fix it or try again.
+Then there are no metrics, and `extras` holds no scores. `candidate` means
+the candidate caused the result. A candidate refused at stage `check` or
+`build` also has source `candidate`, though it never reached the board.
+
+Each leg's `candidate eval` verdict maps to the core like this. The worst
+leg that ran decides the overall status, and `pass` needs every leg.
+
+| Leg verdict | Stage | Core status | Source |
+|---|---|---|---|
+| `pass` | `score` | `pass` | null |
+| `fail` | `score` | `fail` | `candidate` |
+| `no_gain` | `score` | `no_gain` | `candidate` |
+| `rejected` | `check`, `objects` | `refused` | `candidate` |
+| `refused` | `tester`, `baseline` | `refused` | `infra` |
+| `refused` | `check`, `run`, `score` | `refused` | `candidate` |
+| `not_comparable` | `score` | `refused` | `candidate` |
+| `error` | `run`, `eval` | `error` | `candidate` |
+| `error`, or no verdict | `board` | `error` | `infra` |
+| `skipped` | none | `skipped`, leg only | none |
+
+Results that come from no leg:
+
+| Cause | Status | Stage | Source |
+|---|---|---|---|
+| Setup is missing, unfinished or changed | `refused` | `setup` | `infra` |
+| The compiler changed since setup | `error` | `setup` | `infra` |
+| The candidate broke a rule, or time ran out | `refused` | `check` | `candidate` |
+| The candidate does not build | `refused` | `build` | `candidate` |
+| The code size could not be measured | `error` | `build` | `infra` |
+| The state stayed busy, or too little time was left | `error` | `board` | `infra` |
+| The judge itself crashed | `error` | `eval` | `infra` |
+
+| Exit | Status |
+|---|---|
+| 0 | `pass` |
+| 1 | `fail` |
+| 2 | none: wrong flags or folders |
+| 3 | `refused` |
+| 4 | `no_gain` |
+| 5 | `error` |
 
 ## Suite-Based Runs
 
