@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from datetime import datetime, timezone
@@ -16,12 +17,11 @@ from helia_core_tester.hardware.candidate_check import CheckError
 from helia_core_tester.hardware.candidate_check import _git as check_git
 from helia_core_tester.hardware.candidate_eval import read_baseline, run_suite
 from helia_core_tester.hardware.run_summary import bundle_toolchain
-from helia_core_tester.hardware.session_runner import store_env_args
 from helia_core_tester.hardware.toolchain import DEFAULT_TOOLCHAIN, toolchain_spec
 from helia_core_tester.judge.state import JudgePaths, StateError, clean_commit
 
 from .config import AnySpec, Campaign, ConfigError, Leg
-from .judge import apply_patch, object_sizes
+from .judge import apply_patch, farm_command, object_sizes, run_board
 from .workspace import InitError, Workspace, kernel_lib
 
 Echo = Callable[[str], None]
@@ -33,8 +33,8 @@ def _run(cmd: list[str], log: Path, cwd: Path | None = None, env: dict[str, str]
     """Run; stdout and stderr to log."""
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("w", encoding="utf-8") as handle:
-        rc = subprocess.run(cmd, cwd=cwd, stdout=handle, stderr=subprocess.STDOUT,
-                            env=None if env is None else {**os.environ, **env}).returncode
+        rc = run_board(cmd, cwd=cwd, stdout=handle, stderr=subprocess.STDOUT,
+                       env=None if env is None else {**os.environ, **env}).returncode
     if rc != 0:
         raise InitError(f"{cmd[0]} {' '.join(cmd[1:4])} ... exited {rc}; see {log}")
 
@@ -186,28 +186,70 @@ def baseline_stale(out: Path, leg: Leg) -> bool:
     return bool(old and now and old != now)
 
 
-def make_baseline(ws: JudgePaths, campaign: AnySpec, leg: Leg, hidden: Path | None, echo: Echo = print, *,
-                  reason_prefix: str = "agent-loop") -> None:
-    """candidate baseline under the board lock."""
+def baseline_command(ws: JudgePaths, campaign: AnySpec, leg: Leg, hidden: Path | None) -> list[str]:
+    """`candidate baseline` for one leg."""
+    cmd = [*ws.tester_cmd(), "candidate", "baseline", "--kernels", str(ws.base), "--board", campaign.board,
+           "--out", str(ws.baseline(leg.name)), "--repeats", str(campaign.repeats), "--placement", leg.placement,
+           *toolchain_args(leg.toolchain), "--op", campaign.op, "--dtype", campaign.dtype]
+    for case_id in campaign.case_ids:
+        cmd += ["--case-id", case_id]
+    return cmd if hidden is None else [*cmd, "--hidden-set", str(hidden)]
+
+
+def clear_baseline(ws: JudgePaths, leg: Leg, echo: Echo) -> None:
+    """Remove what a new run replaces."""
     out = ws.baseline(leg.name)
-    if not baseline_stale(out, leg):
-        return
     if (out / "baseline.json").is_file():
         echo(f"Compiler changed; re-recording the {leg.name} baseline.")
         # Its size ref is stale too.
         ws.size_ref_of(leg.toolchain).unlink(missing_ok=True)
     shutil.rmtree(out, ignore_errors=True)
     out.parent.mkdir(parents=True, exist_ok=True)
-    reason = f"{reason_prefix} {campaign.name} baseline {leg.name}"
-    cmd = ["farm-agent", "run", campaign.bench_id, "--reason", reason,
-           "--timeout", str(campaign.lock_timeout_s), "--", *store_env_args(), *ws.tester_cmd(), "candidate", "baseline",
-           "--kernels", str(ws.base), "--board", campaign.board, "--out", str(out), "--repeats", str(campaign.repeats),
-           "--placement", leg.placement, *toolchain_args(leg.toolchain), "--op", campaign.op, "--dtype", campaign.dtype]
-    for case_id in campaign.case_ids:
-        cmd += ["--case-id", case_id]
-    if hidden is not None:
-        cmd += ["--hidden-set", str(hidden)]
-    _run(cmd, ws.logs / f"baseline-{leg.name}.log", cwd=ws.tester)
+    # An old log would mislead.
+    baseline_log(ws, leg).unlink(missing_ok=True)
+
+
+def baseline_log(ws: JudgePaths, leg: Leg) -> Path:
+    return ws.logs / f"baseline-{leg.name}.log"
+
+
+def make_baselines(ws: JudgePaths, campaign: AnySpec, hidden: Path | None, echo: Echo = print, *,
+                   reason_prefix: str = "agent-loop", on_done: Callable[[Path], None] = lambda path: None) -> None:
+    """Record stale baselines under one booking."""
+    stale = [leg for leg in campaign.runs if baseline_stale(ws.baseline(leg.name), leg)]
+    # Vouch for old legs before the wait.
+    for leg in campaign.runs:
+        if leg not in stale:
+            on_done(ws.baseline(leg.name))
+    if not stale:
+        return
+    steps = []
+    for leg in stale:
+        echo(f"Recording the {leg.name} baseline on {campaign.bench_id}...")
+        clear_baseline(ws, leg, echo)
+        steps.append(f"{shlex.join(baseline_command(ws, campaign, leg, hidden))} > "
+                     f"{shlex.quote(str(baseline_log(ws, leg)))} 2>&1")
+    # On a stop, sh outlives its step.
+    script = "trap 'exit 143' TERM; " + " && ".join(steps)
+    cmd = farm_command(campaign, f"{reason_prefix} {campaign.name} baseline", campaign.lock_timeout_s,
+                       ["timeout", "0", "sh", "-c", script])
+    log = ws.logs / "baselines.log"
+    try:
+        _run(cmd, log, cwd=ws.tester)
+    except BaseException as exc:
+        # A rerun skips the finished legs.
+        left = []
+        for leg in stale:
+            if (ws.baseline(leg.name) / "baseline.json").is_file():
+                on_done(ws.baseline(leg.name))
+            else:
+                left.append(baseline_log(ws, leg))
+        if not isinstance(exc, InitError):
+            raise
+        see = left[0] if left and left[0].is_file() else log
+        raise InitError(f"Recording the baselines failed; see {see}") from exc
+    for leg in stale:
+        on_done(ws.baseline(leg.name))
 
 
 def toolchain_args(toolchain: str) -> list[str]:
@@ -287,10 +329,7 @@ def setup_judge(ws: JudgePaths, campaign: AnySpec, facts: dict, hidden: Path | N
     if hidden is not None:
         make_hidden(ws, campaign, hidden, seed)
         on_done(hidden)
-    for leg in campaign.runs:
-        echo(f"Recording the {leg.name} baseline on {campaign.bench_id}...")
-        make_baseline(ws, campaign, leg, hidden, echo, reason_prefix=reason_prefix)
-        on_done(ws.baseline(leg.name))
+    make_baselines(ws, campaign, hidden, echo, reason_prefix=reason_prefix, on_done=on_done)
     # Submit refuses if these change.
     firsts: dict[str, str] = {}
     for leg in campaign.runs:

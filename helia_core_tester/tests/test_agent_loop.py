@@ -861,9 +861,19 @@ def _stub_init_steps(monkeypatch) -> None:
     monkeypatch.setattr(setup, "pin_tester", lambda ws, sha: "c" * 40)
     monkeypatch.setattr(setup, "_git", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(setup, "shallow_tree", lambda repo, sha, dest, tag=False: dest.mkdir(exist_ok=True))
-    for step in ("make_hidden", "make_baseline", "make_size_ref"):
+    for step in ("make_hidden", "make_baselines", "make_size_ref"):
         monkeypatch.setattr(setup, step, lambda *a, **k: None)
     monkeypatch.setattr(setup, "recorded_toolchain", lambda out: None)
+
+
+def booked_steps(cmd: list[str]) -> list[tuple[list[str], Path]]:
+    """Each command one booking runs, and its log."""
+    assert cmd[0] == "farm-agent" and cmd[-5:-1] == ["timeout", "0", "sh", "-c"]
+    trap, _, script = cmd[-1].partition("; ")
+    assert trap == "trap 'exit 143' TERM" and "farm-agent" not in script
+    steps = [shlex.split(step) for step in script.split(" && ")]
+    assert all(words[-3] == ">" and words[-1] == "2>&1" for words in steps)
+    return [(words[:-3], Path(words[-2])) for words in steps]
 
 
 def _init_cli(tmp_path: Path, **campaign):
@@ -1005,10 +1015,10 @@ def test_hidden_set_needs_seed(tmp_path: Path, monkeypatch, text: bytes | None) 
 def test_setup_judge_uses_given_paths(tmp_path: Path, monkeypatch, given: bool) -> None:
     from helia_core_tester.agent_loop import setup
 
-    make_baseline, sets, cmds = setup.make_baseline, [], []
+    make_baselines, sets, cmds = setup.make_baselines, [], []
     _stub_init_steps(monkeypatch)
     monkeypatch.setattr(setup, "make_hidden", lambda ws, c, hidden, seed: sets.append((hidden, seed)))
-    monkeypatch.setattr(setup, "make_baseline", make_baseline)
+    monkeypatch.setattr(setup, "make_baselines", make_baselines)
     monkeypatch.setattr(setup, "_run", lambda cmd, log, cwd=None: cmds.append(cmd))
     ws = Workspace(tmp_path / "ws")
     camp = _campaign(hidden_shapes=4 if given else 0, secrets_dir=str(tmp_path / "s"))
@@ -1016,8 +1026,10 @@ def test_setup_judge_uses_given_paths(tmp_path: Path, monkeypatch, given: bool) 
     # Neither path sits in secrets_dir.
     paths = (tmp_path / "h", tmp_path / "elsewhere") if given else (None, None)
     setup.setup_judge(ws, camp, {}, *paths, echo=lambda _: None)
-    assert sets == ([paths] if given else []) and len(cmds) == len(camp.runs)
-    for cmd in cmds:
+    assert sets == ([paths] if given else []) and len(cmds) == 1
+    steps = [cmd for cmd, _ in booked_steps(cmds[0])]
+    assert len(steps) == len(camp.runs)
+    for cmd in steps:
         assert ("--hidden-set" in cmd) == given and (not given or cmd[-1] == str(paths[0]))
     assert not (tmp_path / "s").exists()
     # Paths and shapes must agree.
@@ -1111,18 +1123,18 @@ def test_init_refuses_foreign_secrets(tmp_path: Path, monkeypatch) -> None:
 def test_hidden_flag_follows_shapes(tmp_path: Path, monkeypatch, shapes: int) -> None:
     from helia_core_tester.agent_loop import setup
 
-    make_baseline, cmds = setup.make_baseline, []
+    make_baselines, cmds = setup.make_baselines, []
     _stub_init_steps(monkeypatch)
-    monkeypatch.setattr(setup, "make_baseline", make_baseline)
+    monkeypatch.setattr(setup, "make_baselines", make_baselines)
     monkeypatch.setattr(setup, "_run", lambda cmd, log, cwd=None: cmds.append(cmd))
     monkeypatch.setattr(agent, "write_agent_files", lambda *a: None)
     result = _init_cli(tmp_path, hidden_shapes=shapes)
-    assert result.exit_code == 0 and cmds
+    assert result.exit_code == 0 and len(cmds) == 1
     assert (tmp_path / "s").exists() == bool(shapes)
     assert ("Generating the hidden set..." in result.output) == bool(shapes)
     facts = Workspace(tmp_path / "ws").load()[1]
     assert facts["ready"] is True and facts["toolchains"] == {"gcc": None}
-    for cmd in cmds:
+    for cmd, _ in booked_steps(cmds[0]):
         assert cmd[-2:] == ["--hidden-set", str(tmp_path / "s" / "hidden")] if shapes else "--hidden-set" not in cmd
 
 
@@ -1379,7 +1391,8 @@ def test_baseline_rerecords_on_new_compiler(ws: Workspace, atfe_root: Path, monk
     (out / "baseline.json").write_text("{}")
     manifest: dict = {"build": {}}
     monkeypatch.setattr(setup, "read_baseline", lambda path: {"sessions": ["s1"]})
-    leg = Leg("tcm-atfe", "tcm", "atfe")
+    leg, camp = Leg("tcm-atfe", "tcm", "atfe"), _campaign(toolchains=["gcc", "atfe"])
+    monkeypatch.setattr(Campaign, "runs", (leg,))
     for version, stale in ((None, False), ("21.0.0", True), ("22.1.0", False)):
         manifest["build"]["toolchain"] = version and {"name": "atfe", "version": version}
         (bundle / "session_manifest.json").write_text(json.dumps(manifest))
@@ -1387,14 +1400,15 @@ def test_baseline_rerecords_on_new_compiler(ws: Workspace, atfe_root: Path, monk
     ws.size_ref_of("atfe").write_text("{}")
     cmds, lines = [], []
     monkeypatch.setattr(setup, "_run", lambda cmd, log, cwd=None: cmds.append(cmd))
-    setup.make_baseline(ws, _campaign(toolchains=["gcc", "atfe"]), leg, None, lines.append)
-    assert not cmds
+    setup.make_baselines(ws, camp, None, lines.append)
+    # Nothing stale: no booking, nothing said.
+    assert not cmds and not lines
     manifest["build"]["toolchain"]["version"] = "21.0.0"
     (bundle / "session_manifest.json").write_text(json.dumps(manifest))
-    setup.make_baseline(ws, _campaign(toolchains=["gcc", "atfe"]), leg, None, lines.append)
-    cmd = cmds[0]
+    setup.make_baselines(ws, camp, None, lines.append)
+    [(cmd, _)] = booked_steps(cmds[0])
     assert cmd[cmd.index("--toolchain") + 1] == "atfe" and cmd[cmd.index("--placement") + 1] == "tcm"
-    assert "re-recording" in lines[0] and not bundle.exists() and not ws.size_ref_of("atfe").exists()
+    assert "re-recording" in lines[1] and not bundle.exists() and not ws.size_ref_of("atfe").exists()
 
 
 def test_settings_deny_every_size_ref(ws: Workspace, atfe_root: Path) -> None:

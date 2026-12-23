@@ -24,7 +24,7 @@ from helia_core_tester.hardware.nsx_app import PLACEMENTS
 from helia_core_tester.hardware.toolchain import toolchain_spec
 from helia_core_tester.judge.state import JudgePaths
 
-from .config import AnySpec
+from .config import AnySpec, Leg
 from .legs import SKIPPED, LockBusy, file_lock, is_infra, merge_legs, skip_reason
 from .workspace import Workspace, kernel_lib
 
@@ -40,6 +40,7 @@ COPY_ERRORS = (errno.EACCES, errno.ENAMETOOLONG, errno.ENOENT, errno.ENOTDIR, er
 # Least lock wait and eval time.
 MIN_LOCK_S = 10
 MIN_EVAL_S = 60
+BOARD_FAILED = {"verdict": "error", "stage": "board", "reason": "board busy or eval failed"}
 
 
 def object_sizes(lib: Path) -> dict[str, int]:
@@ -256,12 +257,30 @@ def toolchain_drift(campaign: AnySpec, facts: dict) -> bool:
     return False
 
 
-def leg_command(paths: JudgePaths, spec: AnySpec, area: Path, label: str, leg: str, lock_s: int, eval_s: int,
-                reason_prefix: str) -> list[str]:
-    """farm-agent wrapped `candidate eval`."""
-    cmd = ["farm-agent", "run", spec.bench_id, "--reason", f"{reason_prefix} {spec.name} {label} {leg}",
-           "--timeout", str(lock_s), "--", *store_env_args(), "timeout", str(eval_s), *paths.tester_cmd(), "candidate",
-           "eval", "--kernels", str(area / "tree"), "--baseline", str(paths.baseline(leg))]
+def farm_command(spec: AnySpec, reason: str, lock_s: int, cmd: list[str]) -> list[str]:
+    """Book the board for one command."""
+    return ["farm-agent", "run", spec.bench_id, "--reason", reason, "--timeout", str(lock_s), "--", *store_env_args(),
+            *cmd]
+
+
+def run_board(cmd: list[str], lock: Optional[int] = None, **options: Any) -> subprocess.CompletedProcess:
+    """Run to the end; an interrupt stops it."""
+    # Board runs can hold a lock too.
+    proc = subprocess.Popen(cmd, pass_fds=() if lock is None else (lock,), **options)
+    try:
+        out, _ = proc.communicate()
+    except BaseException:
+        # farm-agent stops its job, then exits.
+        proc.terminate()
+        proc.wait()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out)
+
+
+def leg_command(paths: JudgePaths, spec: AnySpec, tree: Path, leg: str, eval_s: int) -> list[str]:
+    """One timed `candidate eval`."""
+    cmd = ["timeout", str(eval_s), *paths.tester_cmd(), "candidate", "eval", "--kernels", str(tree), "--baseline",
+           str(paths.baseline(leg))]
     if spec.min_score is not None:
         cmd += ["--min-score", str(spec.min_score)]
     return cmd
@@ -276,8 +295,8 @@ def _budget(spec: AnySpec, deadline: float) -> Optional[tuple[int, int]]:
     return min(spec.lock_timeout_s, left - eval_s), eval_s
 
 
-def run_leg(paths: JudgePaths, spec: AnySpec, area: Path, label: str, leg: str, out: Path, deadline: float,
-            runner=subprocess.run, reason_prefix: str = "agent-loop") -> tuple[dict, int]:
+def run_leg(paths: JudgePaths, spec: AnySpec, tree: Path, label: str, leg: str, out: Path, deadline: float,
+            runner=subprocess.run, booked: bool = False) -> tuple[dict, int]:
     """One leg; retry errors while time lasts."""
     verdict: Optional[dict] = None
     # A charged error outlives later busy retries.
@@ -286,13 +305,16 @@ def run_leg(paths: JudgePaths, spec: AnySpec, area: Path, label: str, leg: str, 
     for attempt in range(1, spec.retries + 2):
         if attempt > 1:
             time.sleep(RETRY_PAUSE_S)
-        times = _budget(spec, deadline)
+        # A booked board needs no lock wait.
+        times = _budget(spec, deadline + MIN_LOCK_S if booked else deadline)
         if times is None:
             break
+        cmd = leg_command(paths, spec, tree, leg, times[1])
+        if not booked:
+            cmd = farm_command(spec, f"agent-loop {spec.name} {label} {leg}", times[0], cmd)
         err = out / f"{label}.{leg}.err"
         with err.open("a", encoding="utf-8") as handle:
-            proc = runner(leg_command(paths, spec, area, label, leg, *times, reason_prefix), cwd=paths.tester,
-                          stdout=subprocess.PIPE, stderr=handle, text=True)
+            proc = runner(cmd, cwd=paths.tester, stdout=subprocess.PIPE, stderr=handle, text=True)
         (out / f"{label}.{leg}.{attempt}.json").write_text(proc.stdout or "", encoding="utf-8")
         try:
             verdict = json.loads(proc.stdout)
@@ -309,8 +331,29 @@ def run_leg(paths: JudgePaths, spec: AnySpec, area: Path, label: str, leg: str, 
     verdict = charged or verdict
     if not isinstance(verdict, dict) or not verdict.get("verdict"):
         # Never pass raw stderr on.
-        verdict = {"verdict": "error", "stage": "board", "reason": "board busy or eval failed"}
+        verdict = BOARD_FAILED
     return {k: verdict.get(k) for k in ("verdict", "stage", "reason") if verdict.get(k)}, attempt
+
+
+def leg_order(spec: AnySpec) -> list[Leg]:
+    """tcm, mram, sram: each gates the next."""
+    return sorted(spec.runs, key=lambda r: (spec.toolchains.index(r.toolchain), PLACEMENTS.index(r.placement)))
+
+
+def run_legs(paths: JudgePaths, spec: AnySpec, tree: Path, label: str, out: Path, deadline: float,
+             runner=subprocess.run, booked: bool = False) -> tuple[dict[str, dict], dict[str, int], bool]:
+    """Legs, attempts, and whether the board failed."""
+    legs: dict[str, dict] = {}
+    attempts: dict[str, int] = {}
+    for run in leg_order(spec):
+        reason = skip_reason(run, legs, spec.runs)
+        if reason:
+            legs[run.name] = {"verdict": SKIPPED, "reason": reason}
+            continue
+        legs[run.name], attempts[run.name] = run_leg(paths, spec, tree, label, run.name, out, deadline, runner, booked)
+        if is_infra(legs[run.name]) or legs[run.name].get("stage") == "board":
+            return legs, attempts, True
+    return legs, attempts, False
 
 
 @dataclass
@@ -330,7 +373,7 @@ class Judged:
 
 
 def judge_tree(paths: JudgePaths, spec: AnySpec, facts: dict, candidate: Path, area: Path, label: str, out: Path,
-               deadline: float, runner=subprocess.run, checker=run_check, reason_prefix: str = "agent-loop") -> Judged:
+               deadline: float, runner=subprocess.run, checker=run_check, leg_runs=run_legs) -> Judged:
     """Freeze, check, run every leg, merge."""
     # Legs judge this frozen copy.
     ok, checked = checker(paths, spec, facts["base_commit"], candidate, area, deadline)
@@ -339,21 +382,7 @@ def judge_tree(paths: JudgePaths, spec: AnySpec, facts: dict, candidate: Path, a
     size = checked.get("code_size") or {"error": "no build"}
     if not ok:
         return Judged(ok, checked, size, diff, legs={}, attempts={}, infra=False, overall="rejected")
-    legs: dict[str, dict] = {}
-    attempts: dict[str, int] = {}
-    infra = False
-    # tcm, mram, sram: each gates the next.
-    order = sorted(spec.runs, key=lambda r: (spec.toolchains.index(r.toolchain), PLACEMENTS.index(r.placement)))
-    for run in order:
-        reason = skip_reason(run, legs, spec.runs)
-        if reason:
-            legs[run.name] = {"verdict": SKIPPED, "reason": reason}
-            continue
-        legs[run.name], attempts[run.name] = run_leg(paths, spec, area, label, run.name, out, deadline, runner,
-                                                    reason_prefix)
-        if is_infra(legs[run.name]) or legs[run.name].get("stage") == "board":
-            infra = True
-            break
+    legs, attempts, infra = leg_runs(paths, spec, area / "tree", label, out, deadline, runner)
     overall = "error" if infra else merge_legs(legs, spec.leg_names)
     return Judged(ok, checked, size, diff, legs, attempts, infra, overall)
 
