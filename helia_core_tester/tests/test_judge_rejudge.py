@@ -139,8 +139,14 @@ def test_same_seed_needs_its_hidden_folder(retrial: Retrial) -> None:
     assert not (retrial.bench.tmp / "h3").exists()
 
 
-def test_moved_branch_keeps_the_base(retrial: Retrial) -> None:
-    _commit(retrial.bench.repo, "two")
+def test_dropped_commit_keeps_the_base(retrial: Retrial) -> None:
+    repo = retrial.bench.repo
+    for args in (("checkout", "-q", "--orphan", "new"), ("commit", "-qm", "new"), ("branch", "-qD", "main"),
+                 ("reflog", "expire", "--expire=now", "--all"), ("gc", "-q", "--prune=now")):
+        setup._git("-c", "user.name=t", "-c", "user.email=t@t", *args, cwd=repo)
+    _commit(repo, "two")
+    with pytest.raises(setup.InitError):
+        setup._git("cat-file", "-e", retrial.bench.base, cwd=repo)
     assert retrial.run()["status"] == "pass"
     assert (retrial.folder() / "base" / "k.c").read_text() == "one"
     assert load_ready(retrial.folder())[2]["base_commit"] == retrial.bench.base
@@ -192,12 +198,12 @@ def test_crash_hides_its_text(retrial: Retrial, monkeypatch) -> None:
     assert _outcome(retrial.run()) == ("error", "eval", "infra", "Unexpected KeyError")
 
 
-def test_bad_flags_stay_usage_errors(retrial: Retrial, monkeypatch) -> None:
-    def invalid(run):
-        raise judge_cli.ConfigError("bad flags")
-
-    monkeypatch.setattr(judge_cli, "prepare_state", invalid)
-    assert "bad flags" in retrial.usage()
+def test_compiler_changed_while_recording(retrial: Retrial, monkeypatch) -> None:
+    drift = iter([False, True])
+    monkeypatch.setattr(judge_cli, "toolchain_drift", lambda *args: next(drift))
+    doc = retrial.run()
+    assert _outcome(doc) == ("error", "setup", "infra", "Compiler changed since setup; run setup again")
+    assert doc["inputs"] == {} and retrial.court.bookings == []
 
 
 def test_inputs_without_a_verdict(retrial: Retrial) -> None:

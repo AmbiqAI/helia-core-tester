@@ -742,9 +742,10 @@ def plan_fresh(state: Path, spec: JudgeSpec, facts: dict[str, Any], candidate: P
     if root.resolve() != root:
         raise StateError(f"Remove the link in {state.resolve()}")
     given = {"State folder": root, "Hidden folder": hidden.absolute(), "Seed file": seed.absolute()}
-    # The branch may have moved since setup.
+    # The repo may have dropped this commit.
+    base = replace(spec, kernels_repo=JudgeState(state.resolve()).base, base_ref=facts["base_commit"])
     return Setup(dry_run=False, state=JudgeState(root), hidden=hidden.resolve(), seed=seed.absolute(), given=given,
-                 spec=replace(spec, base_ref=facts["base_commit"]))
+                 spec=base)
 
 
 def record_fresh(run: Setup) -> tuple[JudgeState, JudgeSpec, dict[str, Any]]:
@@ -752,13 +753,10 @@ def record_fresh(run: Setup) -> tuple[JudgeState, JudgeSpec, dict[str, Any]]:
     try:
         prepare_state(run)
     except SETUP_ERRORS as exc:
-        reason = failure_reason(run, exc)
-        if run.status == "invalid":
-            raise typer.BadParameter(reason) from None
-        raise SetupFailed(run.status, reason) from exc
-    paths, spec, facts = load_ready(run.state.root)
-    check_files(paths, spec, facts)
-    return paths, spec, facts
+        raise SetupFailed(run.status, failure_reason(run, exc)) from exc
+    if toolchain_drift(run.spec, run.facts):
+        raise CompilerChanged("Compiler changed since setup; run setup again")
+    return run.state, run.spec, run.facts
 
 
 def judge_once(state: Path, candidate: Path, out: Path, label: str, deadline_s: int,
@@ -767,10 +765,6 @@ def judge_once(state: Path, candidate: Path, out: Path, label: str, deadline_s: 
     if not NAME_RE.fullmatch(label):
         raise typer.BadParameter("Use lowercase letters, digits and dashes", param_hint="--label")
     commit, spec, area, inputs = None, None, None, {}
-
-    def unjudged(status: str, stage: str, reason: str) -> dict[str, Any]:
-        return {**unjudged_core(status, stage, reason, commit, spec), "inputs": inputs}
-
     try:
         deadline = time.monotonic() + deadline_s
         commit = tester_state(repo_root())["commit"]
@@ -792,27 +786,27 @@ def judge_once(state: Path, candidate: Path, out: Path, label: str, deadline_s: 
                 # Recording baselines costs the eval no time.
                 deadline = time.monotonic() + deadline_s
             verdict = judge_candidate(paths, spec, facts, candidate.resolve(), area, label, deadline, lock)
-            verdict["inputs"] = inputs
             if run is not None and verdict["extras"]:
                 verdict["extras"]["kind"] = "hct.kernel_rejudge"
     except typer.BadParameter:
         raise
     except SetupFailed as exc:
-        verdict = unjudged(exc.status, "setup", str(exc))
+        verdict = unjudged_core(exc.status, "setup", str(exc), commit, spec)
     except CompilerChanged as exc:
-        verdict = unjudged("error", "setup", str(exc))
+        verdict = unjudged_core("error", "setup", str(exc), commit, spec)
     except StateError as exc:
-        verdict = unjudged("refused", "setup", str(exc))
+        verdict = unjudged_core("refused", "setup", str(exc), commit, spec)
     except LockBusy:
-        verdict = unjudged("error", "board", "Another judge command is using this state")
+        verdict = unjudged_core("error", "board", "Another judge command is using this state", commit, spec)
     except Exception as exc:
-        verdict = unjudged("error", "eval", crash_reason(exc))
+        verdict = unjudged_core("error", "eval", crash_reason(exc), commit, spec)
+    verdict["inputs"] = inputs
     if area is not None:
         try:
             # The same bytes as stdout.
             write_state(area / VERDICT_FILE, verdict)
         except Exception as exc:
-            verdict = unjudged("error", "eval", crash_reason(exc))
+            verdict = {**unjudged_core("error", "eval", crash_reason(exc), commit, spec), "inputs": inputs}
     typer.echo(json.dumps(verdict, indent=2))
     raise typer.Exit(verdict["exit_code"])
 
