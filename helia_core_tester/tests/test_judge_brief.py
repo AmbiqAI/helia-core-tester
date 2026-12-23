@@ -130,6 +130,14 @@ def test_notes_name_bar_and_locks() -> None:
     assert all(f"`{name}`" in notes for name in (*FROZEN_FILES, "Tests/", "check.findings", "build"))
 
 
+@pytest.mark.parametrize("bar", [1000.0, 0.0, -0.5])
+def test_odd_bar_has_no_percentage(bar: float) -> None:
+    camp = _campaign(min_score=bar)
+    brief = render_brief(camp.spec(), DW_ROWS)
+    assert f"above {bar}. `score`" in brief["sections"]["notes"] and brief["facts"]["min_score"] == bar
+    assert render_prompt(camp, DW_ROWS, PATHS) == prompt_text("depthwise")
+
+
 def test_template_ships_in_wheel() -> None:
     data = tomllib.loads((repo_root() / "pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]
     assert BRIEF_TEMPLATE.is_file() and BRIEF_TEMPLATE.name in data["helia_core_tester.judge"]

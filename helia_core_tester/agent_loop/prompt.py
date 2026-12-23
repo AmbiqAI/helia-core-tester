@@ -155,7 +155,8 @@ def render_brief(spec: AnySpec, rows: list[dict]) -> dict[str, Any]:
         **facts, **compilers, "dtype_lower": spec.dtype.lower(), "is_depthwise": spec.op == "DepthwiseConv",
         "ceilings": ", ".join(sorted({r["ceiling_text"] for r in routes if r["ceiling_text"]})),
         "bases": sorted({r["basis"] for r in routes if r["basis"]}), "first_leg": spec.runs[0].name,
-        "min_gain_pct": f"{math.expm1(facts['min_score']) * 100:.2g}",
+        # Odd bars have no useful percentage.
+        "min_gain_pct": f"{math.expm1(bar) * 100:.2g}" if 0 < (bar := facts["min_score"]) < 1 else "",
         "legs": [{"name": leg.name, "text": LEG_TEXT[leg.placement] + (TOOLCHAIN_TEXT[leg.toolchain] if named else "")}
                  for leg in spec.runs],
     })

@@ -81,7 +81,7 @@ Clang ignores gcc-only attributes such as
   Correctness applies to every case.
 {% endblock %}
 {% block notes %}
-- A leg passes when its `score` is above {{ min_score }} (about {{ min_gain_pct }} % faster). `score` is the
+- A leg passes when its `score` is above {{ min_score }}{% if min_gain_pct %} (about {{ min_gain_pct }} % faster){% endif %}. `score` is the
   natural log of the weighted speedup. A correct change that gains less is `no_gain`.
 - A candidate that breaks a rule or fails to build never reaches the board. Then
   `legs` is empty; read `check.findings` and `build` instead.
