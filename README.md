@@ -25,7 +25,7 @@ uv run helia_core_tester --help
 - `uv run helia_core_tester score <baseline...> --candidate <bundle> --check <check.json>` (`--no-check` instead, for humans scoring harness changes; `candidate eval` runs this for you)
 - `uv run helia_core_tester candidate check <tree> --base <sha>`, `candidate baseline`, `candidate eval` (see [Agent loop](#agent-loop))
 - `uv run helia_core_tester agent-loop init|selftest|launch|status|stop` (see [Running an agent campaign](#running-an-agent-campaign))
-- `uv run helia_core_tester judge setup|brief|check|eval` (see [Judge commands](#judge-commands))
+- `uv run helia_core_tester judge setup|brief|check|eval|rejudge` (see [Judge commands](#judge-commands))
 
 Removed interfaces:
 - `gap-check` subcommand
@@ -858,7 +858,7 @@ for every kind of judge:
 | `decision` | The metric that decides, its direction and its threshold |
 | `legs` | Per leg: status, stage, reason, rule and settings |
 | `metrics` | Per value: candidate, baseline, ratio, noise band and direction |
-| `inputs` | Empty for now |
+| `inputs` | Empty for `eval`; `rejudge` names its hidden cases |
 | `extras` | Anything this judge adds; do not rely on it across judges |
 
 `source` tells a caller whom to charge. `infra` means the board, the tester
@@ -909,6 +909,46 @@ Results that come from no leg:
 | 3 | `refused` |
 | 4 | `no_gain` |
 | 5 | `error` |
+
+### Judge again on fresh hidden cases
+
+```bash
+uv run helia_core_tester judge rejudge --state ~/judge/dw-s8 --candidate ~/ns-cmsis-nn \
+  --hidden-dir ~/judge/dw-s8-hidden-2 --seed-file ~/judge/dw-s8-2.seed \
+  --out ~/judge/evals/rejudge-001 [--label rejudge] [--deadline-s 540]
+```
+
+`judge rejudge` draws new hidden cases from a seed you supply, then judges
+like `judge eval`. Use it on a tuned kernel, to check it on shapes nobody
+tuned against. It needs a finished setup with `hidden_shapes` above 0.
+
+- The first call with a seed records new baselines on the board, then runs
+  one eval: two bookings. Later calls with that seed book only the eval.
+- To reuse a seed's baselines, pass the same seed and the same hidden
+  folder. A new seed needs a new hidden folder. Setup's own seed is refused.
+- Each seed gets its own judge state in `<state>/rejudge/<id>/`, with its
+  logs in `logs/`. The id is the first 12 digits of the seed's commitment.
+  Setup's own files stay as they are, and the base tree is the commit
+  setup recorded, even if the branch has moved.
+- If recording fails, rerun with a new `--out`; finished steps are kept.
+- Keep the new hidden folder and seed apart from each other and from the
+  state, setup's hidden folder, the candidate, `--out` and the repos.
+- `--deadline-s` (default 540) covers only the eval. Recording baselines
+  has no limit, and the wait for a busy state ends as in `judge eval`.
+- Evals on that state wait until the rejudge ends, or stop at their own
+  deadline. `judge setup` is refused meanwhile.
+
+It prints the same `judge-verdict` object and writes the same files as
+`judge eval`. Two fields differ:
+
+- `inputs.rejudge` holds the `seed_commitment` and the number of
+  `hidden_cases`. It is absent if the fresh setup did not finish.
+- `extras.kind` is `hct.kernel_rejudge` on a judged candidate.
+
+Exit codes are those of `judge eval`. A bad seed, setup's own seed, or a
+hidden folder that does not fit the seed is `refused` at `setup`. A failed
+recording is an `error` at `setup`. Both have source `infra`. Overlapping
+folders exit 2.
 
 ## Suite-Based Runs
 

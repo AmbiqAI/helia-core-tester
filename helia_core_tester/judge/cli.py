@@ -10,12 +10,11 @@ import stat
 import subprocess
 import time
 import traceback
-from contextlib import nullcontext
-from dataclasses import dataclass, field
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import typer
 import yaml
@@ -60,13 +59,25 @@ CHECK_DEADLINE_S = 540
 # One eval owns a folder with this.
 EVAL_FILE = ".judge-eval"
 VERDICT_FILE = "verdict.json"
+# Holds one judge state per fresh seed.
+REJUDGE_DIR = "rejudge"
 # Time to reply and return the board.
 RETURN_S = 30
 UNSIZED = "Could not measure the code size"
+# Setup failures whose text is safe.
+SETUP_ERRORS = (ConfigError, InitError, RunRefused, StateError, OSError)
 # A stopped first save leaves only these.
 LEFTOVERS = {LOCK_FILE, "judge.tmp"}
 HIDDEN_EXISTS = "Hidden folder already exists; use a new one"
 HIDDEN_TAKEN = "Hidden folder is not this state's"
+
+
+class SetupFailed(StateError):
+    """Fresh setup stopped; keeps its status."""
+
+    def __init__(self, status: str, reason: str) -> None:
+        super().__init__(reason)
+        self.status = status
 
 
 @dataclass
@@ -192,7 +203,7 @@ def first_link(root: Path, skip: Callable[[Path], bool]) -> Optional[Path]:
 def refuse_links(state: JudgeState) -> None:
     """Setup would write through a link."""
     # Commits and candidates may hold links.
-    link = first_link(state.root, lambda path: path == state.base or (
+    link = first_link(state.root, lambda path: path in (state.base, state.root / REJUDGE_DIR) or (
         path.name == "snapshot" and path.parent.parent == state.root / "baselines"))
     if link:
         raise StateError(f"Remove the link in {public_path(link.parent, state, None)}")
@@ -372,7 +383,7 @@ def record_state(run: Setup) -> None:
 
 def run_setup(run: Setup, spec: Optional[Path], state: Optional[Path], hidden: Optional[Path],
               seed: Optional[Path]) -> None:
-    """Check everything, then work under a lock."""
+    """Read the flags, then record the state."""
     run.state = JudgeState(state.resolve()) if state else None
     # Resolving the seed would hide links.
     run.hidden, run.seed = hidden and hidden.resolve(), seed and seed.absolute()
@@ -382,6 +393,11 @@ def run_setup(run: Setup, spec: Optional[Path], state: Optional[Path], hidden: O
     if spec is None:
         raise ConfigError("--spec is required")
     run.spec = load_spec(spec.absolute())
+    prepare_state(run)
+
+
+def prepare_state(run: Setup) -> None:
+    """Check everything, then work under a lock."""
     check_flags(run)
     run.status = "refused"
     check_folders(run)
@@ -411,6 +427,11 @@ def run_setup(run: Setup, spec: Optional[Path], state: Optional[Path], hidden: O
         record_state(run)
 
 
+def failure_reason(run: Setup, exc: Exception) -> str:
+    """What an expected setup failure says."""
+    return error_text(run, exc) if isinstance(exc, OSError) else str(exc)
+
+
 def crash_reason(exc: Exception) -> str:
     """Error type only; frames go to stderr."""
     # Its message could hold a secret.
@@ -433,10 +454,8 @@ def setup_command(
         run.status = "ready"
     except LockBusy:
         reason = "Another setup is using this state"
-    except (ConfigError, InitError, RunRefused, StateError) as exc:
-        reason = str(exc)
-    except OSError as exc:
-        reason = error_text(run, exc)
+    except SETUP_ERRORS as exc:
+        reason = failure_reason(run, exc)
     except Exception as exc:
         run.status, reason = "error", crash_reason(exc)
     typer.echo(json.dumps(run.report(reason), indent=2))
@@ -463,19 +482,24 @@ def check_files(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> No
         raise CompilerChanged("Compiler changed since setup; run setup again")
 
 
+def check_apart(flag: str, given: Path, folders: dict[str, Path]) -> None:
+    """Refuse a path that overlaps a folder."""
+    for name, folder in folders.items():
+        # Links count where they sit, too.
+        pairs = [*itertools.product(path_places(given.absolute()), [folder.resolve()]),
+                 *itertools.product([given.resolve()], path_places(folder.absolute()))]
+        if any(_inside(a, b) or _inside(b, a) for a, b in pairs):
+            raise typer.BadParameter(f"Must not overlap {name}", param_hint=flag)
+
+
 def check_places(state: Path, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, out: Path) -> None:
     """Refuse overlaps; takes paths as given."""
     private = {"the state folder": state}
     if facts["hidden"]:
         private["the hidden folder"] = Path(facts["hidden"]["dir"])
     others = {**private, "the candidate": candidate, "the tester": repo_root(), "the kernels repo": spec.kernels_repo}
-    for flag, given, folders in (("--candidate", candidate, private), ("--out", out, others)):
-        for name, folder in folders.items():
-            # Links count where they sit, too.
-            pairs = [*itertools.product(path_places(given.absolute()), [folder.resolve()]),
-                     *itertools.product([given.resolve()], path_places(folder.absolute()))]
-            if any(_inside(a, b) or _inside(b, a) for a, b in pairs):
-                raise typer.BadParameter(f"Must not overlap {name}", param_hint=flag)
+    check_apart("--candidate", candidate, private)
+    check_apart("--out", out, others)
 
 
 def check_links(out: Path) -> None:
@@ -685,16 +709,108 @@ def check_sized(paths: JudgeState, spec: JudgeSpec, *args: Any) -> tuple[bool, d
 
 
 def judge_candidate(paths: JudgeState, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, area: Path, label: str,
-                    deadline: float, lock: int) -> dict[str, Any]:
+                    deadline: float) -> dict[str, Any]:
     """Check, run every leg, map the result."""
     commit = facts["tester"]["commit"]
     if _budget(spec, deadline) is None:
         return unjudged_core("error", "board", "Too little time left for a board run", commit, spec)
     judged = judge_tree(paths, spec, facts, candidate, area, label, area, deadline,
-                        partial(run_board, lock=lock), check_sized, book_legs)
+                        run_board, check_sized, book_legs)
     if size_failed(judged.checked.get("code_size") or {}, spec):
         return unjudged_core("error", "build", UNSIZED, commit, spec)
     return kernel_core(judged, spec, facts)
+
+
+def plan_fresh(state: Path, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, out: Path, hidden: Path,
+               seed: Path) -> Setup:
+    """Setup for the new seed; writes nothing."""
+    if not spec.hidden_shapes:
+        raise StateError("Spec has no hidden shapes to redraw")
+    others = {"the state folder": state, "setup's hidden folder": Path(facts["hidden"]["dir"]),
+              "the candidate": candidate, "the output folder": out, "the tester": repo_root(),
+              "the kernels repo": spec.kernels_repo}
+    check_apart("--hidden-dir", hidden, others)
+    check_apart("--seed-file", seed, {**others, "the hidden folder": hidden})
+    try:
+        commitment = seed_commitment(read_seed(seed))
+    except InitError as exc:
+        raise StateError(str(exc)) from None
+    if commitment == facts["hidden"]["seed_commitment"]:
+        raise StateError("Seed matches setup; use a fresh one")
+    root = state.resolve() / REJUDGE_DIR / commitment[:12]
+    if root.resolve() != root:
+        raise StateError(f"Remove the link in {state.resolve()}")
+    given = {"State folder": root, "Hidden folder": hidden.absolute(), "Seed file": seed.absolute()}
+    # The repo may have dropped this commit.
+    base = replace(spec, kernels_repo=JudgeState(state.resolve()).base, base_ref=facts["base_commit"])
+    return Setup(dry_run=False, state=JudgeState(root), hidden=hidden.resolve(), seed=seed.absolute(), given=given,
+                 spec=base)
+
+
+@contextmanager
+def hold_fresh(run: Setup) -> Iterator[tuple[JudgeState, JudgeSpec, dict[str, Any]]]:
+    """Record the new seed's state; keep it locked."""
+    try:
+        prepare_state(run)
+    except SETUP_ERRORS as exc:
+        raise SetupFailed(run.status, failure_reason(run, exc)) from exc
+    with file_lock(run.state.root / LOCK_FILE, time.monotonic()):
+        # Setup released it for a moment.
+        paths, spec, facts = load_ready(run.state.root)
+        check_files(paths, spec, facts)
+        yield paths, spec, facts
+
+
+def judge_once(state: Path, candidate: Path, out: Path, label: str, deadline_s: int,
+               fresh: Optional[tuple[Path, Path]] = None) -> None:
+    """Print one verdict; `fresh` holds secret paths."""
+    if not NAME_RE.fullmatch(label):
+        raise typer.BadParameter("Use lowercase letters, digits and dashes", param_hint="--label")
+    commit, spec, area, inputs = None, None, None, {}
+    try:
+        deadline = time.monotonic() + deadline_s
+        commit = tester_state(repo_root())["commit"]
+        # Setup may still be running; wait.
+        paths = JudgeState(state.resolve())
+        spec, _ = paths.load()
+        with file_lock(paths.root / LOCK_FILE, deadline - MIN_EVAL_S):
+            paths, spec, facts = load_ready(paths.root)
+            check_files(paths, spec, facts)
+            check_places(state, spec, facts, candidate, out)
+            run = plan_fresh(state, spec, facts, candidate, out, *fresh) if fresh else None
+            folder = out.resolve()
+            claim_new(folder)
+            area = folder
+            with hold_fresh(run) if run else nullcontext((paths, spec, facts)) as (paths, spec, facts):
+                if run is not None:
+                    hidden = facts["hidden"]
+                    inputs["rejudge"] = {"seed_commitment": hidden["seed_commitment"], "hidden_cases": hidden["cases"]}
+                    # Recording baselines costs the eval no time.
+                    deadline = time.monotonic() + deadline_s
+                verdict = judge_candidate(paths, spec, facts, candidate.resolve(), area, label, deadline)
+            if run is not None and verdict["extras"]:
+                verdict["extras"]["kind"] = "hct.kernel_rejudge"
+    except typer.BadParameter:
+        raise
+    except SetupFailed as exc:
+        verdict = unjudged_core(exc.status, "setup", str(exc), commit, spec)
+    except CompilerChanged as exc:
+        verdict = unjudged_core("error", "setup", str(exc), commit, spec)
+    except StateError as exc:
+        verdict = unjudged_core("refused", "setup", str(exc), commit, spec)
+    except LockBusy:
+        verdict = unjudged_core("error", "board", "Another judge command is using this state", commit, spec)
+    except Exception as exc:
+        verdict = unjudged_core("error", "eval", crash_reason(exc), commit, spec)
+    verdict["inputs"] = inputs
+    if area is not None:
+        try:
+            # The same bytes as stdout.
+            write_state(area / VERDICT_FILE, verdict)
+        except Exception as exc:
+            verdict = {**unjudged_core("error", "eval", crash_reason(exc), commit, spec), "inputs": inputs}
+    typer.echo(json.dumps(verdict, indent=2))
+    raise typer.Exit(verdict["exit_code"])
 
 
 @judge_app.command("eval")
@@ -706,38 +822,18 @@ def eval_command(
     deadline_s: int = typer.Option(540, "--deadline-s", min=1, help="Most seconds for the whole eval."),
 ) -> None:
     """Judge a candidate on the board; print one verdict."""
-    if not NAME_RE.fullmatch(label):
-        raise typer.BadParameter("Use lowercase letters, digits and dashes", param_hint="--label")
-    commit, spec, area = None, None, None
-    try:
-        deadline = time.monotonic() + deadline_s
-        commit = tester_state(repo_root())["commit"]
-        # Setup may still be running; wait.
-        paths = JudgeState(state.resolve())
-        spec, _ = paths.load()
-        with file_lock(paths.root / LOCK_FILE, deadline - MIN_EVAL_S) as lock:
-            paths, spec, facts = load_ready(paths.root)
-            check_files(paths, spec, facts)
-            check_places(state, spec, facts, candidate, out)
-            folder = out.resolve()
-            claim_new(folder)
-            area = folder
-            verdict = judge_candidate(paths, spec, facts, candidate.resolve(), area, label, deadline, lock)
-    except typer.BadParameter:
-        raise
-    except CompilerChanged as exc:
-        verdict = unjudged_core("error", "setup", str(exc), commit, spec)
-    except StateError as exc:
-        verdict = unjudged_core("refused", "setup", str(exc), commit, spec)
-    except LockBusy:
-        verdict = unjudged_core("error", "board", "Another judge command is using this state", commit, spec)
-    except Exception as exc:
-        verdict = unjudged_core("error", "eval", crash_reason(exc), commit, spec)
-    if area is not None:
-        try:
-            # The same bytes as stdout.
-            write_state(area / VERDICT_FILE, verdict)
-        except Exception as exc:
-            verdict = unjudged_core("error", "eval", crash_reason(exc), commit, spec)
-    typer.echo(json.dumps(verdict, indent=2))
-    raise typer.Exit(verdict["exit_code"])
+    judge_once(state, candidate, out, label, deadline_s)
+
+
+@judge_app.command("rejudge")
+def rejudge_command(
+    state: Path = typer.Option(..., "--state", exists=True, file_okay=False, help="Finished judge state folder."),
+    candidate: Path = typer.Option(..., "--candidate", exists=True, file_okay=False, help="Kernels tree to judge."),
+    hidden_dir: Path = typer.Option(..., "--hidden-dir", help="New folder, or this seed's earlier one."),
+    seed_file: Path = typer.Option(..., "--seed-file", help="A new secret seed, unlike setup's."),
+    out: Path = typer.Option(..., "--out", file_okay=False, help="New or empty folder; keep agents out."),
+    label: str = typer.Option("rejudge", "--label", help="Names the files and the farm reason."),
+    deadline_s: int = typer.Option(540, "--deadline-s", min=1, help="Most seconds for the eval alone."),
+) -> None:
+    """Judge a candidate again on fresh hidden cases."""
+    judge_once(state, candidate, out, label, deadline_s, (hidden_dir, seed_file))

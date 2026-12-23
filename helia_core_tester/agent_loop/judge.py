@@ -26,7 +26,7 @@ from helia_core_tester.hardware.toolchain import toolchain_spec
 from helia_core_tester.judge.state import JudgePaths
 
 from .config import AnySpec, Leg
-from .legs import SKIPPED, LockBusy, file_lock, is_infra, merge_legs, skip_reason
+from .legs import HELD_LOCKS, SKIPPED, LockBusy, file_lock, is_infra, merge_legs, skip_reason
 from .workspace import Workspace, kernel_lib
 
 EDIT_TREES = ("Source", "Include")
@@ -291,12 +291,11 @@ def stop_on_signal() -> Iterator[None]:
             signal.signal(each, handler)
 
 
-def run_board(cmd: list[str], lock: Optional[int] = None, timeout: Optional[float] = None, **options: Any
-              ) -> subprocess.CompletedProcess:
+def run_board(cmd: list[str], timeout: Optional[float] = None, **options: Any) -> subprocess.CompletedProcess:
     """Run a command; a stop or timeout ends it."""
     with stop_on_signal():
-        # Board runs can hold a lock too.
-        proc = subprocess.Popen(cmd, pass_fds=() if lock is None else (lock,), **options)
+        # The locks last as long as it runs.
+        proc = subprocess.Popen(cmd, pass_fds=tuple(HELD_LOCKS), **options)
         try:
             out, _ = proc.communicate(timeout=timeout)
         except BaseException:
