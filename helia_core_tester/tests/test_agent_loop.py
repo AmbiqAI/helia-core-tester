@@ -870,7 +870,7 @@ def booked_steps(cmd: list[str]) -> list[tuple[list[str], Path]]:
     """Each command one booking runs, and its log."""
     assert cmd[0] == "farm-agent" and cmd[-5:-1] == ["timeout", "0", "sh", "-c"]
     trap, _, script = cmd[-1].partition("; ")
-    assert trap == "trap 'exit 143' TERM" and "farm-agent" not in script
+    assert trap == "trap 'exit 143' TERM HUP INT" and "farm-agent" not in script
     steps = [shlex.split(step) for step in script.split(" && ")]
     assert all(words[-3] == ">" and words[-1] == "2>&1" for words in steps)
     return [(words[:-3], Path(words[-2])) for words in steps]
@@ -1408,7 +1408,7 @@ def test_baseline_rerecords_on_new_compiler(ws: Workspace, atfe_root: Path, monk
     setup.make_baselines(ws, camp, None, lines.append)
     [(cmd, _)] = booked_steps(cmds[0])
     assert cmd[cmd.index("--toolchain") + 1] == "atfe" and cmd[cmd.index("--placement") + 1] == "tcm"
-    assert "re-recording" in lines[1] and not bundle.exists() and not ws.size_ref_of("atfe").exists()
+    assert "re-recording" in lines[0] and not bundle.exists() and not ws.size_ref_of("atfe").exists()
 
 
 def test_settings_deny_every_size_ref(ws: Workspace, atfe_root: Path) -> None:

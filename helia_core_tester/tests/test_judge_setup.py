@@ -32,6 +32,7 @@ from helia_core_tester.judge import state as judge_state
 from helia_core_tester.judge.spec import parse_spec
 from helia_core_tester.judge.state import JudgeState, StateError, load_ready
 from helia_core_tester.tests.test_agent_loop import booked_steps
+from helia_core_tester.tests.test_judge_cli import SPEC
 
 SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-setup.schema.json").read_text())
 SEED = "5eed" * 16
@@ -246,7 +247,7 @@ def test_setup_records_ready(bench: Bench) -> None:
                    "hidden": {"cases": 4, "seed_commitment": commitment},
                    "baselines": {"tcm": {"sessions": 2}, "mram": {"sessions": 2}}},
     }
-    assert bench.steps == ALL_STEPS and "Recording the tcm baseline" in bench.stderr
+    assert bench.steps == ALL_STEPS and "Recording baselines on apollo330mP_evb: tcm, mram..." in bench.stderr
     assert [cmd[4] for cmd in bench.bookings] == ["judge dw-s8 baseline"]
     state, spec, facts = load_ready(bench.state)
     assert facts.pop("created_at") and len(facts.pop("digests")) == 4
@@ -304,8 +305,7 @@ def _real_state(tmp: Path) -> tuple[JudgeState, object]:
     """A saved spec in a folder that needs quotes."""
     state = JudgeState(tmp / "it's a $HOME; st")
     state.root.mkdir()
-    spec = parse_spec({"name": "dw-s8", "board": "apollo330mP_evb", "target": {"op": "DepthwiseConv", "dtype": "S8"},
-                       "kernels": {"repo": str(tmp), "ref": "main"}, "hidden_shapes": 0}, tmp)
+    spec = parse_spec({**SPEC, "kernels": {"repo": str(tmp), "ref": "main"}, "hidden_shapes": 0}, tmp)
     state.save(spec, {})
     return state, spec
 
@@ -369,7 +369,7 @@ def test_interrupt_returns_the_board(tmp_path: Path, monkeypatch) -> None:
     wait_for(up)
     parent.send_signal(signal.SIGINT)
     out, err = parent.communicate(timeout=30)
-    # The board came back only after the job.
+    # The board came back after the job.
     assert ended.exists() and err.strip().endswith("KeyboardInterrupt")
     assert out.splitlines()[-1] == "done tcm"
 

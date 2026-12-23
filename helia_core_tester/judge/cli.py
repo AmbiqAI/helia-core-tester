@@ -599,8 +599,8 @@ def fair_runner(full_s: int) -> Callable[..., subprocess.CompletedProcess]:
     return run
 
 
-# farm-agent sends one, Ctrl-C the other.
-STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+# From farm-agent, Ctrl-C or a lost terminal.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 def stop_legs(signum: int, _frame: Any) -> None:
@@ -620,7 +620,9 @@ def legs_command(
 ) -> None:
     """Run every leg on a board `judge eval` booked."""
     for each in STOP_SIGNALS:
-        signal.signal(each, stop_legs)
+        # nohup: stay ignored.
+        if signal.getsignal(each) != signal.SIG_IGN:
+            signal.signal(each, stop_legs)
     # The waiting eval holds the state lock.
     paths = JudgeState(state)
     spec, _ = paths.load()

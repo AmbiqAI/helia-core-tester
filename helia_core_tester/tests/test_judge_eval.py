@@ -598,6 +598,20 @@ def test_interrupt_stops_the_leg(court: Court, monkeypatch, tmp_path: Path) -> N
     assert parent.wait() != 0
 
 
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_stop_ends_the_leg_first(court: Court, monkeypatch, tmp_path: Path, signum: int) -> None:
+    up, ended, out = tmp_path / "up", tmp_path / "ended", tmp_path / "o"
+    out.mkdir()
+    fake_tools(monkeypatch, tmp_path / "bin", f"""trap 'sleep 1; touch {ended}; exit 1' TERM
+        touch {up}; while :; do sleep 0.05; done""")
+    legs = subprocess.Popen([sys.executable, "-m", "helia_core_tester", "judge", "legs", "--state", str(court.desk.root),
+                             "--candidate", str(out), "--out", str(out), "--label", "x",
+                             "--deadline", str(time.monotonic() + 400)], cwd=repo_root())
+    wait_for(up)
+    legs.send_signal(signum)
+    assert legs.wait(20) == 128 + signum and ended.exists()
+
+
 def test_board_run_outlives_judge(tmp_path: Path) -> None:
     path = tmp_path / "lock"
     code = ("import sys; from pathlib import Path\n"

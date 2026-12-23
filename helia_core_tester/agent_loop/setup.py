@@ -225,15 +225,16 @@ def make_baselines(ws: JudgePaths, campaign: AnySpec, hidden: Path | None, echo:
         return
     steps = []
     for leg in stale:
-        echo(f"Recording the {leg.name} baseline on {campaign.bench_id}...")
         clear_baseline(ws, leg, echo)
         steps.append(f"{shlex.join(baseline_command(ws, campaign, leg, hidden))} > "
                      f"{shlex.quote(str(baseline_log(ws, leg)))} 2>&1")
     # On a stop, sh outlives its step.
-    script = "trap 'exit 143' TERM; " + " && ".join(steps)
+    script = "trap 'exit 143' TERM HUP INT; " + " && ".join(steps)
+    # `timeout` passes stop signals to the step.
     cmd = farm_command(campaign, f"{reason_prefix} {campaign.name} baseline", campaign.lock_timeout_s,
                        ["timeout", "0", "sh", "-c", script])
     log = ws.logs / "baselines.log"
+    echo(f"Recording baselines on {campaign.bench_id}: {', '.join(leg.name for leg in stale)}...")
     try:
         _run(cmd, log, cwd=ws.tester)
     except BaseException as exc:
