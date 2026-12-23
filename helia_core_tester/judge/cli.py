@@ -39,7 +39,7 @@ from helia_core_tester.hardware.generated_test_bridge import (
 from helia_core_tester.hardware.hardware_pipeline import hidden_record
 from helia_core_tester.hardware.harness_lock import tester_state
 from helia_core_tester.hardware.score import EXIT_REFUSED
-from helia_core_tester.hardware.session_runner import normalize_suites
+from helia_core_tester.hardware.session_runner import normalize_suites, unbridged_families
 
 from .spec import NAME_RE, ConfigError, JudgeSpec, Leg, load_spec
 from .state import (
@@ -268,11 +268,11 @@ def tree_digest(paths: list[Path]) -> str:
 def public_cases(spec: JudgeSpec) -> list[Path]:
     """Generated folders the board runs read."""
     select = CaseSelection((spec.op,), (spec.dtype,), spec.case_ids)
-    cpu = normalize_cpu(resolve_board(spec.board).cpu)
+    root, cpu, bridged = repo_root(), normalize_cpu(resolve_board(spec.board).cpu), bridged_families()
     try:
         return [case.directory for suite in normalize_suites(run_suite(select.dtypes) or "int")
-                for family in bridged_families()
-                for case in discover_generated_tests(repo_root(), cpu=cpu, family=family, suite=suite, select=select)]
+                for family in [*bridged, *unbridged_families(root, cpu=cpu, suite=suite, bridged=bridged)]
+                for case in discover_generated_tests(root, cpu=cpu, family=family, suite=suite, select=select)]
     except (yaml.YAMLError, AttributeError, KeyError, TypeError, ValueError):
         # A damaged case counts as changed.
         return []

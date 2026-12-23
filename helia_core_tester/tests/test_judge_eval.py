@@ -466,11 +466,17 @@ def test_interrupt_waits_for_board(tmp_path: Path) -> None:
             # Background shells start jobs with it ignored.
             "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
             "from helia_core_tester.judge import cli\n"
+            "wait = cli.subprocess.Popen.communicate\n"
+            "def told(proc):\n"
+            "    print('up', flush=True)\n"
+            "    return wait(proc)\n"
+            "cli.subprocess.Popen.communicate = told\n"
             "with cli.file_lock(Path(sys.argv[1])) as lock:\n"
             "    cli.board_runner(lock, 60)(['sh', '-c', sys.argv[2]])\n")
     parent = subprocess.Popen([sys.executable, "-c", code, str(path), job], stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True)
-    assert parent.stdout.readline() == "up\n"
+    # The job runs and the judge waits.
+    assert [parent.stdout.readline() for _ in range(2)] == ["up\n"] * 2
     parent.send_signal(signal.SIGINT)
     with file_lock(path, time.monotonic() + 20):
         assert ended.exists()

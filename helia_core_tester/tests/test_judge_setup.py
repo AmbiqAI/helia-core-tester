@@ -156,8 +156,9 @@ ALL_STEPS = ["hidden.log", "baseline-tcm.log", "baseline-mram.log", "size-ref.lo
 
 def own_cases(monkeypatch, tester: Path) -> None:
     """Read public cases here, not the checkout's."""
-    real = judge_cli.discover_generated_tests
-    monkeypatch.setattr(judge_cli, "discover_generated_tests", lambda root, **options: real(tester, **options))
+    for name in ("discover_generated_tests", "unbridged_families"):
+        real = getattr(judge_cli, name)
+        monkeypatch.setattr(judge_cli, name, lambda root, real=real, **options: real(tester, **options))
 
 
 @pytest.fixture
@@ -936,7 +937,7 @@ def test_pin_tester_shares_check(monkeypatch) -> None:
             setup.pin_tester(SimpleNamespace(tester=Path("/none")), sha)
 
 
-@pytest.mark.parametrize("change", ["edit", "remove", "add", "damage"])
+@pytest.mark.parametrize("change", ["edit", "remove", "add", "damage", "family"])
 def test_changed_cases_refused(bench: Bench, monkeypatch, change: str) -> None:
     root = generated_tests_dir(bench.tmp / "tester", "cortex-m55", "int") / "ConvolutionFunctions"
 
@@ -954,6 +955,9 @@ def test_changed_cases_refused(bench: Bench, monkeypatch, change: str) -> None:
     judge_cli.check_files(*load_ready(bench.state))
     if change == "remove":
         shutil.rmtree(root / "v0")
+    elif change == "family":
+        # Boards skip this one, but still list it.
+        shutil.copytree(root / "v0", root.parent / "NewFunctions" / "v2")
     elif change == "damage":
         (root / "v0" / "descriptor.yaml").write_text("a: [")
     else:
