@@ -300,7 +300,8 @@ def run_board(cmd: list[str], lock: Optional[int] = None, timeout: Optional[floa
         except BaseException:
             # farm-agent stops its job, then exits.
             proc.terminate()
-            proc.wait()
+            # A full pipe would block its exit.
+            proc.communicate()
             raise
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out)
 

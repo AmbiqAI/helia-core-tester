@@ -626,6 +626,20 @@ def test_stalled_booking_ends(court: Court, monkeypatch, tmp_path: Path) -> None
     assert 100 < limits[0] <= 130
 
 
+def test_noisy_stop_ends() -> None:
+    # More than a pipe holds.
+    code = ("import signal, sys, time\n"
+            "def stop(*_):\n"
+            "    print('x' * 300_000, flush=True)\n"
+            "    sys.exit(1)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "time.sleep(10)\n")
+    began = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        judge.run_board([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, timeout=1)
+    assert time.monotonic() - began < 8
+
+
 def test_signal_handlers_come_back() -> None:
     before = [signal.getsignal(each) for each in judge.STOP_SIGNALS]
     assert judge.run_board(["true"]).returncode == 0
