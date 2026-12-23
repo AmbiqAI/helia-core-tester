@@ -39,6 +39,11 @@ def judge_identity(commit: Optional[str]) -> dict[str, Any]:
     return {"name": "hct-kernel", "version": __version__, "commit": commit}
 
 
+def short_reason(reason: str) -> str:
+    """One line, cut to fit."""
+    return " ".join(reason.split())[:REASON_CHARS] or "Judge gave no reason"
+
+
 def _finite(value: Any) -> Any:
     """Copy with NaN and Infinity as null."""
     if isinstance(value, dict):
@@ -66,7 +71,7 @@ def _leg_result(verdict: Optional[dict], infra: bool) -> dict[str, Any]:
     return {"status": STATUS.get(native, native), "stage": stage or "board", "reason": reason}
 
 
-def _check_result(checked: dict[str, Any], spec: JudgeSpec) -> dict[str, Any]:
+def check_result(checked: dict[str, Any], spec: JudgeSpec) -> dict[str, Any]:
     """Why the candidate never reached a board."""
     check, build = checked.get("check") or {}, checked.get("build")
     if check.get("ok"):
@@ -83,7 +88,7 @@ def _check_result(checked: dict[str, Any], spec: JudgeSpec) -> dict[str, Any]:
 def _overall(judged: Judged, spec: JudgeSpec) -> dict[str, Any]:
     """The worst leg's result, or the check's."""
     if not judged.ok:
-        return _check_result(judged.checked, spec)
+        return check_result(judged.checked, spec)
     worst = merge_legs(judged.legs, spec.leg_names)
     if worst == "pass":
         return {"status": "pass", "stage": None, "reason": None}
@@ -177,5 +182,4 @@ def kernel_core(judged: Judged, spec: JudgeSpec, facts: dict[str, Any]) -> dict[
 def unjudged_core(status: str, stage: str, reason: str, commit: Optional[str],
                   spec: Optional[JudgeSpec] = None) -> dict[str, Any]:
     """The verdict when nothing was judged."""
-    text = " ".join(reason.split())[:REASON_CHARS] or "Judge gave no reason"
-    return _document({"status": status, "stage": stage, "reason": text}, "infra", commit, spec)
+    return _document({"status": status, "stage": stage, "reason": short_reason(reason)}, "infra", commit, spec)

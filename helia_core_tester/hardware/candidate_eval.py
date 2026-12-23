@@ -319,6 +319,10 @@ class CopyBudget:
             raise TooLarge(f"Over {self.total_bytes} bytes in total")
 
 
+def _raise(exc: OSError) -> None:
+    raise exc
+
+
 def copy_tree(src: Path, dst: Path, budget: CopyBudget) -> None:
     """Copy by dir fd; never follow links.
 
@@ -326,7 +330,7 @@ def copy_tree(src: Path, dst: Path, budget: CopyBudget) -> None:
     copy as links; FIFOs, sockets and devices are skipped. Every entry
     and every copied byte is charged; dirs count before they are made.
     """
-    for root, dirs, files, root_fd in os.fwalk(src, follow_symlinks=False):
+    for root, dirs, files, root_fd in os.fwalk(src, onerror=_raise, follow_symlinks=False):
         rel = Path(root).relative_to(src)
         out = dst / rel
         # Charged when the parent listed it.

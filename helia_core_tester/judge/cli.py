@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
+import stat
 import time
 import traceback
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import typer
 
-from helia_core_tester import __version__
+from helia_core_tester.agent_loop.judge import disasm_text, run_check, toolchain_drift
 from helia_core_tester.agent_loop.legs import LockBusy, file_lock
 from helia_core_tester.agent_loop.setup import (
-    OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree,
+    OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree, tree_at,
 )
 from helia_core_tester.agent_loop.workspace import InitError
 from helia_core_tester.core.path_layout import artifacts_root
@@ -30,12 +33,16 @@ from helia_core_tester.hardware.harness_lock import tester_state
 from helia_core_tester.hardware.score import EXIT_REFUSED
 
 from .spec import ConfigError, JudgeSpec, Leg, load_spec
-from .state import JudgeState, StateError, _facts_ok, _is_hex, check_tester, clean_commit
+from .state import JudgeState, StateError, _facts_ok, _is_hex, check_tester, clean_commit, load_ready
+from .verdict import check_result, judge_identity, short_reason
 
 judge_app = typer.Typer(help="Judge kernels against a recorded baseline.", no_args_is_help=True)
 
 EXIT = {"ready": 0, "invalid": 2, "refused": EXIT_REFUSED, "error": EXIT_ERROR}
 LOCK_FILE = ".setup.lock"
+# Marks a folder judge check made.
+CHECK_FILE = ".judge-check"
+CHECK_DEADLINE_S = 540
 # A stopped first save leaves only these.
 LEFTOVERS = {LOCK_FILE, "judge.tmp"}
 HIDDEN_EXISTS = "Hidden folder already exists; use a new one"
@@ -65,7 +72,7 @@ class Setup:
             baselines = {leg: count_sessions(self, self.state.baseline(leg)) for leg in self.spec.leg_names}
         return {
             "schema": "judge-setup", "schema_version": 1, "status": self.status, "reason": reason,
-            "judge": {"name": "hct-kernel", "version": __version__, "commit": self.commit},
+            "judge": judge_identity(self.commit),
             "state": str(self.state.root) if self.state else None,
             "extras": {
                 "dry_run": self.dry_run, "base_commit": self.facts.get("base_commit"),
@@ -141,22 +148,34 @@ def error_text(run: Setup, exc: OSError) -> str:
     return f"{public_path(Path(exc.filename), run.state, run.hidden)}: {cause}"
 
 
-def refuse_links(state: JudgeState) -> None:
-    """Setup would write through a link."""
+def first_link(root: Path, skip: Callable[[Path], bool]) -> Optional[Path]:
+    """A link or special file under root."""
     def unread(exc: OSError) -> None:
-        # A new state has no folder yet.
+        # A new folder may not exist yet.
         if not isinstance(exc, FileNotFoundError):
             raise exc
 
-    for folder, dirs, files in os.walk(state.root, onerror=unread):
-        for name in (*dirs, *files):
-            path = Path(folder) / name
-            # Hard links reach other files too.
-            if path.is_symlink() or path.is_file() and path.stat().st_nlink > 1:
-                raise StateError(f"Remove the link in {public_path(path.parent, state, None)}")
-        # Commits and candidates may hold links.
-        dirs[:] = [name for name in dirs if Path(folder) / name != state.base
-                   and not (name == "snapshot" and Path(folder).parent == state.root / "baselines")]
+    for folder, dirs, files in os.walk(root, onerror=unread):
+        for path in (Path(folder) / name for name in (*dirs, *files)):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                # A running build removes files.
+                continue
+            # Hard links reach other files; pipes block.
+            if not stat.S_ISDIR(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1):
+                return path
+        dirs[:] = [name for name in dirs if not skip(Path(folder) / name)]
+    return None
+
+
+def refuse_links(state: JudgeState) -> None:
+    """Setup would write through a link."""
+    # Commits and candidates may hold links.
+    link = first_link(state.root, lambda path: path == state.base or (
+        path.name == "snapshot" and path.parent.parent == state.root / "baselines"))
+    if link:
+        raise StateError(f"Remove the link in {public_path(link.parent, state, None)}")
 
 
 def saved_facts(run: Setup) -> Optional[dict[str, Any]]:
@@ -266,6 +285,12 @@ def drop_changed(run: Setup) -> None:
             run.state.size_ref_of(toolchain).unlink(missing_ok=True)
 
 
+def setup_steps(run: Setup) -> list[Path]:
+    """Output path of every step."""
+    steps = [*map(run.state.baseline, run.spec.leg_names), *map(run.state.size_ref_of, run.spec.toolchains)]
+    return steps if run.hidden is None else [run.hidden, *steps]
+
+
 def seal_step(run: Setup, path: Path) -> None:
     """Record a finished step's digest."""
     digests, digest = run.facts["digests"], step_digest(run, path)
@@ -300,8 +325,7 @@ def record_state(run: Setup) -> None:
     setup_judge(state, spec, facts, run.hidden, run.seed, lambda text: typer.echo(text, err=True),
                 reason_prefix="judge", on_done=lambda path: seal_step(run, path))
     # Board runs are long; files may have changed.
-    steps = [*map(state.baseline, spec.leg_names), *map(state.size_ref_of, spec.toolchains)]
-    for path in steps if run.hidden is None else [run.hidden, *steps]:
+    for path in setup_steps(run):
         if step_changed(run, path):
             raise StateError(f"{path} changed during setup")
     # What load_ready will ask for.
@@ -353,6 +377,13 @@ def run_setup(run: Setup, spec: Optional[Path], state: Optional[Path], hidden: O
         record_state(run)
 
 
+def crash_reason(exc: Exception) -> str:
+    """Error type only; frames go to stderr."""
+    # Its message could hold a secret.
+    typer.echo("".join(traceback.format_tb(exc.__traceback__)), err=True)
+    return f"Unexpected {type(exc).__name__}"
+
+
 @judge_app.command("setup")
 def setup_command(
     spec: Optional[Path] = typer.Option(None, "--spec", help="Judge spec YAML."),
@@ -373,8 +404,130 @@ def setup_command(
     except OSError as exc:
         reason = error_text(run, exc)
     except Exception as exc:
-        # Its message could hold a secret.
-        run.status, reason = "error", f"Unexpected {type(exc).__name__}"
-        typer.echo("".join(traceback.format_tb(exc.__traceback__)), err=True)
+        run.status, reason = "error", crash_reason(exc)
     typer.echo(json.dumps(run.report(reason), indent=2))
     raise typer.Exit(EXIT[run.status])
+
+
+def check_files(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> None:
+    """Refuse a state that changed since setup."""
+    hidden = facts["hidden"] and Path(facts["hidden"]["dir"])
+    run = Setup(dry_run=True, state=state, hidden=hidden, spec=spec, facts=facts)
+    try:
+        same = isinstance(facts.get("digests"), dict) and tree_at(state.base, facts["base_commit"], tag=False)
+        same = same and not any(step_changed(run, path) for path in setup_steps(run))
+    except OSError:
+        same = False
+    if not same:
+        raise StateError("Judge files changed since setup; run setup again")
+    if toolchain_drift(spec, facts):
+        raise StateError("Compiler changed since setup; run setup again")
+
+
+def check_places(state: Path, spec: JudgeSpec, facts: dict[str, Any], candidate: Path, out: Path) -> None:
+    """Refuse overlaps; takes paths as given."""
+    private = {"the state folder": state}
+    if facts["hidden"]:
+        private["the hidden folder"] = Path(facts["hidden"]["dir"])
+    others = {**private, "the candidate": candidate, "the tester": repo_root(), "the kernels repo": spec.kernels_repo}
+    for flag, given, folders in (("--candidate", candidate, private), ("--out", out, others)):
+        for name, folder in folders.items():
+            # Links count where they sit, too.
+            pairs = [*itertools.product(path_places(given.absolute()), [folder.resolve()]),
+                     *itertools.product([given.resolve()], path_places(folder.absolute()))]
+            if any(_inside(a, b) or _inside(b, a) for a, b in pairs):
+                raise typer.BadParameter(f"Must not overlap {name}", param_hint=flag)
+
+
+def check_links(out: Path) -> None:
+    """Refuse links in an earlier check's folder."""
+    # The tree is deleted, never written through.
+    if first_link(out, lambda path: path == out / "tree"):
+        raise typer.BadParameter("Folder holds links or special files", param_hint="--out")
+
+
+def size_failed(size: dict[str, Any], spec: JudgeSpec) -> bool:
+    """Any toolchain's size is missing."""
+    sizes = [size] if len(spec.toolchains) < 2 else size.values()
+    return any("error" in one for one in sizes)
+
+
+def claim_out(out: Path, create: bool) -> None:
+    """Take a new, empty or earlier folder."""
+    try:
+        if out.exists() and any(out.iterdir()) and not (out / CHECK_FILE).is_file():
+            raise typer.BadParameter("Folder holds files judge check did not make", param_hint="--out")
+        if out.exists() and any(path.is_symlink() for path in out.iterdir()):
+            raise typer.BadParameter("Folder holds links", param_hint="--out")
+        if create:
+            out.mkdir(mode=0o700, parents=True, exist_ok=True)
+            out.chmod(0o700)
+            # A linked marker must stay untouched.
+            if not (out / CHECK_FILE).exists():
+                (out / CHECK_FILE).touch()
+    except OSError as exc:
+        raise typer.BadParameter(f"Cannot use the folder: {exc.strerror}", param_hint="--out") from None
+
+
+@judge_app.command("check")
+def check_command(
+    state: Path = typer.Option(..., "--state", exists=True, file_okay=False, help="Finished judge state folder."),
+    candidate: Path = typer.Option(..., "--candidate", exists=True, file_okay=False, help="Kernels tree to check."),
+    out: Path = typer.Option(..., "--out", file_okay=False, help="New folder, or an earlier check's."),
+    disasm: Optional[str] = typer.Option(None, "--disasm", help="Show this function from the last check."),
+    toolchain: Optional[str] = typer.Option(None, "--toolchain", help="Build to disassemble (default: first)."),
+) -> None:
+    """Check, build and size a candidate, without a board."""
+    if toolchain is not None and disasm is None:
+        raise typer.BadParameter("Needs --disasm", param_hint="--toolchain")
+    deadline = time.monotonic() + CHECK_DEADLINE_S
+    commit, stage, reason, extras, code = None, "setup", None, {}, 0
+    try:
+        commit = tester_state(repo_root())["commit"]
+        paths, spec, facts = load_ready(state.resolve())
+        check_files(paths, spec, facts)
+        stage = "check" if disasm is None else "disasm"
+        # Another setup's build may be older.
+        passed = tree_digest([paths.state])
+        check_places(state, spec, facts, candidate, out)
+        area = out.resolve()
+        claim_out(area, create=disasm is None)
+        if disasm is None:
+            with file_lock(area / CHECK_FILE, deadline):
+                check_links(area)
+                # Disassembly needs a finished check.
+                (area / CHECK_FILE).write_text("")
+                ok, extras = run_check(paths, spec, facts["base_commit"], candidate.resolve(), area, deadline)
+                unsized = ok and size_failed(extras["code_size"], spec)
+                (area / CHECK_FILE).write_text(passed if ok and not unsized else "")
+            if not ok:
+                result = check_result(extras, spec)
+                stage, reason, code = result["stage"], result["reason"], 1
+            elif unsized:
+                stage, reason, code = "build", "Could not measure the code size", EXIT_ERROR
+        else:
+            marker = area / CHECK_FILE
+            with file_lock(marker, deadline) if marker.exists() else nullcontext():
+                check_links(area)
+                code, text = disasm_text(spec, area, disasm, toolchain or "")
+                old = code != 2 and marker.read_text() != passed
+            if old:
+                # The build is an older candidate's.
+                code, text = 2, "no build yet: run check first"
+            if code:
+                reason = text
+            else:
+                extras = {"disasm": text}
+    except typer.BadParameter:
+        raise
+    except StateError as exc:
+        reason, code = short_reason(str(exc)), EXIT_REFUSED
+    except LockBusy:
+        reason, code = "Another check is using this folder", 1
+    except Exception as exc:
+        reason, code = crash_reason(exc), EXIT_ERROR
+    typer.echo(json.dumps({
+        "schema": "judge-check", "schema_version": 1, "ok": code == 0, "stage": stage if code else None,
+        "reason": reason, "judge": judge_identity(commit), "extras": extras,
+    }, indent=2))
+    raise typer.Exit(code)

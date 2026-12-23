@@ -16,6 +16,7 @@ import pytest
 from jsonschema import Draft202012Validator
 from typer.testing import CliRunner
 
+from helia_core_tester import __version__
 from helia_core_tester.agent_loop import setup
 from helia_core_tester.agent_loop.legs import file_lock
 from helia_core_tester.agent_loop.workspace import InitError
@@ -120,7 +121,8 @@ class Bench:
                     "build": {"toolchain": GCC, "kernels": {"commit": base}}}))
             copy = out / "kernels.git"
             _git(self.tmp, "init", "-q", "--bare", str(copy))
-            _git(copy, "fetch", "-q", "--depth", "1", f"file://{self.state}/base", f"{base}:refs/heads/base")
+            # Background upkeep would change the digest.
+            _git(copy, "-c", "maintenance.auto=false", "fetch", "-q", "--depth", "1", f"file://{self.state}/base", f"{base}:refs/heads/base")
             (out / "baseline.json").write_text(json.dumps({
                 "schema": "hct.candidate_baseline", "schema_version": 1, "base_commit": base,
                 "sessions": ["s0", "s1"], "run": RunSpec("apollo330mP_evb", self.repo).to_json()}))
@@ -181,7 +183,7 @@ def test_setup_records_ready(bench: Bench) -> None:
     commitment = seed_commitment(SEED.encode())
     assert out == {
         "schema": "judge-setup", "schema_version": 1, "status": "ready", "reason": None,
-        "judge": {"name": "hct-kernel", "version": judge_cli.__version__, "commit": COMMIT},
+        "judge": {"name": "hct-kernel", "version": __version__, "commit": COMMIT},
         "state": str(bench.state),
         "extras": {"dry_run": False, "base_commit": bench.base, "legs": ["tcm", "mram"], "toolchains": {"gcc": GCC},
                    "hidden": {"cases": 4, "seed_commitment": commitment},

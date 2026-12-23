@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -20,9 +21,10 @@ from helia_core_tester.hardware.session_runner import store_env_args
 
 from helia_core_tester.hardware.nsx_app import PLACEMENTS
 from helia_core_tester.hardware.toolchain import toolchain_spec
+from helia_core_tester.judge.state import JudgePaths
 
-from .config import Campaign
-from .legs import SKIPPED, file_lock, is_infra, merge_legs, skip_reason
+from .config import AnySpec, Campaign
+from .legs import SKIPPED, LockBusy, file_lock, is_infra, merge_legs, skip_reason
 from .workspace import Workspace, kernel_lib
 
 EDIT_TREES = ("Source", "Include")
@@ -32,6 +34,8 @@ BUILD_ERRORS = 40
 RETRY_PAUSE_S = 30
 # `timeout` exits 124 on expiry.
 TIMED_OUT = 124
+# Copy errors only a candidate causes.
+COPY_ERRORS = (errno.EACCES, errno.ENAMETOOLONG)
 # Least lock wait and eval time.
 MIN_LOCK_S = 10
 MIN_EVAL_S = 60
@@ -59,32 +63,35 @@ def tree_diff(ws: Workspace, tree: Path) -> bytes:
     out = b""
     for name in EDIT_TREES:
         new = (tree / name).relative_to(ws.root)
-        proc = subprocess.run(["diff", "-ruN", f"base/{name}", str(new)], cwd=ws.root, capture_output=True)
+        # A link could point at a secret.
+        proc = subprocess.run(["diff", "-ruN", "--no-dereference", f"base/{name}", str(new)], cwd=ws.root,
+                              capture_output=True)
         out += proc.stdout
-    return out
+    # diff echoes its flags; keep saved headers.
+    return re.sub(rb"(?m)^diff -ruN --no-dereference ", b"diff -ruN ", out)
 
 
-def stage_tree(ws: Workspace, base_sha: str, area: Path) -> Path:
-    """Fresh base clone with the agent's trees."""
+def stage_tree(paths: JudgePaths, base_sha: str, candidate: Path, area: Path) -> Path:
+    """Fresh base clone with the candidate's trees."""
     tree = area / "tree"
     shutil.rmtree(tree, ignore_errors=True)
     area.mkdir(parents=True, exist_ok=True)
-    _git(area, "clone", "-q", "--no-checkout", str(ws.base), tree.name)
+    _git(area, "clone", "-q", "--no-checkout", str(paths.base), tree.name)
     _git(tree, "checkout", "-q", base_sha)
     budget = CopyBudget()
     for name in SNAPSHOT_TREES:
-        src, dst = ws.agent / name, tree / name
+        src, dst = candidate / name, tree / name
         shutil.rmtree(dst, ignore_errors=True)
         if src.is_symlink():
-            # candidate check flags it.
-            dst.symlink_to(src.readlink())
+            # Flagged later; never leads anywhere.
+            dst.symlink_to("link")
         elif src.is_dir():
             copy_tree(src, dst, budget)
     return tree
 
 
-def _trim(lines: list[str], ws: Workspace, area: Path, build_dir: Path) -> list[str]:
-    prefixes = (f"{build_dir}/nsx_app/modules/nsx-cmsis-nn/", f"{area / 'tree'}/", f"{ws.root}/")
+def _trim(lines: list[str], paths: JudgePaths, area: Path, build_dir: Path) -> list[str]:
+    prefixes = (f"{build_dir}/nsx_app/modules/nsx-cmsis-nn/", f"{area / 'tree'}/", f"{paths.root}/")
     for prefix in prefixes:
         lines = [line.replace(prefix, "") for line in lines]
     return lines
@@ -94,83 +101,92 @@ class OutOfTime(Exception):
     """A bounded command hit the deadline."""
 
 
-def run_bounded(cmd: list[str], deadline: float, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-                ) -> subprocess.CompletedProcess:
+def run_bounded(cmd: list[str], deadline: float, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd: Optional[Path] = None, lock: Optional[int] = None) -> subprocess.CompletedProcess:
     """Run until deadline; kill the whole group."""
     left = deadline - time.monotonic()
     if left <= 0:
         raise OutOfTime
-    proc = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, text=True, start_new_session=True)
+    # If we die, the child keeps the lock.
+    proc = subprocess.Popen(cmd, stdout=stdout, stderr=stderr, text=True, start_new_session=True, cwd=cwd,
+                            pass_fds=() if lock is None else (lock,))
     try:
         out, err = proc.communicate(timeout=left)
-    except subprocess.TimeoutExpired:
+    except BaseException as exc:
         os.killpg(proc.pid, signal.SIGKILL)
         proc.communicate()
-        raise OutOfTime from None
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise OutOfTime from None
+        raise
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def run_check(ws: Workspace, campaign: Campaign, base_sha: str, area: Path,
-              deadline: Optional[float] = None) -> tuple[bool, dict[str, Any]]:
+def run_check(paths: JudgePaths, spec: AnySpec, base_sha: str, candidate: Path, area: Path, deadline: float
+              ) -> tuple[bool, dict[str, Any]]:
     """Stage area/tree; rules, build, size."""
-    if deadline is None:
-        deadline = time.monotonic() + campaign.submit_deadline_s
     try:
-        return _check_steps(ws, campaign, base_sha, area, deadline)
-    except OutOfTime:
+        return _check_steps(paths, spec, base_sha, candidate, area, deadline)
+    except (LockBusy, OutOfTime):
         return False, {"check": {"ok": False, "error": "check or build timed out"}, "build": "timed out"}
 
 
-def _check_steps(ws: Workspace, campaign: Campaign, base_sha: str, area: Path, deadline: float
+def _check_steps(paths: JudgePaths, spec: AnySpec, base_sha: str, candidate: Path, area: Path, deadline: float
                  ) -> tuple[bool, dict[str, Any]]:
     out: dict[str, Any] = {}
-    with file_lock(area.with_name(f".{area.name}-tree.lock")):
+    with file_lock(area / ".tree.lock", deadline) as lock:
         try:
-            tree = stage_tree(ws, base_sha, area)
+            tree = stage_tree(paths, base_sha, candidate, area)
         except TooLarge as exc:
             out["check"] = {"ok": False, "error": str(exc)}
             return False, out
-        proc = run_bounded([*ws.tester_cmd(), "candidate", "check", str(tree), "--base", base_sha], deadline)
+        except OSError as exc:
+            if exc.errno not in COPY_ERRORS:
+                raise
+            out["check"] = {"ok": False, "error": f"Cannot copy the tree: {exc.strerror}"}
+            return False, out
+        proc = run_bounded([*paths.tester_cmd(), "candidate", "check", str(tree), "--base", base_sha], deadline,
+                           cwd=paths.tester, lock=lock)
         (area / "check.err").write_text(proc.stderr, encoding="utf-8")
         try:
             report = json.loads(proc.stdout)
             out["check"] = {k: report.get(k) for k in ("ok", "findings", "error") if k in report}
         except ValueError:
-            tail = _trim(proc.stderr.splitlines()[-20:], ws, area, area / "build")
+            tail = _trim(proc.stderr.splitlines()[-20:], paths, area, area / "build")
             out["check"] = {"ok": False, "error": "\n".join(tail)[-1500:]}
         if proc.returncode != 0 or not out["check"].get("ok"):
             out["check"]["ok"] = False
             out["build"] = "skipped: check failed"
             return False, out
         builds, sizes = {}, {}
-        for toolchain in campaign.toolchains:
-            builds[toolchain], sizes[toolchain] = _build_one(ws, campaign, tree, area, toolchain, deadline)
+        for toolchain in spec.toolchains:
+            builds[toolchain], sizes[toolchain] = _build_one(paths, spec, tree, area, toolchain, deadline, lock)
         # One toolchain keeps the flat shape.
-        keyed = len(campaign.toolchains) > 1
-        out["build"] = builds if keyed else builds[campaign.toolchains[0]]
+        keyed = len(spec.toolchains) > 1
+        out["build"] = builds if keyed else builds[spec.toolchains[0]]
         if all(b == "ok" for b in builds.values()):
-            out["code_size"] = sizes if keyed else sizes[campaign.toolchains[0]]
+            out["code_size"] = sizes if keyed else sizes[spec.toolchains[0]]
             return True, out
     return False, out
 
 
-def _build_one(ws: Workspace, campaign: Campaign, tree: Path, area: Path, toolchain: str, deadline: float
-               ) -> tuple[Any, dict]:
+def _build_one(paths: JudgePaths, spec: AnySpec, tree: Path, area: Path, toolchain: str, deadline: float,
+               lock: int) -> tuple[Any, dict]:
     """Build with one toolchain; size vs its ref."""
-    spec = toolchain_spec(toolchain)
-    build_dir = spec.build_dir(area / "build")
-    log = area / f"build{spec.dir_suffix}.log"
+    compiler = toolchain_spec(toolchain)
+    build_dir = compiler.build_dir(area / "build")
+    log = area / f"build{compiler.dir_suffix}.log"
     with log.open("w", encoding="utf-8") as handle:
         build = run_bounded(
-            [*ws.tester_cmd(), "hardware", "build", "--board", campaign.board, "--cmsis-nn-root", str(tree),
+            [*paths.tester_cmd(), "hardware", "build", "--board", spec.board, "--cmsis-nn-root", str(tree),
              "--toolchain", toolchain, "--build-dir", str(build_dir)], deadline, stdout=handle, stderr=subprocess.STDOUT,
+            cwd=paths.tester, lock=lock,
         )
     if build.returncode != 0:
         lines = [line for line in log.read_text(encoding="utf-8", errors="replace").splitlines()
                  if re.search(r"error|warning", line)]
-        return {"ok": False, "errors": _trim(lines[:BUILD_ERRORS], ws, area, build_dir)}, {}
+        return {"ok": False, "errors": _trim(lines[:BUILD_ERRORS], paths, area, build_dir)}, {}
     try:
-        ref = json.loads(ws.size_ref_of(toolchain).read_text(encoding="utf-8"))
+        ref = json.loads(paths.size_ref_of(toolchain).read_text(encoding="utf-8"))
         return "ok", size_delta(ref, object_sizes(kernel_lib(build_dir)))
     except (OSError, ValueError) as exc:
         return "ok", {"error": str(exc)}
@@ -179,26 +195,31 @@ def _build_one(ws: Workspace, campaign: Campaign, tree: Path, area: Path, toolch
 def check(ws: Workspace) -> dict[str, Any]:
     """The no-board check view."""
     campaign, facts = ws.load()
-    ok, out = run_check(ws, campaign, facts["base_commit"], ws.check_dir)
+    deadline = time.monotonic() + campaign.submit_deadline_s
+    ok, out = run_check(ws, campaign, facts["base_commit"], ws.agent, ws.check_dir, deadline)
     return {"result": "ok" if ok else "not_ok", **out}
 
 
 def disasm(ws: Workspace, name: str, toolchain: str = "") -> int:
-    """One function from the check build."""
+    """Print one function from the check build."""
     campaign, _ = ws.load()
-    toolchain = toolchain or campaign.toolchains[0]
-    if not FN_RE.fullmatch(name or "") or toolchain not in campaign.toolchains:
-        print(f"usage: disasm <function_name> [--toolchain {'|'.join(campaign.toolchains)}]   (run check first)")
-        return 2
+    code, text = disasm_text(campaign, ws.check_dir, name, toolchain)
+    print(text)
+    return code
+
+
+def disasm_text(spec: AnySpec, area: Path, name: str, toolchain: str = "") -> tuple[int, str]:
+    """Exit code, and the function or problem."""
+    toolchain = toolchain or spec.toolchains[0]
+    if not FN_RE.fullmatch(name or "") or toolchain not in spec.toolchains:
+        return 2, f"usage: disasm <function_name> [--toolchain {'|'.join(spec.toolchains)}]   (run check first)"
     try:
-        lib = kernel_lib(toolchain_spec(toolchain).build_dir(ws.check_dir / "build"))
+        lib = kernel_lib(toolchain_spec(toolchain).build_dir(area / "build"))
         text = run_binutil(toolchain_spec(toolchain).objdump(), ["-d", "--no-show-raw-insn", str(lib)])
     except FileNotFoundError:
-        print("no build yet: run check first")
-        return 2
+        return 2, "no build yet: run check first"
     except (OSError, ValueError):
-        print("objdump failed on the check build")
-        return 2
+        return 2, "objdump failed on the check build"
     lines, on = [], False
     for line in text.splitlines():
         if line.endswith(f"<{name}>:"):
@@ -208,15 +229,14 @@ def disasm(ws: Workspace, name: str, toolchain: str = "") -> int:
                 break
             lines.append(line)
     if not lines:
-        print(f"function {name} not found in the kernel library")
-        return 1
-    print("\n".join(lines[:DISASM_LINES]))
+        return 1, f"function {name} not found in the kernel library"
+    shown = lines[:DISASM_LINES]
     if len(lines) > DISASM_LINES:
-        print(f"... truncated: {len(lines)} lines total")
-    return 0
+        shown.append(f"... truncated: {len(lines)} lines total")
+    return 0, "\n".join(shown)
 
 
-def toolchain_drift(campaign: Campaign, facts: dict) -> bool:
+def toolchain_drift(campaign: AnySpec, facts: dict) -> bool:
     """A compiler differs from the baselines'."""
     for toolchain in campaign.toolchains:
         old, now = facts["toolchains"].get(toolchain), toolchain_spec(toolchain).installed()
@@ -301,7 +321,7 @@ def judge_tree(ws: Workspace, campaign: Campaign, facts: dict, label: str, out: 
                runner=subprocess.run, checker=run_check) -> Judged:
     """Freeze, check, run every leg, merge."""
     # Legs judge this frozen copy.
-    ok, checked = checker(ws, campaign, facts["base_commit"], ws.submit_dir, deadline)
+    ok, checked = checker(ws, campaign, facts["base_commit"], ws.agent, ws.submit_dir, deadline)
     diff = tree_diff(ws, ws.submit_dir / "tree")
     (out / f"{label}.diff").write_bytes(diff)
     size = checked.get("code_size") or {"error": "no build"}

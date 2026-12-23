@@ -34,8 +34,8 @@ LOCK_POLL_S = 0.5
 
 
 @contextmanager
-def file_lock(path: Path, deadline: Optional[float] = None) -> Iterator[None]:
-    """Hold an exclusive flock on path."""
+def file_lock(path: Path, deadline: Optional[float] = None) -> Iterator[int]:
+    """Hold an exclusive flock; yields its descriptor."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as handle:
         while True:
@@ -47,7 +47,7 @@ def file_lock(path: Path, deadline: Optional[float] = None) -> Iterator[None]:
                     raise LockBusy(str(path)) from None
                 time.sleep(LOCK_POLL_S)
         try:
-            yield
+            yield handle.fileno()
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
