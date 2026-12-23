@@ -582,7 +582,9 @@ uv run helia_core_tester agent-loop init conv-s8.yaml -w ~/campaigns/conv-s8
 3. Writes a fresh secret seed and hidden set in `secrets_dir` (mode 0700,
    seed 0600). The dir must be new or empty. The workspace records that
    it owns the dir, and only that workspace's rerun reuses its seed.
-4. Records one `candidate baseline` per leg under `farm-agent run`.
+4. Records one `candidate baseline` per leg, all under one `farm-agent run`
+   (reason `agent-loop <name> baseline`). Each leg logs to
+   `W/logs/baseline-<leg>.log`, the booking to `W/logs/baselines.log`.
 5. Builds the base kernel library once per toolchain and saves per-object
    code sizes (`W/size-ref.json`, `W/size-ref-atfe.json`). It records each
    compiler's version; a baseline recorded with another version is
@@ -722,8 +724,13 @@ uv run helia_core_tester judge setup --spec dw-s8.yaml --state ~/judge/dw-s8 \
   the kernels and tester repos. Agents must not be able to read them.
 - The state folder must be new or empty. After a failure, rerun the same
   command; it skips finished steps. Another spec, tester, hidden folder
-  or seed is refused. Logs are in `logs/`. If setup is killed before it
-  writes `judge.json`, delete the new hidden folder and rerun.
+  or seed is refused. If setup is killed before it writes `judge.json`,
+  delete the new hidden folder and rerun.
+- Setup books the board once for every missing baseline, with the farm
+  reason `judge <spec name> baseline`. If a leg fails, the finished ones are
+  kept.
+- Logs are in `logs/`: `baseline-<leg>.log` per leg, and `baselines.log` for
+  the booking, such as a busy board.
 - `--dry-run` checks everything and writes nothing. It allows a dirty tester.
 
 Setup prints progress on stderr and one JSON object on stdout
@@ -774,18 +781,20 @@ uv run helia_core_tester judge eval --state ~/judge/dw-s8 --candidate ~/ns-cmsis
   --out ~/judge/evals/001 [--label 001] [--deadline-s 540]
 ```
 
-`judge eval` runs the same check, then every leg on the board under
-`farm-agent run`. Legs are skipped and retried as in
-[`submit`](#what-the-agent-sees).
+`judge eval` runs the same check, then every leg on the board under one
+`farm-agent run`, so the board stays booked between legs. Legs are skipped and
+retried as in [`submit`](#what-the-agent-sees). The booking itself is not
+retried: a board that stays busy is an `error` at `board`, `infra`.
 
 - `--out` must be a new or empty folder, every time. Agents must not be
   able to read it: raw files may name hidden kernels. Eval sets its mode to
   0700, which does not stop an agent that runs as you.
 - `--label` (default `eval`) names the files and the farm reason, `judge
-  <spec name> <label> <leg>`. Use lowercase letters, digits and dashes, 48
+  <spec name> <label>`. Use lowercase letters, digits and dashes, 48
   at most.
-- `--deadline-s` (default 540) covers the whole eval. Too little time left
-  for a board run is an `error` with source `infra`.
+- `--deadline-s` (default 540) covers the whole eval, with the wait for the
+  board. Too little time left for a board run is an `error` with source
+  `infra`.
 - Do not clean, change or add cases for this op and dtype in
   `artifacts/generated_tests/` after setup. Check and eval refuse until you run setup again.
 - One state runs one eval at a time. A second eval waits for the first,
@@ -798,6 +807,7 @@ Beside the check's files, `--out` gets:
   for a refused candidate. A new symlink leaves no trace in it.
 - `<label>.<leg>.<attempt>.json` and `<label>.<leg>.err`: each leg's raw
   `candidate eval` verdict and stderr.
+- `<label>.farm.err`: stderr of the booking, such as why the board was busy.
 
 Eval prints one `judge-verdict` JSON object on stdout
 (`helia_core_tester/judge/schemas/judge-verdict.schema.json`), also after a

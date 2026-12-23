@@ -13,6 +13,7 @@ import traceback
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -20,7 +21,8 @@ import typer
 import yaml
 
 from helia_core_tester.agent_loop.judge import (
-    MIN_EVAL_S, TIMED_OUT, _budget, disasm_text, judge_tree, run_check, toolchain_drift,
+    BOARD_FAILED, MIN_EVAL_S, TIMED_OUT, _budget, disasm_text, farm_command, judge_tree, leg_order, run_board,
+    run_check, run_legs, toolchain_drift,
 )
 from helia_core_tester.agent_loop.legs import LockBusy, file_lock
 from helia_core_tester.agent_loop.setup import (
@@ -57,6 +59,8 @@ CHECK_DEADLINE_S = 540
 # One eval owns a folder with this.
 EVAL_FILE = ".judge-eval"
 VERDICT_FILE = "verdict.json"
+# Time to reply and return the board.
+RETURN_S = 30
 UNSIZED = "Could not measure the code size"
 # A stopped first save leaves only these.
 LEFTOVERS = {LOCK_FILE, "judge.tmp"}
@@ -577,31 +581,73 @@ def claim_new(out: Path) -> None:
         raise typer.BadParameter(f"Cannot use the folder: {exc.strerror}", param_hint="--out") from None
 
 
-def board_runner(lock: int, full_s: int) -> Callable[..., subprocess.CompletedProcess]:
+def fair_runner(full_s: int) -> Callable[..., subprocess.CompletedProcess]:
     """Run legs; blame only fairly timed hangs."""
     slowest = 0.0
 
     def run(cmd: list[str], **options: Any) -> subprocess.CompletedProcess:
         nonlocal slowest
         began = time.monotonic()
-        # Board runs hold the lock too.
-        proc = subprocess.Popen(cmd, pass_fds=(lock,), **options)
-        try:
-            out, _ = proc.communicate()
-        except BaseException:
-            # farm-agent stops its job, then exits.
-            proc.terminate()
-            proc.wait()
-            raise
+        proc = run_board(cmd, **options)
         code = proc.returncode
         if code == 0:
             slowest = max(slowest, time.monotonic() - began)
         elif code == TIMED_OUT and int(cmd[cmd.index("timeout") + 1]) < min(slowest or full_s, full_s):
             # Less time than a passing leg took.
             code = EXIT_ERROR
-        return subprocess.CompletedProcess(cmd, code, stdout=out)
+        return subprocess.CompletedProcess(cmd, code, stdout=proc.stdout)
 
     return run
+
+
+@judge_app.command("legs", hidden=True)
+def legs_command(
+    state: Path = typer.Option(..., "--state"),
+    candidate: Path = typer.Option(..., "--candidate"),
+    out: Path = typer.Option(..., "--out"),
+    label: str = typer.Option(..., "--label"),
+    deadline: float = typer.Option(..., "--deadline", help="A time.monotonic() value on this host."),
+) -> None:
+    """Run every leg on a board `judge eval` booked."""
+    # The waiting eval holds the state lock.
+    paths = JudgeState(state)
+    spec, _ = paths.load()
+    legs, attempts, infra = run_legs(paths, spec, candidate, label, out, deadline, fair_runner(spec.eval_timeout_s),
+                                     booked=True)
+    typer.echo(json.dumps({"legs": legs, "attempts": attempts, "infra": infra}))
+
+
+def read_reply(text: str, names: list[str]) -> Optional[tuple[dict[str, dict], dict[str, int], bool]]:
+    """What `judge legs` printed; None if damaged."""
+    try:
+        reply = json.loads(text)
+        legs, attempts, infra = reply["legs"], reply["attempts"], reply["infra"]
+        ok = isinstance(infra, bool) and all(isinstance(leg["verdict"], str) for leg in legs.values())
+        ok = ok and all(type(count) is int for count in attempts.values()) and set(attempts) <= set(legs)
+        # Only a board failure ends early.
+        ok = ok and bool(legs) and list(legs) == (names[:len(legs)] if infra else names)
+    except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
+        return None
+    return (legs, attempts, infra) if ok else None
+
+
+def book_legs(paths: JudgeState, spec: JudgeSpec, tree: Path, label: str, out: Path, deadline: float,
+              runner: Callable[..., subprocess.CompletedProcess]) -> tuple[dict[str, dict], dict[str, int], bool]:
+    """Run every leg under one booking."""
+    names, times, reply = [leg.name for leg in leg_order(spec)], _budget(spec, deadline), None
+    if times is not None:
+        cmd = farm_command(spec, f"judge {spec.name} {label}", times[0], [
+            *paths.tester_cmd(), "judge", "legs", "--state", str(paths.root), "--candidate", str(tree),
+            "--out", str(out), "--label", label, "--deadline", str(deadline)])
+        with (out / f"{label}.farm.err").open("w", encoding="utf-8") as handle:
+            try:
+                proc = runner(cmd, cwd=paths.tester, stdout=subprocess.PIPE, stderr=handle, text=True, errors="replace",
+                              timeout=deadline + RETURN_S - time.monotonic())
+                reply = read_reply(proc.stdout, names)
+            except subprocess.TimeoutExpired:
+                # The job stalled outside its legs.
+                pass
+    return reply or ({names[0]: BOARD_FAILED}, {names[0]: 1}, True)
 
 
 def check_sized(paths: JudgeState, spec: JudgeSpec, *args: Any) -> tuple[bool, dict[str, Any]]:
@@ -617,7 +663,7 @@ def judge_candidate(paths: JudgeState, spec: JudgeSpec, facts: dict[str, Any], c
     if _budget(spec, deadline) is None:
         return unjudged_core("error", "board", "Too little time left for a board run", commit, spec)
     judged = judge_tree(paths, spec, facts, candidate, area, label, area, deadline,
-                        board_runner(lock, spec.eval_timeout_s), check_sized, reason_prefix="judge")
+                        partial(run_board, lock=lock), check_sized, book_legs)
     if size_failed(judged.checked.get("code_size") or {}, spec):
         return unjudged_core("error", "build", UNSIZED, commit, spec)
     return kernel_core(judged, spec, facts)

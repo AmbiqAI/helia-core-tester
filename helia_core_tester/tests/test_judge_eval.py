@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import signal
 import subprocess
 import sys
@@ -14,20 +13,22 @@ from types import SimpleNamespace
 
 import pytest
 import typer
+from typer.testing import CliRunner
 
 from helia_core_tester.agent_loop import judge
 from helia_core_tester.agent_loop.legs import file_lock
+from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import cli as judge_cli
 from helia_core_tester.judge.state import CompilerChanged, StateError
 from helia_core_tester.tests.test_agent_loop import FakeBoard, _leg
 from helia_core_tester.tests.test_judge_check import Desk, _files, desk  # noqa: F401
-from helia_core_tester.tests.test_judge_setup import Bench, bench  # noqa: F401
+from helia_core_tester.tests.test_judge_setup import Bench, bench, fake_tools, wait_for  # noqa: F401
 from helia_core_tester.tests.test_judge_verdict import CODES, COMMIT, CRASH, HANG, HIDDEN, HangBoard, _outcome, _valid
 
 BUSY = ("error", "board", "infra", "Another judge command is using this state")
-REAL_RUNNER = judge_cli.board_runner
+FAILED = ("error", "board", "infra", "Board busy or eval failed")
 SHORT = ("error", "board", "infra", "Too little time left for a board run")
 
 
@@ -37,11 +38,29 @@ class Court:
     def __init__(self, desk: Desk, monkeypatch) -> None:  # noqa: F811
         self.desk, self.patch = desk, monkeypatch
         monkeypatch.setattr(judge, "RETRY_PAUSE_S", 0)
+        monkeypatch.setattr(judge_cli, "run_board", self.run_board)
+        self.bookings: list[list[str]] = []
+        self.farm = self.book
         self.script()
 
     def script(self, *outputs) -> None:
         self.board = HangBoard(list(outputs))
-        self.patch.setattr(judge_cli, "board_runner", lambda lock, full_s: self.board)
+
+    def run_board(self, cmd: list[str], lock: int | None = None, **options) -> subprocess.CompletedProcess:
+        """The booking, or one leg inside it."""
+        if cmd[0] != "farm-agent":
+            assert lock is None and "farm-agent" not in cmd
+            return self.board(cmd, **options)
+        assert lock is not None and options["cwd"] == repo_root()
+        self.bookings.append(cmd)
+        return self.farm(cmd, **options)
+
+    def book(self, cmd: list[str], **options) -> subprocess.CompletedProcess:
+        """Run what follows `--`, as farm-agent would."""
+        inner = cmd[cmd.index("--") + 1:]
+        result = CliRunner().invoke(app, inner[inner.index("helia_core_tester") + 1:])
+        options["stderr"].write(result.stderr)
+        return subprocess.CompletedProcess(cmd, result.exit_code, stdout=result.stdout)
 
     def invoke(self, *extra: str, **paths: Path):
         return self.desk.invoke(*extra, command="eval", **paths)
@@ -103,28 +122,86 @@ def test_files_and_command(court: Court, monkeypatch) -> None:
     out = desk.out
     assert out.stat().st_mode & 0o777 == 0o700 and _files(desk.candidate) == before
     assert {p.name for p in out.glob("007.*")} == {
-        "007.diff", "007.tcm.1.json", "007.tcm.2.json", "007.tcm.err", "007.mram.1.json", "007.mram.err"}
-    call = court.board.calls[0]
-    lock_s, eval_s = int(call[call.index("--timeout") + 1]), int(call[call.index("timeout") + 1])
-    assert eval_s == 300 and 0 < lock_s <= 240
+        "007.diff", "007.farm.err", "007.tcm.1.json", "007.tcm.2.json", "007.tcm.err", "007.mram.1.json",
+        "007.mram.err"}
+    # One booking, whatever the legs do.
+    [call] = court.bookings
+    tester = ["uv", "--directory", str(repo_root()), "run", "-q", "helia_core_tester"]
+    lock_s, deadline = call[6], call[-1]
+    assert 0 < int(lock_s) <= 240 and 0 < float(deadline) - time.monotonic() <= 540
     assert call == [
-        "farm-agent", "run", "apollo330mP_evb", "--reason", "judge dw-s8 007 tcm", "--timeout", str(lock_s), "--",
-        "timeout", "300", "uv", "--directory", str(repo_root()), "run", "-q", "helia_core_tester", "candidate", "eval",
-        "--kernels", str(out / "tree"), "--baseline", str(desk.root / "baselines" / "tcm")]
+        "farm-agent", "run", "apollo330mP_evb", "--reason", "judge dw-s8 007", "--timeout", lock_s, "--", *tester,
+        "judge", "legs", "--state", str(desk.root), "--candidate", str(out / "tree"), "--out", str(out),
+        "--label", "007", "--deadline", deadline]
+    assert court.board.calls == [
+        ["timeout", "300", *tester, "candidate", "eval", "--kernels", str(out / "tree"), "--baseline",
+         str(desk.root / "baselines" / leg)] for leg in ("tcm", "tcm", "mram")]
 
 
-def test_real_runner_passes_environment(court: Court, monkeypatch) -> None:
-    monkeypatch.setattr(judge_cli, "board_runner", REAL_RUNNER)
-    tools = court.desk.tmp / "bin"
-    tools.mkdir()
-    (tools / "farm-agent").write_text(
-        '#!/bin/sh\necho "$FARM_TOOL" "$@" >> "$FARM_LOG"\necho \'{"verdict": "no_gain", "stage": "score"}\'\n')
-    (tools / "farm-agent").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
-    monkeypatch.setenv("FARM_TOOL", "robot")
-    monkeypatch.setenv("FARM_LOG", str(court.desk.tmp / "farm.log"))
-    assert court.judge()["status"] == "no_gain"
-    assert (court.desk.tmp / "farm.log").read_text().startswith("robot run apollo330mP_evb --reason judge dw-s8 eval tcm ")
+def test_booking_carries_the_store_switch(court: Court, monkeypatch) -> None:
+    monkeypatch.setenv("HCT_BLOB_STORE", "0")
+    court.script(_leg("fail"))
+    court.judge()
+    call = court.bookings[0]
+    assert call[7:11] == ["--", "env", "HCT_BLOB_STORE=0", "uv"]
+
+
+@pytest.mark.parametrize("mram, outcome", [
+    ("exit 124", ("error", "run", "candidate", "eval timed out after 300 s")),
+    ("echo '{\"verdict\": \"no_gain\", \"stage\": \"score\"}'",
+     ("no_gain", "score", "candidate", "Score does not beat the threshold")),
+])
+def test_real_booking(court: Court, monkeypatch, mram: str, outcome: tuple) -> None:
+    monkeypatch.setattr(judge_cli, "run_board", judge.run_board)
+    log = fake_tools(monkeypatch, court.desk.tmp / "bin", f"""case "$*" in
+        *baselines/tcm*) echo '{{"verdict": "pass", "stage": "score"}}';;
+        *) {mram};;
+        esac""")
+    doc = court.judge()
+    assert _outcome(doc) == outcome and [leg["status"] for leg in doc["legs"]] == ["pass", outcome[0]]
+    assert [json.loads(line)[:4] for line in log.read_text().splitlines()] == [
+        ["run", "apollo330mP_evb", "--reason", "judge dw-s8 eval"]]
+    assert _names(court.desk.out) == ["eval.diff", "eval.farm.err", "eval.mram.1.json", "eval.mram.err",
+                                      "eval.tcm.1.json", "eval.tcm.err"]
+
+
+def test_legs_command_is_hidden() -> None:
+    result = CliRunner().invoke(app, ["judge", "--help"])
+    assert "eval" in result.stdout and "legs" not in result.stdout
+
+
+# --- booking failures -------------------------------------------------------------------
+
+
+GOOD = {"legs": {"tcm": _leg("pass"), "mram": _leg("pass")}, "attempts": {"tcm": 1, "mram": 1}, "infra": False}
+
+
+@pytest.mark.parametrize("code, reply", [
+    # Busy past the wait, or refused.
+    (75, ""), (1, "held by someone"),
+    (0, json.dumps(GOOD)[:-9]), (0, "null"), (0, "[]"), (0, "{}"), (0, "[" * 100_000),
+    *((0, json.dumps({**GOOD, **over})) for over in (
+        {"legs": None}, {"legs": {}}, {"legs": []}, {"legs": {"tcm": _leg("pass")}}, {"legs": {"tcm": 1, "mram": 1}},
+        {"legs": {"tcm": {"verdict": None}, "mram": _leg("pass")}}, {"legs": {**GOOD["legs"], "sram": _leg("pass")}},
+        {"legs": {"mram": _leg("pass"), "tcm": _leg("pass")}}, {"attempts": None}, {"attempts": {"tcm": "1"}},
+        {"attempts": {"sram": 1}}, {"infra": None}, {"infra": 0})),
+])
+def test_unusable_reply(court: Court, code: int, reply: str) -> None:
+    court.farm = lambda cmd, **options: subprocess.CompletedProcess(cmd, code, stdout=reply)
+    doc = court.judge()
+    assert _outcome(doc) == FAILED and [leg["status"] for leg in doc["legs"]] == ["error", "skipped"]
+    assert len(court.bookings) == 1 and doc["metrics"] == [] and doc["extras"]["legs"] == {}
+
+
+def test_reply_beats_exit_code(court: Court) -> None:
+    # farm-agent fails when the return does.
+    court.farm = lambda cmd, **options: subprocess.CompletedProcess(cmd, 1, stdout=json.dumps(GOOD))
+    assert court.judge()["status"] == "pass"
+
+
+def test_reply_may_hold_odd_bytes(tmp_path: Path) -> None:
+    proc = judge.run_board(["printf", r"\377"], stdout=subprocess.PIPE, text=True, errors="replace")
+    assert judge_cli.read_reply(proc.stdout, ["tcm"]) is None
 
 
 def test_two_toolchains(court: Court) -> None:
@@ -249,7 +326,7 @@ def test_verdict_replaces_links(court: Court, monkeypatch) -> None:
             (court.desk.out / name).symlink_to(victim)
         return board(cmd, **kwargs)
 
-    monkeypatch.setattr(judge_cli, "board_runner", lambda lock, full_s: linking)
+    court.board = linking
     assert court.judge()["status"] == "fail"
     assert victim.read_text() == "keep" and not (court.desk.out / "verdict.json").is_symlink()
 
@@ -262,7 +339,7 @@ def test_hidden_ids_stay_out(court: Court) -> None:
         kwargs["stderr"].write(f"{HIDDEN} text\n")
         return real(cmd, **kwargs)
 
-    court.patch.setattr(judge_cli, "board_runner", lambda lock, full_s: noisy)
+    court.board = noisy
     assert court.judge()["stage"] == "board" and HIDDEN not in court.stdout + court.stderr
     # Raw files keep them for the operator.
     for name in ("eval.tcm.1.json", "eval.mram.2.json", "eval.mram.err"):
@@ -292,17 +369,31 @@ def test_short_deadline(court: Court, seconds: str) -> None:
 def test_deadline_limits_the_board(court: Court) -> None:
     court.script(_leg("fail"))
     court.judge("--deadline-s", "100")
-    call = court.board.calls[0]
-    lock_s, eval_s = int(call[call.index("--timeout") + 1]), int(call[call.index("timeout") + 1])
-    assert eval_s >= 60 and lock_s + eval_s <= 100
+    # The wait and a leg fit together.
+    assert 10 <= int(court.bookings[0][6]) <= 40 and 60 <= int(court.board.calls[0][1]) <= 100
+
+
+def test_board_wait_counts_once(court: Court, monkeypatch) -> None:
+    waited, real = [0.0], time.monotonic
+    monkeypatch.setattr(judge.time, "monotonic", lambda: real() + waited[0])
+
+    def busy_first(cmd, **options):
+        waited[0] = 200.0
+        return court.book(cmd, **options)
+
+    court.farm = busy_first
+    court.script(_leg("pass"), HANG)
+    # The wait makes no leg look slow.
+    assert _outcome(court.judge("--deadline-s", "400"))[:3] == ("error", "run", "candidate")
+    assert 190 <= int(court.board.calls[0][1]) <= 200
 
 
 def test_time_spent_by_the_check(court: Court, monkeypatch) -> None:
     budgets = iter([(10, 60), None])
     monkeypatch.setattr(judge, "_budget", lambda spec, deadline: next(budgets))
     monkeypatch.setattr(judge_cli, "_budget", judge._budget)
-    assert _outcome(court.judge()) == ("error", "board", "infra", "Board busy or eval failed")
-    assert court.board.calls == []
+    assert _outcome(court.judge()) == FAILED
+    assert court.board.calls == [] and court.bookings == []
 
 
 def test_missing_folders(court: Court) -> None:
@@ -379,7 +470,7 @@ def test_evals_never_overlap(court: Court) -> None:
         assert not other.exists()
         return board(cmd, **kwargs)
 
-    court.patch.setattr(judge_cli, "board_runner", lambda lock, full_s: second)
+    court.board = second
     assert court.judge()["status"] == "fail" and seen == [BUSY]
     court.script(_leg("fail"))
     assert court.judge(out=court.desk.tmp / "out2")["status"] == "fail"
@@ -451,7 +542,7 @@ def test_setup_refused_during_eval(bench: Bench, monkeypatch) -> None:  # noqa: 
         seen.append(bench.setup())
         return board(cmd, **kwargs)
 
-    monkeypatch.setattr(judge_cli, "board_runner", lambda lock, full_s: during)
+    court.board = during
     assert court.judge()["status"] == "fail" and bench.steps == []
     assert [(out["status"], out["reason"]) for out in seen] == [("refused", "Another setup is using this state")]
     # Afterwards both work again.
@@ -467,12 +558,12 @@ def test_interrupt_waits_for_board(tmp_path: Path) -> None:
             "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
             "from helia_core_tester.judge import cli\n"
             "wait = cli.subprocess.Popen.communicate\n"
-            "def told(proc):\n"
+            "def told(proc, **options):\n"
             "    print('up', flush=True)\n"
-            "    return wait(proc)\n"
+            "    return wait(proc, **options)\n"
             "cli.subprocess.Popen.communicate = told\n"
             "with cli.file_lock(Path(sys.argv[1])) as lock:\n"
-            "    cli.board_runner(lock, 60)(['sh', '-c', sys.argv[2]])\n")
+            "    cli.run_board(['sh', '-c', sys.argv[2]], lock)\n")
     parent = subprocess.Popen([sys.executable, "-c", code, str(path), job], stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True)
     # The job runs and the judge waits.
@@ -483,12 +574,96 @@ def test_interrupt_waits_for_board(tmp_path: Path) -> None:
     parent.wait()
 
 
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_stopped_eval_stops_the_leg(court: Court, monkeypatch, tmp_path: Path, signum: int) -> None:
+    up, ended, out = tmp_path / "up", tmp_path / "ended", tmp_path / "o"
+    out.mkdir()
+    fake_tools(monkeypatch, tmp_path / "bin", f"""trap 'sleep 1; touch {ended}; exit 1' TERM
+        touch {up}; while :; do sleep 0.05; done""")
+    code = ("import signal, sys, time; from functools import partial; from pathlib import Path\n"
+            "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "from helia_core_tester.judge import cli\n"
+            "root, lock_file, out = map(Path, sys.argv[1:])\n"
+            "state = cli.JudgeState(root)\n"
+            "with cli.file_lock(lock_file) as lock:\n"
+            "    cli.book_legs(state, state.load()[0], out / 'tree', 'x', out, time.monotonic() + 400,\n"
+            "                  partial(cli.run_board, lock=lock))\n")
+    parent = subprocess.Popen([sys.executable, "-c", code, str(court.desk.root), str(tmp_path / "lock"), str(out)],
+                              stderr=subprocess.DEVNULL)
+    wait_for(up)
+    parent.send_signal(signum)
+    with file_lock(tmp_path / "lock", time.monotonic() + 20):
+        assert ended.exists()
+    assert parent.wait() == 128 + signum
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
+def test_stop_ends_the_leg_first(court: Court, monkeypatch, tmp_path: Path, signum: int) -> None:
+    up, ended, out = tmp_path / "up", tmp_path / "ended", tmp_path / "o"
+    out.mkdir()
+    fake_tools(monkeypatch, tmp_path / "bin", f"""trap 'sleep 1; touch {ended}; exit 1' TERM
+        touch {up}; while :; do sleep 0.05; done""")
+    legs = subprocess.Popen([sys.executable, "-m", "helia_core_tester", "judge", "legs", "--state", str(court.desk.root),
+                             "--candidate", str(out), "--out", str(out), "--label", "x",
+                             "--deadline", str(time.monotonic() + 400)], cwd=repo_root())
+    wait_for(up)
+    legs.send_signal(signum)
+    assert legs.wait(20) == 128 + signum and ended.exists()
+
+
+def test_stalled_booking_ends(court: Court, monkeypatch, tmp_path: Path) -> None:
+    ended = tmp_path / "ended"
+    # The launcher hangs before any leg starts.
+    stalled = ["sh", "-c", f"trap 'touch {ended}; exit 1' TERM; while :; do sleep 0.05; done"]
+    limits: list[float] = []
+
+    def farm(cmd, timeout, **options):
+        limits.append(timeout)
+        return judge.run_board(stalled, timeout=1, **options)
+
+    court.farm = farm
+    assert _outcome(court.judge("--deadline-s", "100")) == FAILED and ended.exists()
+    assert 100 < limits[0] <= 130
+
+
+def test_noisy_stop_ends() -> None:
+    # More than a pipe holds.
+    code = ("import signal, sys, time\n"
+            "def stop(*_):\n"
+            "    print('x' * 300_000, flush=True)\n"
+            "    sys.exit(1)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "time.sleep(10)\n")
+    began = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        judge.run_board([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, timeout=1)
+    assert time.monotonic() - began < 8
+
+
+def test_signal_handlers_come_back() -> None:
+    before = [signal.getsignal(each) for each in judge.STOP_SIGNALS]
+    assert judge.run_board(["true"]).returncode == 0
+    with pytest.raises(SystemExit):
+        with judge.stop_on_signal():
+            signal.raise_signal(signal.SIGTERM)
+    assert [signal.getsignal(each) for each in judge.STOP_SIGNALS] == before
+
+
+def test_nohup_is_kept() -> None:
+    old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        with judge.stop_on_signal():
+            signal.raise_signal(signal.SIGHUP)
+    finally:
+        signal.signal(signal.SIGHUP, old)
+
+
 def test_board_run_outlives_judge(tmp_path: Path) -> None:
     path = tmp_path / "lock"
     code = ("import sys; from pathlib import Path\n"
             "from helia_core_tester.judge import cli\n"
             "with cli.file_lock(Path(sys.argv[1])) as lock:\n"
-            "    cli.board_runner(lock, 60)(['sh', '-c', 'echo up; sleep 2'])\n")
+            "    cli.run_board(['sh', '-c', 'echo up; sleep 2'], lock)\n")
     parent = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE, text=True)
     assert parent.stdout.readline() == "up\n"
     parent.send_signal(signal.SIGKILL)
@@ -514,10 +689,10 @@ def test_cut_short_leg(monkeypatch, passed: int, given: int, code: int) -> None:
 
     def leg(cmd, **options):
         clock[0] += passed
-        return SimpleNamespace(returncode=cmd[0], communicate=lambda: ("", None))
+        return SimpleNamespace(returncode=cmd[0], communicate=lambda timeout: ("", None))
 
     monkeypatch.setattr(judge_cli.subprocess, "Popen", leg)
-    runner = judge_cli.board_runner(3, 300)
+    runner = judge_cli.fair_runner(300)
     # A quick failure says nothing about speed.
     runner([1, "timeout", "300"])
     if passed:
@@ -525,12 +700,13 @@ def test_cut_short_leg(monkeypatch, passed: int, given: int, code: int) -> None:
     assert runner([judge.TIMED_OUT, "timeout", str(given)]).returncode == code
 
 
-def test_cut_short_is_infra(court: Court, monkeypatch) -> None:
-    monkeypatch.setattr(judge_cli, "board_runner", REAL_RUNNER)
-    tools = court.desk.tmp / "bin"
-    tools.mkdir()
-    (tools / "farm-agent").write_text("#!/bin/sh\nexit 124\n")
-    (tools / "farm-agent").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
-    assert _outcome(court.judge("--deadline-s", "200"))[:3] == ("error", "board", "infra")
+def test_cut_short_is_infra(court: Court) -> None:
+    court.script(HANG, HANG)
+    assert _outcome(court.judge("--deadline-s", "200")) == FAILED and court.board.outputs == []
+    court.script(HANG)
     assert _outcome(court.judge(out=court.desk.tmp / "out2"))[:3] == ("error", "run", "candidate")
+    # A quick pass first makes it fair.
+    court.script(_leg("pass"), HANG)
+    doc = court.judge("--deadline-s", "200", out=court.desk.tmp / "out3")
+    assert _outcome(doc)[:3] == ("error", "run", "candidate")
+    assert [leg["status"] for leg in doc["legs"]] == ["pass", "error"]

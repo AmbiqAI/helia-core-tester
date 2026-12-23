@@ -17,6 +17,7 @@ from helia_core_tester.judge import spec as judge_spec
 from helia_core_tester.judge import state as judge_state
 from helia_core_tester.judge.spec import SPEC_KEYS, ConfigError, JudgeSpec, load_spec, parse_spec
 from helia_core_tester.judge.state import JudgeState, StateError, load_ready
+from helia_core_tester.tests.test_agent_loop import booked_steps
 
 EXAMPLES = sorted((repo_root() / "assets" / "campaigns").glob("*.example.yaml"))
 SPEC = {"name": "dw-s8", "board": "apollo330mP_evb", "target": {"op": "DepthwiseConv", "dtype": "S8"},
@@ -225,7 +226,14 @@ def test_setup_judge_fits_both(tmp_path: Path, monkeypatch, driver: str) -> None
     seed.write_text("5e" * 32)
     calls: list[tuple[list[str], str, Path, dict | None]] = []
 
+    bookings: list[tuple[list[str], str]] = []
+
     def fake_run(cmd, log, cwd=None, env=None) -> None:
+        if cmd[0] == "farm-agent":
+            bookings.append((cmd, log.name))
+            for step, step_log in booked_steps(cmd):
+                fake_run(step, step_log, cwd)
+            return
         calls.append((cmd, log.name, cwd, env))
         if "generate" in cmd:
             hidden.mkdir()
@@ -238,6 +246,7 @@ def test_setup_judge_fits_both(tmp_path: Path, monkeypatch, driver: str) -> None
         return {"name": key, "version": "1.0"}
 
     monkeypatch.setattr(setup, "_run", fake_run)
+    monkeypatch.delenv("HCT_BLOB_STORE", raising=False)
     monkeypatch.setattr(setup, "recorded_toolchain", lambda out: compiler("atfe" if "atfe" in out.name else "gcc"))
     monkeypatch.setattr(ToolchainSpec, "require", lambda self: None)
     monkeypatch.setattr(ToolchainSpec, "installed", lambda self: compiler(self.key))
@@ -256,10 +265,14 @@ def test_setup_judge_fits_both(tmp_path: Path, monkeypatch, driver: str) -> None
     generate, baselines, builds = calls[0], calls[1:5], calls[5:]
     assert generate[0][:len(prefix) + 1] == [*prefix, "generate"]
     assert generate[3] == {"CMSIS_NN_ROOT": str(paths.base)}
+    # One booking records every leg.
+    [(booking, log)] = bookings
+    assert log == "baselines.log" and booking[:-1] == [
+        "farm-agent", "run", "apollo330mP_evb", "--reason", f"{driver} dw-s8 baseline", "--timeout",
+        str(spec.lock_timeout_s), "--", "timeout", "86400", "sh", "-c"]
     for leg, (cmd, *_) in zip(legs, baselines):
-        assert cmd[:5] == ["farm-agent", "run", "apollo330mP_evb", "--reason", f"{driver} dw-s8 baseline {leg}"]
-        at = cmd.index("candidate")
-        assert cmd[at - len(prefix):at + 2] == [*prefix, "candidate", "baseline"]
+        assert cmd[:len(prefix) + 2] == [*prefix, "candidate", "baseline"]
+        assert cmd[cmd.index("--out") + 1] == str(paths.baseline(leg))
         assert cmd[cmd.index("--kernels") + 1] == str(paths.base) and cmd[-2:] == ["--hidden-set", str(hidden)]
     for cmd, *_ in builds:
         assert cmd[:len(prefix) + 2] == [*prefix, "hardware", "build"]
@@ -271,4 +284,7 @@ def test_setup_judge_fits_both(tmp_path: Path, monkeypatch, driver: str) -> None
     calls.clear()
     (paths.baseline("mram") / "baseline.json").unlink()
     setup.setup_judge(paths, spec, facts, hidden, seed, lambda _: None, **extra)
-    assert [log for _, log, _, _ in calls] == ["baseline-mram.log"]
+    assert [log for _, log, _, _ in calls] == ["baseline-mram.log"] and len(bookings) == 2
+    # Nothing stale: no booking.
+    setup.setup_judge(paths, spec, facts, hidden, seed, lambda _: None, **extra)
+    assert len(calls) == 1 and len(bookings) == 2

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -28,7 +29,10 @@ from helia_core_tester.hardware.candidate_eval import RunSpec
 from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import cli as judge_cli
 from helia_core_tester.judge import state as judge_state
-from helia_core_tester.judge.state import StateError, load_ready
+from helia_core_tester.judge.spec import parse_spec
+from helia_core_tester.judge.state import JudgeState, StateError, load_ready
+from helia_core_tester.tests.test_agent_loop import booked_steps
+from helia_core_tester.tests.test_judge_cli import SPEC
 
 SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-setup.schema.json").read_text())
 SEED = "5eed" * 16
@@ -59,6 +63,41 @@ def _tree(root: Path) -> dict[str, tuple[int, bytes]]:
             for p in sorted(root.rglob("*"))}
 
 
+def fake_tools(monkeypatch, folder: Path, candidate: str) -> Path:
+    """PATH gets a farm-agent and uv; returns the farm log.
+
+    `candidate` is shell for `candidate ...`; `judge ...` runs for real.
+    """
+    folder.mkdir()
+    log = folder / "farm.log"
+    (folder / "farm-agent").write_text(f"""#!{sys.executable}
+import json, os, signal, subprocess, sys
+with open({str(log)!r}, "a") as handle:
+    handle.write(json.dumps(sys.argv[1:]) + "\\n")
+# Jobs start elsewhere, with few variables.
+env = {{name: os.environ[name] for name in ("PATH", "HOME") if name in os.environ}}
+job = subprocess.Popen(sys.argv[sys.argv.index("--") + 1:], cwd="/", env=env)
+signal.signal(signal.SIGTERM, lambda *_: job.terminate())
+sys.exit(job.wait())
+""")
+    (folder / "uv").write_text(f"""#!/bin/sh
+cd "$2" && shift 5
+[ "$1" = judge ] && exec {sys.executable} -m helia_core_tester "$@"
+{candidate}
+""")
+    for name in ("farm-agent", "uv"):
+        (folder / name).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}:{os.environ['PATH']}")
+    return log
+
+
+def wait_for(path: Path) -> None:
+    end = time.monotonic() + 30
+    while not path.exists():
+        assert time.monotonic() < end, f"no {path.name}"
+        time.sleep(0.05)
+
+
 class Bench:
     """A kernels repo, a spec and fake steps."""
 
@@ -72,6 +111,7 @@ class Bench:
         self.tester = {"commit": COMMIT, "dirty": False, "diff": None}
         # Log names of the steps run.
         self.steps: list[str] = []
+        self.bookings: list[list[str]] = []
         self.fail = ""
         self.generated = 4
         self.write_spec()
@@ -83,6 +123,15 @@ class Bench:
             "kernels": {"repo": "nn", "ref": "main"}, "hidden_shapes": 4, "repeats": 2, **over}))
 
     def fake_run(self, cmd, log, cwd=None, env=None) -> None:
+        if cmd[0] == "farm-agent":
+            assert log == self.state.resolve() / "logs" / "baselines.log"
+            self.bookings.append(cmd)
+            for step, step_log in booked_steps(cmd):
+                # The shell opens the log first.
+                step_log.parent.mkdir(exist_ok=True)
+                step_log.touch()
+                self.fake_run(step, step_log)
+            return
         self.steps.append(log.name)
         assert json.loads((self.state / "judge.json").read_text())["ready"] is False
         if self.fail == log.name:
@@ -145,6 +194,7 @@ class Bench:
 
     def setup(self, *extra: str) -> dict:
         self.steps.clear()
+        self.bookings.clear()
         return self.call(self.args(*extra))
 
     def saved(self) -> dict:
@@ -197,7 +247,8 @@ def test_setup_records_ready(bench: Bench) -> None:
                    "hidden": {"cases": 4, "seed_commitment": commitment},
                    "baselines": {"tcm": {"sessions": 2}, "mram": {"sessions": 2}}},
     }
-    assert bench.steps == ALL_STEPS and "Recording the tcm baseline" in bench.stderr
+    assert bench.steps == ALL_STEPS and "Recording baselines on apollo330mP_evb: tcm, mram..." in bench.stderr
+    assert [cmd[4] for cmd in bench.bookings] == ["judge dw-s8 baseline"]
     state, spec, facts = load_ready(bench.state)
     assert facts.pop("created_at") and len(facts.pop("digests")) == 4
     assert facts == {
@@ -208,7 +259,7 @@ def test_setup_records_ready(bench: Bench) -> None:
 
     # A rerun skips done steps.
     created = bench.saved()["created_at"]
-    assert bench.setup() == out and bench.steps == []
+    assert bench.setup() == out and bench.steps == [] and bench.bookings == []
     assert bench.saved()["created_at"] == created and load_ready(bench.state)
 
 
@@ -248,6 +299,96 @@ def test_failure_then_resume(bench: Bench, at: int, step: str) -> None:
     bench.fail = ""
     assert bench.setup()["status"] == "ready"
     assert bench.steps == ALL_STEPS[at:] and load_ready(bench.state)
+
+
+def _real_state(tmp: Path) -> tuple[JudgeState, object]:
+    """A saved spec in a folder that needs quotes."""
+    state = JudgeState(tmp / "it's a $HOME; st")
+    state.root.mkdir()
+    spec = parse_spec({**SPEC, "kernels": {"repo": str(tmp), "ref": "main"}, "hidden_shapes": 0}, tmp)
+    state.save(spec, {})
+    return state, spec
+
+
+FIND_OUT = """echo "$@"; while [ "$1" != --out ]; do shift; done
+[ "${2##*/}" = tcm ] && { mkdir -p "$2"; echo '{}' > "$2/baseline.json"; exit 0; }
+"""
+
+
+def test_real_booking_keeps_finished_legs(tmp_path: Path, monkeypatch) -> None:
+    state, spec = _real_state(tmp_path)
+    log = fake_tools(monkeypatch, tmp_path / "bin", FIND_OUT + "echo broke >&2; exit 5")
+    done: list[str] = []
+    for legs in (["tcm", "mram"], ["mram"]):
+        done.clear()
+        with pytest.raises(InitError) as failed:
+            setup.make_baselines(state, spec, None, lambda _: None, on_done=lambda path: done.append(path.name))
+        assert str(failed.value).endswith(f"see {state.logs}/baseline-mram.log") and done == ["tcm"]
+        assert (state.logs / "baseline-mram.log").read_text().splitlines()[-1] == "broke"
+        booked = [step[1].name for step in booked_steps(["farm-agent", *json.loads(log.read_text().splitlines()[-1])])]
+        assert booked == [f"baseline-{leg}.log" for leg in legs]
+    assert f"--kernels {state.base} " in (state.logs / "baseline-tcm.log").read_text()
+    assert len(log.read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_booking_failure_names_its_log(tmp_path: Path, monkeypatch, finished: bool) -> None:
+    state, spec = _real_state(tmp_path)
+
+    def booking(cmd: list[str], **options) -> subprocess.CompletedProcess:
+        # Busy, or only the return failed.
+        for step, _ in booked_steps(cmd) if finished else []:
+            out = Path(step[step.index("--out") + 1])
+            out.mkdir()
+            (out / "baseline.json").write_text("{}")
+        return subprocess.CompletedProcess(cmd, 75)
+
+    monkeypatch.setattr(setup, "run_board", booking)
+    state.logs.mkdir()
+    (state.logs / "baseline-tcm.log").write_text("old")
+    done: list[str] = []
+    with pytest.raises(InitError) as failed:
+        setup.make_baselines(state, spec, None, lambda _: None, on_done=lambda path: done.append(path.name))
+    assert str(failed.value).endswith(f"see {state.logs}/baselines.log")
+    assert done == (["tcm", "mram"] if finished else [])
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_stopped_setup_returns_the_board(tmp_path: Path, monkeypatch, signum: int) -> None:
+    state, _ = _real_state(tmp_path)
+    up, ended = tmp_path / "up", tmp_path / "ended"
+    fake_tools(monkeypatch, tmp_path / "bin", FIND_OUT + f"""trap 'sleep 1; touch {ended}; exit 1' TERM
+        touch {up}; while :; do sleep 0.05; done""")
+    code = ("import signal, sys; from pathlib import Path\n"
+            "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "from helia_core_tester.agent_loop import setup\n"
+            "from helia_core_tester.judge.state import JudgeState\n"
+            "state = JudgeState(Path(sys.argv[1]))\n"
+            "setup.make_baselines(state, state.load()[0], None, on_done=lambda path: print('done', path.name))\n")
+    parent = subprocess.Popen([sys.executable, "-c", code, str(state.root)], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+    wait_for(up)
+    parent.send_signal(signum)
+    out, _ = parent.communicate(timeout=30)
+    # The board came back after the job.
+    assert ended.exists() and parent.returncode == 128 + signum
+    assert out.splitlines()[-1] == "done tcm"
+
+
+def test_change_while_booked_is_caught(bench: Bench) -> None:
+    assert bench.setup()["status"] == "ready"
+    (bench.state / "baselines/mram/baseline.json").unlink()
+    real = bench.fake_run
+
+    def damage(cmd, log, **options) -> None:
+        # The tcm baseline is done and waiting.
+        (bench.state / "baselines/tcm/bundles/s0/cases.json").write_text("[]")
+        real(cmd, log, **options)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(setup, "_run", damage)
+        out = bench.setup()
+    assert out["status"] == "error" and out["reason"].endswith("baselines/tcm changed during setup")
 
 
 def test_base_tree_failure_resumes(bench: Bench, monkeypatch) -> None:
@@ -542,7 +683,7 @@ def test_loss_during_setup_is_not_ready(bench: Bench, monkeypatch, lost: str) ->
 
 def test_baseline_run_without_output(bench: Bench, monkeypatch) -> None:
     real = bench.fake_run
-    monkeypatch.setattr(setup, "_run", lambda cmd, log, **kw: None if "baseline" in cmd else real(cmd, log, **kw))
+    monkeypatch.setattr(setup, "_run", lambda cmd, log, **kw: None if cmd[0] == "farm-agent" else real(cmd, log, **kw))
     out = bench.setup()
     assert (out["status"], out["reason"]) == ("error", "The tcm baseline is unusable")
     assert bench.saved()["ready"] is False
