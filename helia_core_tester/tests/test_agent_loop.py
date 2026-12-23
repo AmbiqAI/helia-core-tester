@@ -233,6 +233,21 @@ def _submit(ws: Workspace, board: FakeBoard, capsys, checker=_ok_check) -> tuple
     return rc, json.loads(capsys.readouterr().out)
 
 
+def test_submit_command_and_diff(ws, capsys, monkeypatch) -> None:
+    monkeypatch.delenv("HCT_BLOB_STORE", raising=False)
+    board = FakeBoard([_leg("fail")])
+    assert loop.submit(ws, runner=board, checker=_ok_check) == 1
+    call = board.calls[0]
+    assert re.fullmatch(r"2[34]\d", call[6])
+    assert [*call[:6], *call[7:]] == [
+        "farm-agent", "run", "apollo330mP_evb", "--reason", "agent-loop dw-s8 001 tcm", "--timeout", "--", "timeout",
+        "300", "uv", "--directory", str(ws.tester), "run", "-q", "helia_core_tester", "candidate", "eval", "--kernels",
+        str(ws.submit_dir / "tree"), "--baseline", str(ws.baseline("tcm"))]
+    diff = re.sub(rb"\t.*", b"", (ws.ledger / "001.diff").read_bytes())
+    assert diff == (b"diff -ruN base/Source/a.c submit/tree/Source/a.c\n--- base/Source/a.c\n+++ submit/tree/Source/a.c\n"
+                    b"@@ -1 +1 @@\n-int a;\n+int a = 1;\n")
+
+
 def test_submit_carries_the_store_switch(ws: Workspace, capsys, monkeypatch: pytest.MonkeyPatch) -> None:
     # farm-agent run scrubs the environment.
     monkeypatch.setenv("HCT_BLOB_STORE", "0")
@@ -425,7 +440,8 @@ def test_submit_stops_after_infra_streak(ws: Workspace, capsys) -> None:
 def _judge(ws: Workspace, out: Path, board: FakeBoard, checker=_ok_check) -> judge.Judged:
     campaign, facts = ws.load()
     out.mkdir()
-    return judge.judge_tree(ws, campaign, facts, "x1", out, time.monotonic() + 500, board, checker)
+    return judge.judge_tree(ws, campaign, facts, ws.agent, ws.submit_dir, "x1", out, time.monotonic() + 500, board,
+                            checker)
 
 
 @pytest.mark.parametrize("outputs, overall, infra, files", [

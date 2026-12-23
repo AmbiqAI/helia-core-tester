@@ -57,7 +57,8 @@ def _submit_locked(ws: Workspace, campaign: Campaign, facts: dict, ledger: Ledge
                               "note": "Compiler changed since init; not charged. Stop."}))
             return VERDICT_EXITS["error"]
         eid = ledger.next_id()
-        judged = judge.judge_tree(ws, campaign, facts, eid, ws.ledger, deadline, runner, checker)
+        judged = judge.judge_tree(ws, campaign, facts, ws.agent, ws.submit_dir, eid, ws.ledger, deadline, runner,
+                                  checker)
         if not judged.ok:
             ledger.append(ledger_row(eid, judged.overall, judged.legs, charged=False, infra=False, size=judged.size,
                                      diff=judged.diff, attempts=judged.attempts, runs=campaign.runs))
