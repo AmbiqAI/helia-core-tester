@@ -425,7 +425,8 @@ def test_submit_stops_after_infra_streak(ws: Workspace, capsys) -> None:
 def _judge(ws: Workspace, out: Path, board: FakeBoard, checker=_ok_check) -> judge.Judged:
     campaign, facts = ws.load()
     out.mkdir()
-    return judge.judge_tree(ws, campaign, facts, "x1", out, time.monotonic() + 500, board, checker)
+    return judge.judge_tree(ws, campaign, facts, ws.agent, ws.submit_dir, "x1", out, time.monotonic() + 500, board,
+                            checker)
 
 
 @pytest.mark.parametrize("outputs, overall, infra, files", [

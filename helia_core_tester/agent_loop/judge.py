@@ -9,6 +9,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +24,7 @@ from helia_core_tester.hardware.nsx_app import PLACEMENTS
 from helia_core_tester.hardware.toolchain import toolchain_spec
 from helia_core_tester.judge.state import JudgePaths
 
-from .config import AnySpec, Campaign
+from .config import AnySpec
 from .legs import SKIPPED, LockBusy, file_lock, is_infra, merge_legs, skip_reason
 from .workspace import Workspace, kernel_lib
 
@@ -58,13 +59,23 @@ def size_delta(ref: dict[str, int], cur: dict[str, int]) -> dict[str, Any]:
             "delta_bytes": sum(cur.values()) - sum(ref.values()), "changed_objects": changed}
 
 
-def tree_diff(ws: Workspace, tree: Path) -> bytes:
+def tree_diff(paths: JudgePaths, tree: Path) -> bytes:
     """base -> tree diff over the edit trees."""
+    if tree.is_relative_to(paths.root):
+        return _diff_trees(paths.root, str(tree.relative_to(paths.root)))
+    with tempfile.TemporaryDirectory() as folder:
+        # Short names keep outer paths out.
+        (Path(folder) / "base").symlink_to(paths.base)
+        (Path(folder) / "tree").symlink_to(tree)
+        return _diff_trees(Path(folder), "tree")
+
+
+def _diff_trees(root: Path, tree: str) -> bytes:
+    """Diff root/base against root/tree."""
     out = b""
     for name in EDIT_TREES:
-        new = (tree / name).relative_to(ws.root)
         # A link could point at a secret.
-        proc = subprocess.run(["diff", "-ruN", "--no-dereference", f"base/{name}", str(new)], cwd=ws.root,
+        proc = subprocess.run(["diff", "-ruN", "--no-dereference", f"base/{name}", f"{tree}/{name}"], cwd=root,
                               capture_output=True)
         out += proc.stdout
     # diff echoes its flags; keep saved headers.
@@ -245,42 +256,43 @@ def toolchain_drift(campaign: AnySpec, facts: dict) -> bool:
     return False
 
 
-def leg_command(ws: Workspace, campaign: Campaign, label: str, leg: str, lock_s: int, eval_s: int) -> list[str]:
+def leg_command(paths: JudgePaths, spec: AnySpec, area: Path, label: str, leg: str, lock_s: int, eval_s: int,
+                reason_prefix: str) -> list[str]:
     """farm-agent wrapped `candidate eval`."""
-    cmd = ["farm-agent", "run", campaign.bench_id, "--reason", f"agent-loop {campaign.name} {label} {leg}",
-           "--timeout", str(lock_s), "--", *store_env_args(), "timeout", str(eval_s), *ws.tester_cmd(), "candidate", "eval",
-           "--kernels", str(ws.submit_dir / "tree"), "--baseline", str(ws.baseline(leg))]
-    if campaign.min_score is not None:
-        cmd += ["--min-score", str(campaign.min_score)]
+    cmd = ["farm-agent", "run", spec.bench_id, "--reason", f"{reason_prefix} {spec.name} {label} {leg}",
+           "--timeout", str(lock_s), "--", *store_env_args(), "timeout", str(eval_s), *paths.tester_cmd(), "candidate",
+           "eval", "--kernels", str(area / "tree"), "--baseline", str(paths.baseline(leg))]
+    if spec.min_score is not None:
+        cmd += ["--min-score", str(spec.min_score)]
     return cmd
 
 
-def _budget(campaign: Campaign, deadline: float) -> Optional[tuple[int, int]]:
+def _budget(spec: AnySpec, deadline: float) -> Optional[tuple[int, int]]:
     """Lock wait and eval time left."""
     left = int(deadline - time.monotonic())
-    eval_s = min(campaign.eval_timeout_s, left - MIN_LOCK_S)
+    eval_s = min(spec.eval_timeout_s, left - MIN_LOCK_S)
     if eval_s < MIN_EVAL_S:
         return None
-    return min(campaign.lock_timeout_s, left - eval_s), eval_s
+    return min(spec.lock_timeout_s, left - eval_s), eval_s
 
 
-def run_leg(ws: Workspace, campaign: Campaign, label: str, leg: str, out: Path, deadline: float,
-            runner=subprocess.run) -> tuple[dict, int]:
+def run_leg(paths: JudgePaths, spec: AnySpec, area: Path, label: str, leg: str, out: Path, deadline: float,
+            runner=subprocess.run, reason_prefix: str = "agent-loop") -> tuple[dict, int]:
     """One leg; retry errors while time lasts."""
     verdict: Optional[dict] = None
     # A charged error outlives later busy retries.
     charged: Optional[dict] = None
     attempt = 0
-    for attempt in range(1, campaign.retries + 2):
+    for attempt in range(1, spec.retries + 2):
         if attempt > 1:
             time.sleep(RETRY_PAUSE_S)
-        times = _budget(campaign, deadline)
+        times = _budget(spec, deadline)
         if times is None:
             break
         err = out / f"{label}.{leg}.err"
         with err.open("a", encoding="utf-8") as handle:
-            proc = runner(leg_command(ws, campaign, label, leg, *times), cwd=ws.tester, stdout=subprocess.PIPE,
-                          stderr=handle, text=True)
+            proc = runner(leg_command(paths, spec, area, label, leg, *times, reason_prefix), cwd=paths.tester,
+                          stdout=subprocess.PIPE, stderr=handle, text=True)
         (out / f"{label}.{leg}.{attempt}.json").write_text(proc.stdout or "", encoding="utf-8")
         try:
             verdict = json.loads(proc.stdout)
@@ -317,12 +329,12 @@ class Judged:
     overall: str
 
 
-def judge_tree(ws: Workspace, campaign: Campaign, facts: dict, label: str, out: Path, deadline: float,
-               runner=subprocess.run, checker=run_check) -> Judged:
+def judge_tree(paths: JudgePaths, spec: AnySpec, facts: dict, candidate: Path, area: Path, label: str, out: Path,
+               deadline: float, runner=subprocess.run, checker=run_check, reason_prefix: str = "agent-loop") -> Judged:
     """Freeze, check, run every leg, merge."""
     # Legs judge this frozen copy.
-    ok, checked = checker(ws, campaign, facts["base_commit"], ws.agent, ws.submit_dir, deadline)
-    diff = tree_diff(ws, ws.submit_dir / "tree")
+    ok, checked = checker(paths, spec, facts["base_commit"], candidate, area, deadline)
+    diff = tree_diff(paths, area / "tree")
     (out / f"{label}.diff").write_bytes(diff)
     size = checked.get("code_size") or {"error": "no build"}
     if not ok:
@@ -331,17 +343,18 @@ def judge_tree(ws: Workspace, campaign: Campaign, facts: dict, label: str, out: 
     attempts: dict[str, int] = {}
     infra = False
     # tcm, mram, sram: each gates the next.
-    order = sorted(campaign.runs, key=lambda r: (campaign.toolchains.index(r.toolchain), PLACEMENTS.index(r.placement)))
+    order = sorted(spec.runs, key=lambda r: (spec.toolchains.index(r.toolchain), PLACEMENTS.index(r.placement)))
     for run in order:
-        reason = skip_reason(run, legs, campaign.runs)
+        reason = skip_reason(run, legs, spec.runs)
         if reason:
             legs[run.name] = {"verdict": SKIPPED, "reason": reason}
             continue
-        legs[run.name], attempts[run.name] = run_leg(ws, campaign, label, run.name, out, deadline, runner)
+        legs[run.name], attempts[run.name] = run_leg(paths, spec, area, label, run.name, out, deadline, runner,
+                                                    reason_prefix)
         if is_infra(legs[run.name]) or legs[run.name].get("stage") == "board":
             infra = True
             break
-    overall = "error" if infra else merge_legs(legs, campaign.leg_names)
+    overall = "error" if infra else merge_legs(legs, spec.leg_names)
     return Judged(ok, checked, size, diff, legs, attempts, infra, overall)
 
 
