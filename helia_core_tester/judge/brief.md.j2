@@ -87,9 +87,10 @@ Clang ignores gcc-only attributes such as
   `legs` is empty; read `check.findings` and `build` instead.
 - `code_size` gives the code bytes against the base, or an error.
 - These files are locked: {% for f in frozen_files %}`{{ f }}`{{ ", " if not loop.last }}{% endfor %}.
-  So are the headers they include, and all of `cmake/` and `nsx/`.
+  So are the headers they include.
 - New headers go under `Include/Internal/`. File types other than
   .c, .h, .s and .S are refused.
-- Edits outside `Source/`, `Include/`, `cmake/` and `nsx/` are ignored.
+- Outside `Source/` and `Include/`, an edit in `cmake/` or `nsx/` gets the candidate
+  refused. The judge never sees any other edit.
 - Do not read {% for f in read_deny %}`{{ f }}`{{ ", " if not loop.last }}{% endfor %}.
 {% endblock %}
