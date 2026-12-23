@@ -306,6 +306,19 @@ def test_disasm_skips_old_builds(desk: Desk, monkeypatch, failure: str) -> None:
     assert desk.check("--disasm", "arm_fn", code=2)["reason"] == "no build yet: run check first"
 
 
+def test_disasm_skips_other_setups(desk: Desk) -> None:
+    desk.check()
+    first, desk.root = desk.root, desk.tmp / "st2"
+    shutil.copytree(first, desk.root)
+    desk.state = JudgeState(desk.root)
+    desk.save("atfe")
+    desk.check()
+    assert "disasm" in desk.check("--disasm", "arm_fn")["extras"]
+    # Its gcc build is from the older check.
+    desk.root = first
+    assert desk.check("--disasm", "arm_fn", code=2)["reason"] == "no build yet: run check first"
+
+
 def test_disasm_waits_for_checks(desk: Desk, monkeypatch) -> None:
     desk.check()
     monkeypatch.setattr(judge_cli, "CHECK_DEADLINE_S", 0)

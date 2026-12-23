@@ -487,6 +487,8 @@ def check_command(
         paths, spec, facts = load_ready(state.resolve())
         check_files(paths, spec, facts)
         stage = "check" if disasm is None else "disasm"
+        # Another setup's build may be older.
+        passed = tree_digest([paths.state])
         check_places(state, spec, facts, candidate, out)
         area = out.resolve()
         claim_out(area, create=disasm is None)
@@ -497,7 +499,7 @@ def check_command(
                 (area / CHECK_FILE).write_text("")
                 ok, extras = run_check(paths, spec, facts["base_commit"], candidate.resolve(), area, deadline)
                 unsized = ok and size_failed(extras["code_size"], spec)
-                (area / CHECK_FILE).write_text("ok" if ok and not unsized else "")
+                (area / CHECK_FILE).write_text(passed if ok and not unsized else "")
             if not ok:
                 result = check_result(extras, spec)
                 stage, reason, code = result["stage"], result["reason"], 1
@@ -508,7 +510,7 @@ def check_command(
             with file_lock(marker, deadline) if marker.exists() else nullcontext():
                 check_links(area)
                 code, text = disasm_text(spec, area, disasm, toolchain or "")
-                old = code != 2 and marker.read_text() != "ok"
+                old = code != 2 and marker.read_text() != passed
             if old:
                 # The build is an older candidate's.
                 code, text = 2, "no build yet: run check first"
