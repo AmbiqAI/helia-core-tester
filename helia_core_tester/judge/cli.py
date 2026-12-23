@@ -462,7 +462,9 @@ def claim_out(out: Path, create: bool) -> None:
         if create:
             out.mkdir(mode=0o700, parents=True, exist_ok=True)
             out.chmod(0o700)
-            (out / CHECK_FILE).touch()
+            # A linked marker must stay untouched.
+            if not (out / CHECK_FILE).exists():
+                (out / CHECK_FILE).touch()
     except OSError as exc:
         raise typer.BadParameter(f"Cannot use the folder: {exc.strerror}", param_hint="--out") from None
 

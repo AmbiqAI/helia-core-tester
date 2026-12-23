@@ -417,6 +417,7 @@ def test_out_links_refused(desk: Desk, name: str) -> None:
 def test_nested_links_refused(desk: Desk) -> None:
     victim = desk.tmp / "victim"
     victim.write_text("keep")
+    os.utime(victim, (1, 1))
     desk.check()
     desk.calls.clear()
     for make, place in ((os.symlink, "build/deep.yml"), (os.link, "build/deep.yml"), (os.link, judge_cli.CHECK_FILE),
@@ -428,7 +429,7 @@ def test_nested_links_refused(desk: Desk) -> None:
             assert "Folder holds links" in desk.refused(*extra)
         path.unlink()
         (desk.out / judge_cli.CHECK_FILE).touch()
-    assert victim.read_text() == "keep"
+    assert victim.stat().st_mtime == 1 and victim.read_text() == "keep"
 
 
 @pytest.mark.parametrize("flag, label", [("candidate", "the candidate"), ("state", "the state folder")])
