@@ -269,7 +269,7 @@ def test_setup_judge_fits_both(tmp_path: Path, monkeypatch, driver: str) -> None
     [(booking, log)] = bookings
     assert log == "baselines.log" and booking[:-1] == [
         "farm-agent", "run", "apollo330mP_evb", "--reason", f"{driver} dw-s8 baseline", "--timeout",
-        str(spec.lock_timeout_s), "--", "timeout", "0", "sh", "-c"]
+        str(spec.lock_timeout_s), "--", "timeout", "86400", "sh", "-c"]
     for leg, (cmd, *_) in zip(legs, baselines):
         assert cmd[:len(prefix) + 2] == [*prefix, "candidate", "baseline"]
         assert cmd[cmd.index("--out") + 1] == str(paths.baseline(leg))

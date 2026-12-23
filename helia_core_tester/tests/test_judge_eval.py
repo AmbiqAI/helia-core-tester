@@ -39,8 +39,6 @@ class Court:
         self.desk, self.patch = desk, monkeypatch
         monkeypatch.setattr(judge, "RETRY_PAUSE_S", 0)
         monkeypatch.setattr(judge_cli, "run_board", self.run_board)
-        # In here the legs share our process.
-        monkeypatch.setattr(judge_cli, "STOP_SIGNALS", ())
         self.bookings: list[list[str]] = []
         self.farm = self.book
         self.script()
@@ -560,9 +558,9 @@ def test_interrupt_waits_for_board(tmp_path: Path) -> None:
             "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
             "from helia_core_tester.judge import cli\n"
             "wait = cli.subprocess.Popen.communicate\n"
-            "def told(proc):\n"
+            "def told(proc, **options):\n"
             "    print('up', flush=True)\n"
-            "    return wait(proc)\n"
+            "    return wait(proc, **options)\n"
             "cli.subprocess.Popen.communicate = told\n"
             "with cli.file_lock(Path(sys.argv[1])) as lock:\n"
             "    cli.run_board(['sh', '-c', sys.argv[2]], lock)\n")
@@ -576,7 +574,8 @@ def test_interrupt_waits_for_board(tmp_path: Path) -> None:
     parent.wait()
 
 
-def test_interrupt_stops_the_leg(court: Court, monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_stopped_eval_stops_the_leg(court: Court, monkeypatch, tmp_path: Path, signum: int) -> None:
     up, ended, out = tmp_path / "up", tmp_path / "ended", tmp_path / "o"
     out.mkdir()
     fake_tools(monkeypatch, tmp_path / "bin", f"""trap 'sleep 1; touch {ended}; exit 1' TERM
@@ -592,10 +591,10 @@ def test_interrupt_stops_the_leg(court: Court, monkeypatch, tmp_path: Path) -> N
     parent = subprocess.Popen([sys.executable, "-c", code, str(court.desk.root), str(tmp_path / "lock"), str(out)],
                               stderr=subprocess.DEVNULL)
     wait_for(up)
-    parent.send_signal(signal.SIGINT)
+    parent.send_signal(signum)
     with file_lock(tmp_path / "lock", time.monotonic() + 20):
         assert ended.exists()
-    assert parent.wait() != 0
+    assert parent.wait() == 128 + signum
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGHUP])
@@ -610,6 +609,39 @@ def test_stop_ends_the_leg_first(court: Court, monkeypatch, tmp_path: Path, sign
     wait_for(up)
     legs.send_signal(signum)
     assert legs.wait(20) == 128 + signum and ended.exists()
+
+
+def test_stalled_booking_ends(court: Court, monkeypatch, tmp_path: Path) -> None:
+    ended = tmp_path / "ended"
+    # The launcher hangs before any leg starts.
+    stalled = ["sh", "-c", f"trap 'touch {ended}; exit 1' TERM; while :; do sleep 0.05; done"]
+    limits: list[float] = []
+
+    def farm(cmd, timeout, **options):
+        limits.append(timeout)
+        return judge.run_board(stalled, timeout=1, **options)
+
+    court.farm = farm
+    assert _outcome(court.judge("--deadline-s", "100")) == FAILED and ended.exists()
+    assert 100 < limits[0] <= 130
+
+
+def test_signal_handlers_come_back() -> None:
+    before = [signal.getsignal(each) for each in judge.STOP_SIGNALS]
+    assert judge.run_board(["true"]).returncode == 0
+    with pytest.raises(SystemExit):
+        with judge.stop_on_signal():
+            signal.raise_signal(signal.SIGTERM)
+    assert [signal.getsignal(each) for each in judge.STOP_SIGNALS] == before
+
+
+def test_nohup_is_kept() -> None:
+    old = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        with judge.stop_on_signal():
+            signal.raise_signal(signal.SIGHUP)
+    finally:
+        signal.signal(signal.SIGHUP, old)
 
 
 def test_board_run_outlives_judge(tmp_path: Path) -> None:
@@ -643,7 +675,7 @@ def test_cut_short_leg(monkeypatch, passed: int, given: int, code: int) -> None:
 
     def leg(cmd, **options):
         clock[0] += passed
-        return SimpleNamespace(returncode=cmd[0], communicate=lambda: ("", None))
+        return SimpleNamespace(returncode=cmd[0], communicate=lambda timeout: ("", None))
 
     monkeypatch.setattr(judge_cli.subprocess, "Popen", leg)
     runner = judge_cli.fair_runner(300)

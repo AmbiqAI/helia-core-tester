@@ -868,7 +868,7 @@ def _stub_init_steps(monkeypatch) -> None:
 
 def booked_steps(cmd: list[str]) -> list[tuple[list[str], Path]]:
     """Each command one booking runs, and its log."""
-    assert cmd[0] == "farm-agent" and cmd[-5:-1] == ["timeout", "0", "sh", "-c"]
+    assert cmd[0] == "farm-agent" and cmd[-5:-1] == ["timeout", "86400", "sh", "-c"]
     trap, _, script = cmd[-1].partition("; ")
     assert trap == "trap 'exit 143' TERM HUP INT" and "farm-agent" not in script
     steps = [shlex.split(step) for step in script.split(" && ")]

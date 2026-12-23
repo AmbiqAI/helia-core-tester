@@ -27,6 +27,8 @@ from .workspace import InitError, Workspace, kernel_lib
 Echo = Callable[[str], None]
 # Names the judge state using the folder.
 OWNER_FILE = ".judge-state"
+# Some `timeout 0` versions ignore stop signals.
+DAY_S = "86400"
 
 
 def _run(cmd: list[str], log: Path, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -232,7 +234,7 @@ def make_baselines(ws: JudgePaths, campaign: AnySpec, hidden: Path | None, echo:
     script = "trap 'exit 143' TERM HUP INT; " + " && ".join(steps)
     # `timeout` passes stop signals to the step.
     cmd = farm_command(campaign, f"{reason_prefix} {campaign.name} baseline", campaign.lock_timeout_s,
-                       ["timeout", "0", "sh", "-c", script])
+                       ["timeout", DAY_S, "sh", "-c", script])
     log = ws.logs / "baselines.log"
     echo(f"Recording baselines on {campaign.bench_id}: {', '.join(leg.name for leg in stale)}...")
     try:

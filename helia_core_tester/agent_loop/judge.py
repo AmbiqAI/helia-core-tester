@@ -11,9 +11,10 @@ import signal
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from helia_core_tester.hardware.candidate_check import _git
 from helia_core_tester.hardware.candidate_eval import SNAPSHOT_TREES, CopyBudget, TooLarge, copy_tree
@@ -263,17 +264,44 @@ def farm_command(spec: AnySpec, reason: str, lock_s: int, cmd: list[str]) -> lis
             *cmd]
 
 
-def run_board(cmd: list[str], lock: Optional[int] = None, **options: Any) -> subprocess.CompletedProcess:
-    """Run to the end; an interrupt stops it."""
-    # Board runs can hold a lock too.
-    proc = subprocess.Popen(cmd, pass_fds=() if lock is None else (lock,), **options)
+# From farm-agent, Ctrl-C or a lost terminal.
+STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+def _stop(signum: int, _frame: Any) -> None:
+    """Unwind once; later signals change nothing."""
+    for each in STOP_SIGNALS:
+        signal.signal(each, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+@contextmanager
+def stop_on_signal() -> Iterator[None]:
+    """Turn stop signals into SystemExit."""
+    # nohup: stay ignored.
+    old = {each: signal.getsignal(each) for each in STOP_SIGNALS if signal.getsignal(each) != signal.SIG_IGN}
+    for each in old:
+        signal.signal(each, _stop)
     try:
-        out, _ = proc.communicate()
-    except BaseException:
-        # farm-agent stops its job, then exits.
-        proc.terminate()
-        proc.wait()
-        raise
+        yield
+    finally:
+        for each, handler in old.items():
+            signal.signal(each, handler)
+
+
+def run_board(cmd: list[str], lock: Optional[int] = None, timeout: Optional[float] = None, **options: Any
+              ) -> subprocess.CompletedProcess:
+    """Run a command; a stop or timeout ends it."""
+    with stop_on_signal():
+        # Board runs can hold a lock too.
+        proc = subprocess.Popen(cmd, pass_fds=() if lock is None else (lock,), **options)
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+        except BaseException:
+            # farm-agent stops its job, then exits.
+            proc.terminate()
+            proc.wait()
+            raise
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out)
 
 

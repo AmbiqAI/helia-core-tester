@@ -6,7 +6,6 @@ import hashlib
 import itertools
 import json
 import os
-import signal
 import stat
 import subprocess
 import time
@@ -60,6 +59,8 @@ CHECK_DEADLINE_S = 540
 # One eval owns a folder with this.
 EVAL_FILE = ".judge-eval"
 VERDICT_FILE = "verdict.json"
+# Time to reply and return the board.
+RETURN_S = 30
 UNSIZED = "Could not measure the code size"
 # A stopped first save leaves only these.
 LEFTOVERS = {LOCK_FILE, "judge.tmp"}
@@ -599,17 +600,6 @@ def fair_runner(full_s: int) -> Callable[..., subprocess.CompletedProcess]:
     return run
 
 
-# From farm-agent, Ctrl-C or a lost terminal.
-STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
-
-
-def stop_legs(signum: int, _frame: Any) -> None:
-    """Unwind, so the running leg stops first."""
-    for each in STOP_SIGNALS:
-        signal.signal(each, signal.SIG_IGN)
-    raise SystemExit(128 + signum)
-
-
 @judge_app.command("legs", hidden=True)
 def legs_command(
     state: Path = typer.Option(..., "--state"),
@@ -619,10 +609,6 @@ def legs_command(
     deadline: float = typer.Option(..., "--deadline", help="A time.monotonic() value on this host."),
 ) -> None:
     """Run every leg on a board `judge eval` booked."""
-    for each in STOP_SIGNALS:
-        # nohup: stay ignored.
-        if signal.getsignal(each) != signal.SIG_IGN:
-            signal.signal(each, stop_legs)
     # The waiting eval holds the state lock.
     paths = JudgeState(state)
     spec, _ = paths.load()
@@ -654,8 +640,13 @@ def book_legs(paths: JudgeState, spec: JudgeSpec, tree: Path, label: str, out: P
             *paths.tester_cmd(), "judge", "legs", "--state", str(paths.root), "--candidate", str(tree),
             "--out", str(out), "--label", label, "--deadline", str(deadline)])
         with (out / f"{label}.farm.err").open("w", encoding="utf-8") as handle:
-            proc = runner(cmd, cwd=paths.tester, stdout=subprocess.PIPE, stderr=handle, text=True, errors="replace")
-        reply = read_reply(proc.stdout, names)
+            try:
+                proc = runner(cmd, cwd=paths.tester, stdout=subprocess.PIPE, stderr=handle, text=True, errors="replace",
+                              timeout=deadline + RETURN_S - time.monotonic())
+                reply = read_reply(proc.stdout, names)
+            except subprocess.TimeoutExpired:
+                # The job stalled outside its legs.
+                pass
     return reply or ({names[0]: BOARD_FAILED}, {names[0]: 1}, True)
 
 

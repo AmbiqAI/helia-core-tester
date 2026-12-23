@@ -353,7 +353,8 @@ def test_booking_failure_names_its_log(tmp_path: Path, monkeypatch, finished: bo
     assert done == (["tcm", "mram"] if finished else [])
 
 
-def test_interrupt_returns_the_board(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_stopped_setup_returns_the_board(tmp_path: Path, monkeypatch, signum: int) -> None:
     state, _ = _real_state(tmp_path)
     up, ended = tmp_path / "up", tmp_path / "ended"
     fake_tools(monkeypatch, tmp_path / "bin", FIND_OUT + f"""trap 'sleep 1; touch {ended}; exit 1' TERM
@@ -367,10 +368,10 @@ def test_interrupt_returns_the_board(tmp_path: Path, monkeypatch) -> None:
     parent = subprocess.Popen([sys.executable, "-c", code, str(state.root)], stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True)
     wait_for(up)
-    parent.send_signal(signal.SIGINT)
-    out, err = parent.communicate(timeout=30)
+    parent.send_signal(signum)
+    out, _ = parent.communicate(timeout=30)
     # The board came back after the job.
-    assert ended.exists() and err.strip().endswith("KeyboardInterrupt")
+    assert ended.exists() and parent.returncode == 128 + signum
     assert out.splitlines()[-1] == "done tcm"
 
 
