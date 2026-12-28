@@ -392,7 +392,8 @@ def test_time_spent_by_the_check(court: Court, monkeypatch) -> None:
     budgets = iter([(10, 60), None])
     monkeypatch.setattr(judge, "_budget", lambda spec, deadline: next(budgets))
     monkeypatch.setattr(judge_cli, "_budget", judge._budget)
-    assert _outcome(court.judge()) == FAILED
+    doc = court.judge()
+    assert _outcome(doc) == FAILED and doc["extras"]["attempts"] == {"tcm": 0}
     assert court.board.calls == [] and court.bookings == []
 
 
@@ -622,7 +623,8 @@ def test_stalled_booking_ends(court: Court, monkeypatch, tmp_path: Path) -> None
         return judge.run_board(stalled, timeout=1, **options)
 
     court.farm = farm
-    assert _outcome(court.judge("--deadline-s", "100")) == FAILED and ended.exists()
+    doc = court.judge("--deadline-s", "100")
+    assert _outcome(doc) == FAILED and ended.exists() and doc["extras"]["attempts"] == {"tcm": 1}
     assert 100 < limits[0] <= 130
 
 

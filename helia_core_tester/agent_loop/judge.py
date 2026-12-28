@@ -332,13 +332,16 @@ def run_leg(paths: JudgePaths, spec: AnySpec, tree: Path, label: str, leg: str, 
     # A charged error outlives later busy retries.
     charged: Optional[dict] = None
     attempt = 0
-    for attempt in range(1, spec.retries + 2):
-        if attempt > 1:
-            time.sleep(RETRY_PAUSE_S)
-        # A booked board needs no lock wait.
-        times = _budget(spec, deadline + MIN_LOCK_S if booked else deadline)
+    # A booked board needs no lock wait.
+    end = deadline + MIN_LOCK_S if booked else deadline
+    while attempt <= spec.retries:
+        pause = RETRY_PAUSE_S if attempt else 0
+        # What the pause will leave.
+        times = _budget(spec, end - pause)
         if times is None:
             break
+        time.sleep(pause)
+        attempt += 1
         cmd = leg_command(paths, spec, tree, leg, times[1])
         if not booked:
             cmd = farm_command(spec, f"agent-loop {spec.name} {label} {leg}", times[0], cmd)
