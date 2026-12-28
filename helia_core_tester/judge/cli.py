@@ -699,7 +699,7 @@ def book_legs(paths: JudgeState, spec: JudgeSpec, tree: Path, label: str, out: P
             except subprocess.TimeoutExpired:
                 # The job stalled outside its legs.
                 pass
-    return reply or ({names[0]: BOARD_FAILED}, {names[0]: 1}, True)
+    return reply or ({names[0]: BOARD_FAILED}, {names[0]: 0 if times is None else 1}, True)
 
 
 def check_sized(paths: JudgeState, spec: JudgeSpec, *args: Any) -> tuple[bool, dict[str, Any]]:
@@ -820,7 +820,7 @@ def eval_command(
     out: Path = typer.Option(..., "--out", file_okay=False, help="New or empty folder; keep agents out."),
     label: str = typer.Option("eval", "--label", help="Names the files and the farm reason."),
     deadline_s: int = typer.Option(540, "--deadline-s", min=1,
-                                   help="Seconds for the whole eval; answer may take 30 more."),
+                                   help=f"Seconds for the whole eval; answer may take {RETURN_S} more."),
 ) -> None:
     """Judge a candidate on the board; print one verdict."""
     judge_once(state, candidate, out, label, deadline_s)
@@ -835,7 +835,7 @@ def rejudge_command(
     out: Path = typer.Option(..., "--out", file_okay=False, help="New or empty folder; keep agents out."),
     label: str = typer.Option("rejudge", "--label", help="Names the files and the farm reason."),
     deadline_s: int = typer.Option(540, "--deadline-s", min=1,
-                                   help="Seconds for the eval alone; answer may take 30 more."),
+                                   help=f"Seconds for the eval alone; answer may take {RETURN_S} more."),
 ) -> None:
     """Judge a candidate again on fresh hidden cases."""
     judge_once(state, candidate, out, label, deadline_s, (hidden_dir, seed_file))

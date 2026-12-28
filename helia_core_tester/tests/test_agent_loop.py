@@ -329,10 +329,9 @@ def test_charged_error_survives_busy_retry(ws: Workspace, capsys, monkeypatch) -
 @pytest.mark.parametrize("booked, fits", [(False, 100), (True, 90)])
 @pytest.mark.parametrize("spare", [-1, 0])
 def test_retry_needs_room(ws: Workspace, tmp_path: Path, monkeypatch, booked: bool, fits: int, spare: int) -> None:
-    clock, pauses = [0.0], []
+    clock = [0.0]
 
     def sleep(seconds: float) -> None:
-        pauses.append(seconds)
         clock[0] += seconds
 
     monkeypatch.setattr(judge, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
@@ -340,9 +339,9 @@ def test_retry_needs_room(ws: Workspace, tmp_path: Path, monkeypatch, booked: bo
     verdict, tries = judge.run_leg(ws, ws.load()[0], ws.agent, "x1", "tcm", tmp_path, fits + spare, board, booked)
     # The pause, a lock wait, an eval.
     if spare < 0:
-        assert (verdict, tries, pauses, len(board.calls)) == (judge.BOARD_FAILED, 1, [], 1)
+        assert (verdict, tries, clock[0], len(board.calls)) == (judge.BOARD_FAILED, 1, 0, 1)
     else:
-        assert (verdict["verdict"], tries, pauses, len(board.calls)) == ("pass", 2, [30], 2)
+        assert (verdict["verdict"], tries, clock[0], len(board.calls)) == ("pass", 2, 30, 2)
         assert board.calls[1][board.calls[1].index("timeout") + 1] == "60"
 
 

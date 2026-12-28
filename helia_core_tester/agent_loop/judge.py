@@ -335,14 +335,12 @@ def run_leg(paths: JudgePaths, spec: AnySpec, tree: Path, label: str, leg: str, 
     # A booked board needs no lock wait.
     end = deadline + MIN_LOCK_S if booked else deadline
     while attempt <= spec.retries:
-        if attempt:
-            # Skip a pause no retry can follow.
-            if _budget(spec, end - RETRY_PAUSE_S) is None:
-                break
-            time.sleep(RETRY_PAUSE_S)
-        times = _budget(spec, end)
+        pause = RETRY_PAUSE_S if attempt else 0
+        # What the pause will leave.
+        times = _budget(spec, end - pause)
         if times is None:
             break
+        time.sleep(pause)
         attempt += 1
         cmd = leg_command(paths, spec, tree, leg, times[1])
         if not booked:
