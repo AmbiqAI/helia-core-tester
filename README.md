@@ -826,7 +826,9 @@ retried: a board that stays busy is an `error` at `board`, `infra`.
   at most.
 - `--deadline-s` (default 540) covers the whole eval, with the wait for the
   board. Too little time left for a board run is an `error` with source
-  `infra`.
+  `infra`. The answer may come up to 30 seconds after the deadline, while the
+  judge stops the run and hands the board back. A run that is slow to stop
+  can take longer.
 - Do not clean, change or add cases for this op and dtype in
   `artifacts/generated_tests/` after setup. Check and eval refuse until you run setup again.
 - One state runs one eval at a time. A second eval waits for the first,
@@ -934,7 +936,9 @@ tuned against. It needs a finished setup with `hidden_shapes` above 0.
 - Keep the new hidden folder and seed apart from each other and from the
   state, setup's hidden folder, the candidate, `--out` and the repos.
 - `--deadline-s` (default 540) covers only the eval. Recording baselines
-  has no limit, and the wait for a busy state ends as in `judge eval`.
+  has no limit, and the wait for a busy state ends as in `judge eval`. The
+  deadline counts from the end of recording. The answer may come up to 30
+  seconds after it, or later if the run is slow to stop, as in `judge eval`.
 - Evals on that state wait until the rejudge ends, or stop at their own
   deadline. `judge setup` is refused meanwhile.
 

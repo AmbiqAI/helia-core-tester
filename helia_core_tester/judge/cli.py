@@ -819,7 +819,8 @@ def eval_command(
     candidate: Path = typer.Option(..., "--candidate", exists=True, file_okay=False, help="Kernels tree to judge."),
     out: Path = typer.Option(..., "--out", file_okay=False, help="New or empty folder; keep agents out."),
     label: str = typer.Option("eval", "--label", help="Names the files and the farm reason."),
-    deadline_s: int = typer.Option(540, "--deadline-s", min=1, help="Most seconds for the whole eval."),
+    deadline_s: int = typer.Option(540, "--deadline-s", min=1,
+                                   help="Seconds for the whole eval; answer may take 30 more."),
 ) -> None:
     """Judge a candidate on the board; print one verdict."""
     judge_once(state, candidate, out, label, deadline_s)
@@ -833,7 +834,8 @@ def rejudge_command(
     seed_file: Path = typer.Option(..., "--seed-file", help="A new secret seed, unlike setup's."),
     out: Path = typer.Option(..., "--out", file_okay=False, help="New or empty folder; keep agents out."),
     label: str = typer.Option("rejudge", "--label", help="Names the files and the farm reason."),
-    deadline_s: int = typer.Option(540, "--deadline-s", min=1, help="Most seconds for the eval alone."),
+    deadline_s: int = typer.Option(540, "--deadline-s", min=1,
+                                   help="Seconds for the eval alone; answer may take 30 more."),
 ) -> None:
     """Judge a candidate again on fresh hidden cases."""
     judge_once(state, candidate, out, label, deadline_s, (hidden_dir, seed_file))
