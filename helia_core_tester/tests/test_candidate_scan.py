@@ -189,6 +189,20 @@ def test_new_hits_need_growth(tmp_path: Path) -> None:
         assert candidate_scan.new_hits(findings, base) == findings
 
 
+@needs_gcc
+def test_each_table_address_counts(tmp_path: Path) -> None:
+    def scan(name: str, table: str) -> list[dict]:
+        source = f"const unsigned t[4] = {{{table}}};\n"
+        return candidate_scan.object_findings(_build(tmp_path / name, source))[0]
+
+    base = scan("base", "0xE0001004u, 1, 2, 3")
+    known = candidate_scan.hit_counts(base)
+    assert known == {"object_address": {"Source/k.c": 1}}
+    assert candidate_scan.new_hits(scan("same", "1, 0xE0001004u, 2, 4"), known) == []
+    more = candidate_scan.new_hits(scan("more", "0xE0001004u, 1, 0xE0002008u, 3"), known)
+    assert [f["text"] for f in more] == ["SCS address in .rodata"] * 2
+
+
 def test_scan_error_always_counts() -> None:
     findings = [{"rule": "scan_error", "path": "", "message": "x"}]
     assert candidate_scan.new_hits(findings, {"scan_error": {"": 1}}) == findings

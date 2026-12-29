@@ -598,8 +598,9 @@ def _object_hits(source: str, obj: Path, defined: frozenset[str], limits: tuple[
     contents = {index: table[index][3] for index in sections}
     for index, data in contents.items():
         # Any byte offset: loads may be unaligned.
-        if "X" not in sections[index] and _SCS_WORD.search(data):
-            hit(f"SCS address in {table[index][0]}")
+        if "X" not in sections[index]:
+            for _ in _SCS_WORD.finditer(data):
+                hit(f"SCS address in {table[index][0]}")
     # readelf lists reloc sections in table order.
     targets = iter([info for _, kind, _, _, info in table if kind in (_REL, _RELA)])
     expected, seen_relocs = sum(kind in (_REL, _RELA) for _, kind, _, _, _ in table), 0
