@@ -22,7 +22,8 @@ args (board and SoC macros, include paths), and each kernel object
 from its compile_commands.json must hold code in .text only, standard
 sections only, and no SCS address (0xE0000000-0xE00FFFFF: DWT, PMU,
 SysTick, SCB) in a literal pool, mov/movw/movt or data word. Addresses
-built at run time stay out of reach.
+built at run time stay out of reach. For `candidate eval`, hits the base
+build already has don't count; as above, a swap in one file stays unseen.
 """
 
 from __future__ import annotations
@@ -647,6 +648,21 @@ def _size_error(objects: list[tuple[str, Path]]) -> Optional[str]:
     if sum(size for size, _ in sizes) > OBJECTS_TOTAL_CAP:
         return f"objects over {OBJECTS_TOTAL_CAP >> 20} MiB in total"
     return None
+
+
+def hit_counts(findings: list[dict]) -> dict[str, dict[str, int]]:
+    """Hits per rule and path, sorted."""
+    out: dict[str, dict[str, int]] = {}
+    for (rule, path), count in sorted(Counter((f["rule"], f["path"]) for f in findings).items()):
+        out.setdefault(rule, {})[path] = count
+    return out
+
+
+def new_hits(findings: list[dict], known: dict[str, dict[str, int]]) -> list[dict]:
+    """Hits of pairs that grew; every scan_error."""
+    counts = hit_counts(findings)
+    return [f for f in findings if f["rule"] == "scan_error"
+            or counts[f["rule"]][f["path"]] > known.get(f["rule"], {}).get(f["path"], 0)]
 
 
 def object_findings(build_dir: Path, deadline_s: float = SCAN_DEADLINE_S) -> tuple[list[dict], dict, dict]:

@@ -51,6 +51,7 @@ import typer
 from ..generation.io.dtypes import FLOAT_DTYPES
 from .boards import UnknownBoardError, repo_root, resolve_board
 from .candidate_check import CheckError, _git, candidate_app, check_candidate
+from .candidate_scan import hit_counts, object_findings
 from .code_graph import changed_nodes, code_graph, is_touched, read_graph
 from .cli import _check_placement
 from .errors import RunRefused
@@ -237,8 +238,20 @@ def write_baseline(spec: RunSpec, out: Path, repeats: int, run=None) -> dict:
         "schema": BASELINE_SCHEMA, "schema_version": BASELINE_VERSION, "created_at": _stamp(),
         "base_commit": base, "run": spec.to_json(), "sessions": sessions,
     }
+    hits = hit_counts(object_findings(build_dir_for(spec))[0])
+    # Without the key, every hit counts.
+    if "scan_error" not in hits:
+        meta["object_hits"] = hits
     (out / BASELINE_FILE).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return meta
+
+
+def _valid_hits(hits: Any) -> bool:
+    """Counts per rule and path."""
+    return isinstance(hits, dict) and all(
+        isinstance(paths, dict) and all(type(count) is int and count > 0 for count in paths.values())
+        for paths in hits.values()
+    )
 
 
 def read_baseline(path: Path) -> dict:
@@ -256,6 +269,9 @@ def read_baseline(path: Path) -> dict:
         raise ValueError(f"{path}: base_commit is not a full SHA")
     if not (isinstance(sessions, list) and sessions and all(isinstance(s, str) and s for s in sessions)):
         raise ValueError(f"{path}: no baseline sessions")
+    # Older baselines lack the key.
+    if not _valid_hits(meta.get("object_hits", {})):
+        raise ValueError(f"{path}: bad object_hits")
     try:
         RunSpec.from_json(run, path)
         resolve_board(run["board"])
@@ -397,9 +413,10 @@ def scan_cache_dir() -> Path:
     return repo_root() / "artifacts" / "scan_cache"
 
 
-def object_check(snap: Path, base: str, build_dir: Path) -> Optional[dict]:
+def object_check(snap: Path, meta: dict, build_dir: Path) -> Optional[dict]:
     """Recheck with the built objects."""
-    report = check_candidate(snap, base, build_dir=build_dir, scan_cache=scan_cache_dir())
+    report = check_candidate(snap, meta["base_commit"], build_dir=build_dir, scan_cache=scan_cache_dir(),
+                             known_hits=meta.get("object_hits"))
     if (report.get("objects") or {}).get("kernels_hash") != report.get("tree_hash"):
         report["ok"] = False
         report["findings"].append({"rule": "objects_mismatch", "message": "built objects differ from the snapshot"})
@@ -553,7 +570,7 @@ def evaluate(kernels: Path, baseline: Path, meta: dict, min_score: float, run=No
     def on_built() -> None:
         # Overlaps the flash and stream.
         try:
-            objects["report"] = object_check(snap, meta["base_commit"], build_dir)
+            objects["report"] = object_check(snap, meta, build_dir)
         except Exception as exc:  # noqa: BLE001 -- raised after the run
             objects["error"] = exc
         mark("objects_done")
@@ -567,7 +584,7 @@ def evaluate(kernels: Path, baseline: Path, meta: dict, min_score: float, run=No
         return {**head, "verdict": verdict, "stage": "run", "reason": f"hardware run exited {rc}"}
     if "error" in objects:
         raise objects["error"]
-    built = objects["report"] if "report" in objects else object_check(snap, meta["base_commit"], build_dir)
+    built = objects["report"] if "report" in objects else object_check(snap, meta, build_dir)
     mark("objects_checked")
     if built is not None and not built["ok"]:
         return {**head, "verdict": "rejected", "stage": "objects", "findings": built["findings"]}

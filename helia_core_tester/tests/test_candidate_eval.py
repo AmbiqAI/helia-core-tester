@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -11,12 +12,16 @@ from typer.testing import CliRunner
 from helia_core_tester.cli import app
 from helia_core_tester.hardware import candidate_eval, code_graph
 from helia_core_tester.hardware.candidate_check import CheckError
+from helia_core_tester.hardware.firmware_build import BUILT_LOCK, nsx_app_dir
+from helia_core_tester.hardware.nsx_app import CMSIS_NN_MODULE, write_kernels
+from helia_core_tester.hardware.nsx_cli import tree_hash
 from helia_core_tester.hardware.toolchain import arm_tool
 from helia_core_tester.tests import test_score_bundles as sb
 from helia_core_tester.tests.test_harness_lock import _git, _repo
 
 runner = CliRunner()
 REAL_TESTER_DIRTY = candidate_eval.tester_dirty
+REAL_OBJECT_CHECK, REAL_OBJECT_FINDINGS = candidate_eval.object_check, candidate_eval.object_findings
 needs_gcc = pytest.mark.skipif(shutil.which(arm_tool("arm-none-eabi-gcc")) is None, reason="needs arm-none-eabi-gcc")
 
 
@@ -27,6 +32,7 @@ def clean_tester(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(candidate_eval, "scan_cache_dir", lambda: tmp_path / "scan_cache")
     # Fake runs build no objects.
     monkeypatch.setattr(candidate_eval, "object_check", lambda *args: None)
+    monkeypatch.setattr(candidate_eval, "object_findings", lambda build: ([], {}, {}))
     monkeypatch.setattr(candidate_eval, "kernel_graph", lambda board: None)
 
 
@@ -259,6 +265,86 @@ def test_object_check_overlaps_run(tmp_path, kernels, monkeypatch) -> None:
     assert order == ["objects", "run_end"]
 
 
+def _hit(name: str) -> str:
+    """Source rules miss this SCS address."""
+    return f"unsigned {name}(void) {{ return 0x70000000u * 2u + 0x1000u; }}\n"
+
+
+class BuildRun(FakeRun):
+    """Compiles the kernels like a real build."""
+
+    def __call__(self, args: list[str], log: Path, on_built=None):
+        build = Path(args[args.index("--build-dir") + 1])
+        module = nsx_app_dir(build) / "modules" / CMSIS_NN_MODULE
+        write_kernels(Path(args[args.index("--cmsis-nn-root") + 1]), module)
+        entries = []
+        for src in sorted(module.glob("Source/**/*.c")):
+            cmd = [arm_tool("arm-none-eabi-gcc"), "-mcpu=cortex-m55", "-O2", "-c", str(src), "-o", f"{src.stem}.obj"]
+            subprocess.run(cmd, cwd=build, check=True)
+            entries.append({"directory": str(build), "file": str(src), "arguments": cmd})
+        (build / "compile_commands.json").write_text(json.dumps(entries))
+        (nsx_app_dir(build) / BUILT_LOCK).write_text(json.dumps({"kernels": tree_hash(module)}))
+        return super().__call__(args, log, on_built)
+
+
+@pytest.fixture
+def built_base(tmp_path, monkeypatch) -> tuple[Path, Path]:
+    """Kernels and baseline with one object hit."""
+    monkeypatch.setattr(candidate_eval, "object_check", REAL_OBJECT_CHECK)
+    monkeypatch.setattr(candidate_eval, "object_findings", REAL_OBJECT_FINDINGS)
+    monkeypatch.setattr(candidate_eval, "build_dir_for", lambda spec: tmp_path / "build")
+    kernels = _repo(tmp_path / "nn", {
+        "Source/Conv/a.c": _hit("a"), "Source/Conv/b.c": "int b;\n", "Include/arm_nnfunctions.h": "int f;\n",
+        "nsx/CMakeLists.txt": "x\n", "nsx/nsx-module.yaml": "name: nsx-cmsis-nn\n",
+    })
+    out = tmp_path / "base"
+    out.mkdir()
+    spec = candidate_eval.RunSpec("apollo510_evb", kernels)
+    candidate_eval.write_baseline(spec, out, 1, run=BuildRun(tmp_path / "reports"))
+    return kernels, out
+
+
+@needs_gcc
+def test_base_object_hits_pass(tmp_path, built_base) -> None:
+    kernels, out = built_base
+    assert candidate_eval.read_baseline(out)["object_hits"] == {"object_address": {"Source/Conv/a.c": 1}}
+    (kernels / "Source/Conv/b.c").write_text("int b; /* faster */\n")
+    verdict = _eval(kernels, out, BuildRun(tmp_path / "reports", cycles={"conv_a": 800.0}))
+    assert verdict["verdict"] == "pass" and "findings" not in verdict
+
+
+@needs_gcc
+@pytest.mark.parametrize("path,text,count", [
+    ("Source/Conv/a.c", _hit("a") + _hit("a2"), 2),
+    ("Source/Conv/b.c", _hit("b"), 1),
+])
+def test_new_object_hits_reject(tmp_path, built_base, path, text, count) -> None:
+    kernels, out = built_base
+    (kernels / path).write_text(text)
+    verdict = _eval(kernels, out, BuildRun(tmp_path / "reports"))
+    assert verdict["verdict"] == "rejected" and verdict["stage"] == "objects"
+    assert [f["path"] for f in verdict["findings"] if f["rule"] == "object_address"] == [path] * count
+
+
+@needs_gcc
+def test_old_baseline_stays_strict(tmp_path, built_base) -> None:
+    kernels, out = built_base
+    path = out / candidate_eval.BASELINE_FILE
+    meta = json.loads(path.read_text())
+    del meta["object_hits"]
+    path.write_text(json.dumps(meta))
+    verdict = _eval(kernels, out, BuildRun(tmp_path / "reports"))
+    assert verdict["verdict"] == "rejected"
+    assert {f["rule"] for f in verdict["findings"]} == {"object_address", "objects_mismatch"}
+
+
+def test_failed_base_scan_stores_no_hits(tmp_path, kernels, monkeypatch) -> None:
+    findings = [{"rule": "scan_error", "path": "", "message": "x"}]
+    monkeypatch.setattr(candidate_eval, "object_findings", lambda build: (findings, {}, {}))
+    out, _ = _baseline(tmp_path, kernels)
+    assert "object_hits" not in candidate_eval.read_baseline(out)
+
+
 def test_run_failure_beats_object_check(tmp_path, kernels, monkeypatch) -> None:
     out, _ = _baseline(tmp_path, kernels)
     monkeypatch.setattr(candidate_eval, "object_check", lambda *a: {"ok": False, "findings": []})
@@ -362,6 +448,9 @@ def test_build_of_other_kernels_is_not_comparable(tmp_path, kernels) -> None:
     lambda meta: {k: v for k, v in meta.items() if k != "run"},
     lambda meta: {**meta, "sessions": []},
     lambda meta: {**meta, "run": {**meta["run"], "board": "nope_evb"}},
+    lambda meta: {**meta, "object_hits": None},
+    lambda meta: {**meta, "object_hits": {"object_address": 1}},
+    lambda meta: {**meta, "object_hits": {"object_address": {"Source/Conv/a.c": "1"}}},
 ])
 def test_bad_baseline_is_a_refused_verdict(tmp_path, kernels, edit) -> None:
     out, _ = _baseline(tmp_path, kernels)

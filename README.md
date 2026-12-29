@@ -426,9 +426,10 @@ the agent's view.
    - Every eval reuses the baseline's placement and inline asm (defaults
      `tcm` and on), the agent PMU counters (see [PMU feedback](#pmu-feedback);
      none on DWT boards) and `--fvp-gate off`.
-   - `--out` receives the bundles, `baseline.json` (base commit and run
-     options), `code_graph.json` (a digest and references per kernel
-     function and data object, from the built objects), `kernels.git` (the
+   - `--out` receives the bundles, `baseline.json` (base commit, run
+     options and the base build's object hits), `code_graph.json` (a digest
+     and references per kernel function and data object, from the built
+     objects), `kernels.git` (the
      base commit, fetched from the clean tree) and `logs/`.
    - Hidden cases (`--hidden-set DIR`, made by `generate --hidden-dir DIR
      --hidden-seed-file F`) need the hidden-set PRs; until they merge, the
@@ -457,7 +458,8 @@ The verdict (schema `hct.candidate_eval` v3) has these fields:
 - `verdict`, `exit_code`, and `stage`: `tester` (dirty tester),
   `baseline` (unusable baseline dir), `check`, `run`, `objects` (once
   `candidate check` scans built objects), `score`, or `eval` for an
-  unexpected error.
+  unexpected error. Object hits the base build already has don't count, so
+  swapping one hit for another in the same file stays unseen.
 - `findings`: the check's findings, on rejection.
 - `score`, `families` and `failures`. Prepare cycles move with code layout,
   so `prepare_regression` fires only when they go missing, pass

@@ -80,7 +80,7 @@ from typing import Iterator, Optional
 import typer
 
 from .c_lex import NEWLINE, SPLICE, strip_comments
-from .candidate_scan import CONFIGS, SCAN_DEADLINE_S, object_findings, preprocess_findings
+from .candidate_scan import CONFIGS, SCAN_DEADLINE_S, new_hits, object_findings, preprocess_findings
 from .firmware_build import nsx_app_dir
 from .harness_lock import HARNESS_HEADERS, header_closure
 from .nsx_app import CMSIS_NN_MODULE, KERNEL_TREES, checkout_hash, kernels_match
@@ -560,11 +560,12 @@ def hidden_entries(tree: Path) -> list[str]:
 
 def check_candidate(
     tree: Path, base: str, *, build_dir: Optional[Path] = None, scan_deadline: float = SCAN_DEADLINE_S,
-    scan_cache: Optional[Path] = None,
+    scan_cache: Optional[Path] = None, known_hits: Optional[dict] = None,
 ) -> dict:
     """The JSON report for one candidate.
 
-    scan_cache: trusted dir for base gcc -E scans.
+    scan_cache: trusted dir for base gcc -E scans. known_hits: object
+    hits the base build has, as counts per rule and path.
     """
     tree = tree.resolve()
     unsafe = unsafe_config(tree)
@@ -617,7 +618,7 @@ def check_candidate(
     objects, configs = None, CONFIGS
     if build_dir is not None:
         hits, objects, flags = object_findings(build_dir, scan_deadline)
-        findings += hits
+        findings += new_hits(hits, known_hits or {})
         module = nsx_app_dir(build_dir) / "modules" / CMSIS_NN_MODULE
         if not kernels_match(tree, module):
             findings.append({"rule": "scan_error", "path": "", "message": "build dir holds other kernels"})
