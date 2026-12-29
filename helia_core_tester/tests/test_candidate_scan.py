@@ -203,6 +203,13 @@ def test_each_table_address_counts(tmp_path: Path) -> None:
     assert [f["text"] for f in more] == ["SCS address in .rodata"] * 2
 
 
+@needs_gcc
+def test_huge_table_hits_capped(tmp_path: Path) -> None:
+    source = "const unsigned t[5000] = {[0 ... 4999] = 0xE0001004u};\n"
+    findings, _, _ = candidate_scan.object_findings(_build(tmp_path, source))
+    assert len(findings) == candidate_scan.SECTION_HITS_CAP
+
+
 def test_scan_error_always_counts() -> None:
     findings = [{"rule": "scan_error", "path": "", "message": "x"}]
     assert candidate_scan.new_hits(findings, {"scan_error": {"": 1}}) == findings

@@ -462,6 +462,8 @@ _SECTION_OK = re.compile(
 # Other names fail closed: no parser chasing.
 # Little-endian words 0xE0000000-0xE00FFFFF.
 _SCS_WORD = re.compile(rb"(?=[\x00-\xff]{2}[\x00-\x0f]\xe0)")
+# Huge tables must not fill memory.
+SECTION_HITS_CAP = 1000
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9._$-]+")
 # ELF flag bits, as readelf letters.
 _FLAG_LETTERS = ((0x1, "W"), (0x2, "A"), (0x4, "X"), (0x10, "M"), (0x20, "S"), (0x40, "I"), (0x80, "L"),
@@ -599,7 +601,7 @@ def _object_hits(source: str, obj: Path, defined: frozenset[str], limits: tuple[
     for index, data in contents.items():
         # Any byte offset: loads may be unaligned.
         if "X" not in sections[index]:
-            for _ in _SCS_WORD.finditer(data):
+            for _ in islice(_SCS_WORD.finditer(data), SECTION_HITS_CAP):
                 hit(f"SCS address in {table[index][0]}")
     # readelf lists reloc sections in table order.
     targets = iter([info for _, kind, _, _, info in table if kind in (_REL, _RELA)])
