@@ -338,11 +338,11 @@ def test_old_baseline_stays_strict(tmp_path, built_base) -> None:
     assert {f["rule"] for f in verdict["findings"]} == {"object_address", "objects_mismatch"}
 
 
-def test_failed_base_scan_stores_no_hits(tmp_path, kernels, monkeypatch) -> None:
+def test_failed_base_scan_is_recorded(tmp_path, kernels, monkeypatch) -> None:
     findings = [{"rule": "scan_error", "path": "", "message": "x"}]
     monkeypatch.setattr(candidate_eval, "object_findings", lambda build: (findings, {}, {}))
     out, _ = _baseline(tmp_path, kernels)
-    assert "object_hits" not in candidate_eval.read_baseline(out)
+    assert candidate_eval.read_baseline(out)["object_hits"] == {"scan_error": {"": 1}}
 
 
 def test_run_failure_beats_object_check(tmp_path, kernels, monkeypatch) -> None:

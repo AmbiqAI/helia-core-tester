@@ -459,7 +459,8 @@ The verdict (schema `hct.candidate_eval` v3) has these fields:
   `baseline` (unusable baseline dir), `check`, `run`, `objects` (once
   `candidate check` scans built objects), `score`, or `eval` for an
   unexpected error. Object hits the base build already has don't count, so
-  swapping one hit for another in the same file stays unseen.
+  swapping one hit for another in the same file stays unseen. Copying code
+  with such a hit, or moving it to another file, still counts as a new hit.
 - `findings`: the check's findings, on rejection.
 - `score`, `families` and `failures`. Prepare cycles move with code layout,
   so `prepare_regression` fires only when they go missing, pass

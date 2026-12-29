@@ -237,11 +237,8 @@ def write_baseline(spec: RunSpec, out: Path, repeats: int, run=None) -> dict:
     meta = {
         "schema": BASELINE_SCHEMA, "schema_version": BASELINE_VERSION, "created_at": _stamp(),
         "base_commit": base, "run": spec.to_json(), "sessions": sessions,
+        "object_hits": hit_counts(object_findings(build_dir_for(spec))[0]),
     }
-    hits = hit_counts(object_findings(build_dir_for(spec))[0])
-    # Without the key, every hit counts.
-    if "scan_error" not in hits:
-        meta["object_hits"] = hits
     (out / BASELINE_FILE).write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return meta
 
