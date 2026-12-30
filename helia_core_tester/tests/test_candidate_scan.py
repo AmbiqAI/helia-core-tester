@@ -176,6 +176,45 @@ def test_object_scan_hidden_addresses(tmp_path: Path, source: str) -> None:
     assert [f["rule"] for f in findings] and {f["rule"] for f in findings} == {"object_address"}
 
 
+@needs_gcc
+def test_new_hits_need_growth(tmp_path: Path) -> None:
+    source = "unsigned f(void) { return 0xE0001000u; }\nunsigned g(void) { return 0xE0002000u; }\n"
+    findings, _, _ = candidate_scan.object_findings(_build(tmp_path, source))
+    known = candidate_scan.hit_counts(findings)
+    assert known == {"object_address": {"Source/k.c": 2}}
+    assert candidate_scan.new_hits(findings, known) == []
+    fewer = {"object_address": {"Source/k.c": 1}}
+    other_file, other_rule = {"object_address": {"Source/o.c": 2}}, {"object_section": {"Source/k.c": 2}}
+    for base in ({}, fewer, other_file, other_rule):
+        assert candidate_scan.new_hits(findings, base) == findings
+
+
+@needs_gcc
+def test_each_table_address_counts(tmp_path: Path) -> None:
+    def scan(name: str, table: str) -> list[dict]:
+        source = f"const unsigned t[4] = {{{table}}};\n"
+        return candidate_scan.object_findings(_build(tmp_path / name, source))[0]
+
+    base = scan("base", "0xE0001004u, 1, 2, 3")
+    known = candidate_scan.hit_counts(base)
+    assert known == {"object_address": {"Source/k.c": 1}}
+    assert candidate_scan.new_hits(scan("same", "1, 0xE0001004u, 2, 4"), known) == []
+    more = candidate_scan.new_hits(scan("more", "0xE0001004u, 1, 0xE0002008u, 3"), known)
+    assert [f["text"] for f in more] == ["SCS address in .rodata"] * 2
+
+
+@needs_gcc
+def test_huge_table_hits_capped(tmp_path: Path) -> None:
+    source = "const unsigned t[5000] = {[0 ... 4999] = 0xE0001004u};\n"
+    findings, _, _ = candidate_scan.object_findings(_build(tmp_path, source))
+    assert len(findings) == candidate_scan.SECTION_HITS_CAP
+
+
+def test_scan_error_always_counts() -> None:
+    findings = [{"rule": "scan_error", "path": "", "message": "x"}]
+    assert candidate_scan.new_hits(findings, {"scan_error": {"": 1}}) == findings
+
+
 def test_object_scan_needs_objects(tmp_path: Path) -> None:
     (tmp_path / "compile_commands.json").write_text("[]", encoding="utf-8")
     findings, _, _ = candidate_scan.object_findings(tmp_path)

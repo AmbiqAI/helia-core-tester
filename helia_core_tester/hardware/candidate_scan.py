@@ -22,7 +22,8 @@ args (board and SoC macros, include paths), and each kernel object
 from its compile_commands.json must hold code in .text only, standard
 sections only, and no SCS address (0xE0000000-0xE00FFFFF: DWT, PMU,
 SysTick, SCB) in a literal pool, mov/movw/movt or data word. Addresses
-built at run time stay out of reach.
+built at run time stay out of reach. For `candidate eval`, hits the base
+build already has don't count; as above, a swap in one file stays unseen.
 """
 
 from __future__ import annotations
@@ -461,6 +462,8 @@ _SECTION_OK = re.compile(
 # Other names fail closed: no parser chasing.
 # Little-endian words 0xE0000000-0xE00FFFFF.
 _SCS_WORD = re.compile(rb"(?=[\x00-\xff]{2}[\x00-\x0f]\xe0)")
+# Huge tables must not fill memory.
+SECTION_HITS_CAP = 1000
 _PLAIN_NAME = re.compile(r"[A-Za-z0-9._$-]+")
 # ELF flag bits, as readelf letters.
 _FLAG_LETTERS = ((0x1, "W"), (0x2, "A"), (0x4, "X"), (0x10, "M"), (0x20, "S"), (0x40, "I"), (0x80, "L"),
@@ -597,8 +600,9 @@ def _object_hits(source: str, obj: Path, defined: frozenset[str], limits: tuple[
     contents = {index: table[index][3] for index in sections}
     for index, data in contents.items():
         # Any byte offset: loads may be unaligned.
-        if "X" not in sections[index] and _SCS_WORD.search(data):
-            hit(f"SCS address in {table[index][0]}")
+        if "X" not in sections[index]:
+            for _ in islice(_SCS_WORD.finditer(data), SECTION_HITS_CAP):
+                hit(f"SCS address in {table[index][0]}")
     # readelf lists reloc sections in table order.
     targets = iter([info for _, kind, _, _, info in table if kind in (_REL, _RELA)])
     expected, seen_relocs = sum(kind in (_REL, _RELA) for _, kind, _, _, _ in table), 0
@@ -647,6 +651,21 @@ def _size_error(objects: list[tuple[str, Path]]) -> Optional[str]:
     if sum(size for size, _ in sizes) > OBJECTS_TOTAL_CAP:
         return f"objects over {OBJECTS_TOTAL_CAP >> 20} MiB in total"
     return None
+
+
+def hit_counts(findings: list[dict]) -> dict[str, dict[str, int]]:
+    """Hits per rule and path, sorted."""
+    out: dict[str, dict[str, int]] = {}
+    for (rule, path), count in sorted(Counter((f["rule"], f["path"]) for f in findings).items()):
+        out.setdefault(rule, {})[path] = count
+    return out
+
+
+def new_hits(findings: list[dict], known: dict[str, dict[str, int]]) -> list[dict]:
+    """Hits of pairs that grew; every scan_error."""
+    counts = hit_counts(findings)
+    return [f for f in findings if f["rule"] == "scan_error"
+            or counts[f["rule"]][f["path"]] > known.get(f["rule"], {}).get(f["path"], 0)]
 
 
 def object_findings(build_dir: Path, deadline_s: float = SCAN_DEADLINE_S) -> tuple[list[dict], dict, dict]:
