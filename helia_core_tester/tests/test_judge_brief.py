@@ -158,6 +158,14 @@ def test_odd_bar_has_no_percentage(bar: float) -> None:
     assert {**brief["sections"], "notes": ""} == {**plain, "notes": ""}
 
 
+def test_text_says_what_refuses() -> None:
+    sections = {name: " ".join(text.split()) for name, text in brief_of("depthwise")["sections"].items()}
+    assert "An edit in `cmake/` or `nsx/` gets the candidate refused" in sections["task"]
+    assert "the judge never sees any other edit" in sections["task"] and "nsx/" not in sections["notes"]
+    assert "never reaches the board. Then `legs` is empty" in sections["notes"]
+    assert "the leg is `rejected` at stage `objects` after its board run" in sections["notes"]
+
+
 def test_template_ships_in_wheel() -> None:
     data = tomllib.loads((repo_root() / "pyproject.toml").read_text())["tool"]["setuptools"]["package-data"]
     assert BRIEF_TEMPLATE.is_file() and BRIEF_TEMPLATE.name in data["helia_core_tester.judge"]

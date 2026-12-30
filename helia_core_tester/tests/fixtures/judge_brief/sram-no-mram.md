@@ -15,7 +15,8 @@ Depthwise has no reduction across channels: vectorize over channels and reuse
 each loaded weight across several output pixels.
 
 Rules:
-- Edit only files under `Source/` and `Include/`. Edits elsewhere are rejected.
+- Edit only files under `Source/` and `Include/`. An edit in `cmake/` or `nsx/`
+  gets the candidate refused; the judge never sees any other edit.
 - No pragmas other than `#pragma GCC unroll N`, no unusual attributes, no
   touching debug or timer registers, no build-flag changes. The evaluator
   checks this.
@@ -59,13 +60,13 @@ Verdict fields, under `extras` in `judge eval` output:
 More rules, and results under `extras`:
 - A leg passes when its `score` is above 0.005 (about 0.5 % faster). `score` is the
   natural log of the weighted speedup. A correct change that gains less is `no_gain`.
-- A candidate that breaks a rule or fails to build never reaches the board. Then
-  `legs` is empty; read `check.findings` and `build` instead.
+- A candidate that breaks a rule in its source or fails to build never reaches the
+  board. Then `legs` is empty; read `check.findings` and `build` instead.
+- Each leg also checks the built code. If that breaks a rule, the leg is `rejected`
+  at stage `objects` after its board run; read its `findings`.
 - `code_size` gives the code bytes against the base, or an error.
 - These files are locked: `Include/arm_nnfunctions.h`, `Include/arm_nn_types.h`, `Include/arm_nnfunctions_flt.h`, `Include/arm_nn_types_flt.h`, `Source/NNSupportFunctions/arm_nntables.c`.
   So are the headers they include.
 - New headers go under `Include/Internal/`. File types other than
   .c, .h, .s and .S are refused.
-- Outside `Source/` and `Include/`, an edit in `cmake/` or `nsx/` gets the candidate
-  refused. The judge never sees any other edit.
 - Do not read `Tests/`.
