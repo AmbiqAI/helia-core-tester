@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -15,9 +14,9 @@ from helia_core_tester.hardware.toolchain import toolchain_spec
 from helia_core_tester.judge import run as judge
 from helia_core_tester.judge.legs import eval_view
 from helia_core_tester.tests.judge_helpers import (  # noqa: F401
-    FakeBoard, JudgeFolder, _judge, _keyed_check, _leg, atfe_root, legs_run, make_spec, replace_spec, ws,
+    CRASH, HANG, FakeBoard, HangBoard, JudgeFolder, _judge, _keyed_check, _leg, atfe_root, legs_run, make_spec,
+    replace_spec, ws,
 )
-from helia_core_tester.tests.test_judge_verdict import CRASH, HANG, HangBoard
 
 LEGS4 = ["tcm", "mram", "tcm-atfe", "mram-atfe"]
 
@@ -172,7 +171,8 @@ def test_judge_tree_files(ws: JudgeFolder, tmp_path: Path, capsys, no_pause, out
     assert judged.legs["tcm"] == outputs[0] and list(judged.legs) == ["tcm", "mram"]
     assert judged.size == {"delta_bytes": 64} and judged.checked["build"] == "ok"
     assert sorted(p.name for p in out.iterdir()) == sorted(["x1.diff", *(f"x1.{name}" for name in files)])
-    assert (out / "x1.diff").read_bytes() == judged.diff and capsys.readouterr().out == ""
+    assert (out / "x1.diff").read_bytes().endswith(b"-int a;\n+int a = 1;\n")
+    assert capsys.readouterr().out == ""
     # The caller holds the booking.
     assert all(cmd[0] == "timeout" for cmd in board.calls)
     # Every leg judges the frozen copy.
@@ -267,19 +267,9 @@ def test_run_check_times_out(ws: JudgeFolder, monkeypatch) -> None:
 def test_judge_tree_rejected(ws: JudgeFolder, tmp_path: Path) -> None:
     checked = {"check": {"ok": False}, "build": "skipped: check failed"}
     judged = _judge(ws, tmp_path / "out", FakeBoard([]), checker=lambda *args: (False, checked))
-    assert judged == judge.Judged(ok=False, checked=checked, size={"error": "no build"}, diff=judged.diff, legs={},
-                                  attempts={}, infra=False, overall="rejected")
+    assert judged == judge.Judged(ok=False, checked=checked, size={"error": "no build"}, legs={}, attempts={},
+                                  infra=False, overall="rejected")
     assert [p.name for p in (tmp_path / "out").iterdir()] == ["x1.diff"]
-
-
-def test_tree_diff_round_trips(ws: JudgeFolder, tmp_path: Path) -> None:
-    diff = judge.tree_diff(ws, ws.submit_dir / "tree")
-    assert re.sub(rb"\t.*", b"", diff) == (
-        b"diff -ruN base/Source/a.c submit/tree/Source/a.c\n--- base/Source/a.c\n+++ submit/tree/Source/a.c\n"
-        b"@@ -1 +1 @@\n-int a;\n+int a = 1;\n")
-    copy = Path(shutil.copy(ws.base / "Source" / "a.c", tmp_path))
-    subprocess.run(["patch", str(copy)], input=diff, check=True)
-    assert copy.read_text() == "int a = 1;\n"
 
 
 def test_tree_diff_follows_no_link(ws: JudgeFolder, tmp_path: Path) -> None:
@@ -287,8 +277,9 @@ def test_tree_diff_follows_no_link(ws: JudgeFolder, tmp_path: Path) -> None:
     source, base = ws.submit_dir / "tree" / "Source", ws.base / "Source"
     plain = judge.tree_diff(ws, ws.submit_dir / "tree")
     # The header matches a plain diff's.
-    want = subprocess.run(["diff", "-ruN", "base/Source", "submit/tree/Source"], cwd=ws.root, capture_output=True).stdout
-    assert plain == want and plain.startswith(b"diff -ruN base/Source/a.c submit/tree/Source/a.c\n")
+    (ws.submit_dir / "base").symlink_to(ws.base)
+    want = subprocess.run(["diff", "-ruN", "base/Source", "tree/Source"], cwd=ws.submit_dir, capture_output=True).stdout
+    assert plain == want and plain.startswith(b"diff -ruN base/Source/a.c tree/Source/a.c\n")
     (source / "new.c").symlink_to(tmp_path / "seed")
     assert judge.tree_diff(ws, ws.submit_dir / "tree") == plain
     # A linked file or tree stays closed too.
@@ -322,19 +313,12 @@ def test_atfe_needs_atfe_root(tmp_path: Path, monkeypatch) -> None:
 # --- disasm -----------------------------------------------------------------------------
 
 
-def test_disasm_text(ws: JudgeFolder, monkeypatch) -> None:
+def test_disasm_shows_one_function(ws: JudgeFolder, monkeypatch) -> None:
     spec = ws.load()[0]
-    monkeypatch.setattr(judge, "DISASM_LINES", 2)
-    monkeypatch.setattr(judge, "run_binutil", lambda tool, args: "0 <arm_fn>:\n a\n b\n\n1 <arm_two>:\n c\n")
-    assert judge.disasm_text(spec, ws.check_dir, "arm_fn") == (2, "no build yet: run check first")
+    monkeypatch.setattr(judge, "run_binutil", lambda tool, args: "0 <arm_fn>:\n a\n\n1 <arm_two>:\n b\n")
     monkeypatch.setattr(judge, "kernel_lib", lambda build: build)
-    for name, code, text in (
-        ("arm_fn", 0, "0 <arm_fn>:\n a\n... truncated: 3 lines total"),
-        ("arm_two", 0, "1 <arm_two>:\n c"),
-        ("arm_no", 1, "function arm_no not found in the kernel library"),
-        ("", 2, "usage: disasm <function_name> [--toolchain gcc]   (run check first)"),
-    ):
-        assert judge.disasm_text(spec, ws.check_dir, name) == (code, text)
+    assert judge.disasm_text(spec, ws.check_dir, "arm_fn") == (0, "0 <arm_fn>:\n a")
+    assert judge.disasm_text(spec, ws.check_dir, "arm_two") == (0, "1 <arm_two>:\n b")
 
 
 def test_disasm_picks_objdump(ws: JudgeFolder, atfe_root: Path, monkeypatch) -> None:

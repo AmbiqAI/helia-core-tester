@@ -38,6 +38,8 @@ CONV_ROWS = [
 TC_ROWS = [{"case_id": "a", "timed_symbol": "arm_transpose_conv_s16", "inner_symbol": "", "cycles_per_mac": "9.0"}]
 SOFTMAX_ROWS = [{"case_id": "a", "timed_symbol": "arm_softmax_s8", "inner_symbol": "", "cycles_per_mac": "",
                  "cycles_per_op": "780.0"}]
+CRASH = {"verdict": "error", "stage": "run", "reason": "hardware run exited 5"}
+HANG = subprocess.CompletedProcess([], judge.TIMED_OUT, stdout="")
 
 
 def fill_keys(base: dict, over: dict) -> dict:
@@ -84,7 +86,7 @@ def make_trees(root: Path) -> None:
 def ws(tmp_path: Path) -> JudgeFolder:
     w = JudgeFolder(tmp_path / "ws")
     make_trees(w.root)
-    w.save(make_spec(retries=1), {"base_commit": "b" * 40, "tester_commit": "c" * 40})
+    w.save(make_spec(retries=1), {"base_commit": "b" * 40})
     return w
 
 
@@ -120,6 +122,15 @@ class FakeBoard:
         out = self.outputs.pop(0)
         text = out if isinstance(out, str) else json.dumps(out)
         return subprocess.CompletedProcess(cmd, 0 if out else 1, stdout=text)
+
+
+class HangBoard(FakeBoard):
+    """Hands finished processes straight back."""
+
+    def __call__(self, cmd, **kwargs):
+        if isinstance(self.outputs[0], subprocess.CompletedProcess):
+            return self.outputs.pop(0)
+        return super().__call__(cmd, **kwargs)
 
 
 def _ok_check(ws, spec, base, candidate, area, deadline=None):

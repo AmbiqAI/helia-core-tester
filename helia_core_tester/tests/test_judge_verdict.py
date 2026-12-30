@@ -6,7 +6,6 @@ import dataclasses
 import itertools
 import json
 import math
-import subprocess
 from importlib import resources
 from pathlib import Path
 
@@ -20,7 +19,7 @@ from helia_core_tester.judge.legs import CASE_COLUMNS, INFRA_STAGES, ORDER, leg_
 from helia_core_tester.judge.spec import JudgeSpec, parse_spec
 from helia_core_tester.judge.verdict import REASON_CHARS, kernel_core, unjudged_core
 from helia_core_tester.tests.judge_helpers import (  # noqa: F401
-    FakeBoard, _judge, _keyed_check, _leg, atfe_root, replace_spec, ws,
+    CRASH, HANG, FakeBoard, HangBoard, _judge, _keyed_check, _leg, atfe_root, replace_spec, ws,
 )
 
 SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-verdict.schema.json").read_text())
@@ -41,7 +40,7 @@ def _spec(**over) -> JudgeSpec:
 
 def _judged(legs: dict, infra: bool = False, spec: JudgeSpec | None = None, **over) -> judge.Judged:
     overall = "error" if infra else merge_legs(legs, (spec or _spec()).leg_names)
-    return judge.Judged(**{"ok": True, "checked": {}, "size": SIZE, "diff": b"", "legs": legs,
+    return judge.Judged(**{"ok": True, "checked": {}, "size": SIZE, "legs": legs,
                            "attempts": dict.fromkeys(legs, 1), "infra": infra, "overall": overall, **over})
 
 
@@ -194,19 +193,6 @@ def test_unjudged_without_spec() -> None:
 
 
 # --- source, from real leg runs ---------------------------------------------------------
-
-
-CRASH = {"verdict": "error", "stage": "run", "reason": "hardware run exited 5"}
-HANG = subprocess.CompletedProcess([], judge.TIMED_OUT, stdout="")
-
-
-class HangBoard(FakeBoard):
-    """Hands finished processes straight back."""
-
-    def __call__(self, cmd, **kwargs):
-        if isinstance(self.outputs[0], subprocess.CompletedProcess):
-            return self.outputs.pop(0)
-        return super().__call__(cmd, **kwargs)
 
 
 @pytest.mark.parametrize("outputs, status, stage, source, statuses", [
