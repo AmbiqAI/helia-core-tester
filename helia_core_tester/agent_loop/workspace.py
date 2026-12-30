@@ -9,17 +9,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from helia_core_tester.judge.setup import InitError
 from helia_core_tester.judge.state import JudgeDirs, uv_tester, write_state
 
 from .config import Campaign, from_json
 
 STATE_FILE = "campaign.json"
-LIB_REL = Path("_nsx/nsx_cmsis_nn/nsx/libnsx_cmsis_nn.a")
 SECRET_BYTES = 32
-
-
-class InitError(RuntimeError):
-    """A step of init failed."""
 
 
 @dataclass(frozen=True)
@@ -125,14 +121,3 @@ def prepare_secrets(ws: Workspace, campaign: Campaign, facts: dict) -> tuple[Pat
     if not (hidden / "done").is_file():
         make_seed(seed)
     return hidden, seed
-
-
-def kernel_lib(build_dir: Path) -> Path:
-    """The built kernel library."""
-    path = build_dir / LIB_REL
-    if path.is_file():
-        return path
-    found = sorted(build_dir.glob("**/libnsx_cmsis_nn.a"), key=lambda p: p.stat().st_mtime)
-    if not found:
-        raise FileNotFoundError(f"no kernel library under {build_dir}")
-    return found[-1]

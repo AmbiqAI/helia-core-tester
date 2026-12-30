@@ -16,15 +16,15 @@ from jsonschema import Draft202012Validator
 from typer.testing import CliRunner
 
 from helia_core_tester import __version__
-from helia_core_tester.agent_loop import judge
-from helia_core_tester.agent_loop.legs import file_lock
-from helia_core_tester.agent_loop.workspace import LIB_REL
 from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.candidate_check import check_candidate
 from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import cli as judge_cli
+from helia_core_tester.judge import run as judge
 from helia_core_tester.judge import state as judge_state
+from helia_core_tester.judge.legs import file_lock
+from helia_core_tester.judge.run import LIB_REL
 from helia_core_tester.judge.spec import parse_spec
 from helia_core_tester.judge.state import JudgeState
 from helia_core_tester.tests.test_judge_setup import _git, own_cases

@@ -19,16 +19,6 @@ from typing import Any, Callable, Iterator, Optional
 import typer
 import yaml
 
-from helia_core_tester.agent_loop.judge import (
-    BOARD_FAILED, MIN_EVAL_S, TIMED_OUT, _budget, disasm_text, farm_command, judge_tree, leg_order, run_board,
-    run_check, run_legs, toolchain_drift,
-)
-from helia_core_tester.agent_loop.legs import LockBusy, file_lock
-from helia_core_tester.agent_loop.prompt import baseline_rows, render_brief
-from helia_core_tester.agent_loop.setup import (
-    OWNER_FILE, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree, tree_at,
-)
-from helia_core_tester.agent_loop.workspace import InitError
 from helia_core_tester.core.cpu_targets import normalize_cpu
 from helia_core_tester.core.path_layout import artifacts_root
 from helia_core_tester.generation.random_shapes import seed_commitment
@@ -43,6 +33,16 @@ from helia_core_tester.hardware.harness_lock import tester_state
 from helia_core_tester.hardware.score import EXIT_REFUSED
 from helia_core_tester.hardware.session_runner import normalize_suites, unbridged_families
 
+from .brief import baseline_rows, render_brief
+from .legs import LockBusy, file_lock
+from .run import (
+    BOARD_FAILED, MIN_EVAL_S, TIMED_OUT, _budget, disasm_text, farm_command, judge_tree, leg_order, run_board,
+    run_check, run_legs, toolchain_drift,
+)
+from .setup import (
+    OWNER_FILE, InitError, _git, _inside, check_secret_path, check_seed_path, read_seed, setup_judge, shallow_tree,
+    tree_at,
+)
 from .spec import NAME_RE, ConfigError, JudgeSpec, Leg, load_spec
 from .state import (
     CompilerChanged, JudgeState, StateError, _facts_ok, _is_hex, check_tester, clean_commit, load_ready, write_state,

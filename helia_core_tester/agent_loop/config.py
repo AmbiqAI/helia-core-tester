@@ -5,12 +5,11 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional
 
 from helia_core_tester.hardware.toolchain import DEFAULT_TOOLCHAIN
-# ConfigError and Leg are re-exported.
-from helia_core_tester.judge.spec import (  # noqa: F401
-    SPEC_KEYS, ConfigError, JudgeSpec, Leg, LegRuns, _at_least, _keys, _path, json_values, parse_spec, read_yaml,
+from helia_core_tester.judge.spec import (
+    SPEC_KEYS, ConfigError, JudgeSpec, LegRuns, _at_least, _keys, _path, json_values, parse_spec, read_yaml,
 )
 
 # Agent Bash cap 600 s, less margin.
@@ -67,9 +66,6 @@ class Campaign(LegRuns):
         """The judge's part of this campaign."""
         return JudgeSpec(**{key: getattr(self, key) for key in JudgeSpec.__dataclass_fields__})
 
-
-# What the shared judge helpers accept.
-AnySpec = Union[Campaign, JudgeSpec]
 
 # Copied as is when present.
 _PLAIN = ("evals", "model", "submit_deadline_s", "max_infra_errors", "size_evals")

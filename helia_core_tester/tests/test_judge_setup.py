@@ -18,9 +18,7 @@ from jsonschema import Draft202012Validator
 from typer.testing import CliRunner
 
 from helia_core_tester import __version__
-from helia_core_tester.agent_loop import setup
-from helia_core_tester.agent_loop.legs import file_lock
-from helia_core_tester.agent_loop.workspace import InitError
+from helia_core_tester.agent_loop.setup import pin_tester
 from helia_core_tester.cli import app
 from helia_core_tester.core.path_layout import generated_tests_dir
 from helia_core_tester.generation.random_shapes import hidden_root, hidden_secret, seed_commitment
@@ -28,10 +26,13 @@ from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.candidate_eval import RunSpec
 from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import cli as judge_cli
+from helia_core_tester.judge import setup
 from helia_core_tester.judge import state as judge_state
+from helia_core_tester.judge.legs import file_lock
+from helia_core_tester.judge.setup import InitError
 from helia_core_tester.judge.spec import parse_spec
 from helia_core_tester.judge.state import JudgeState, StateError, load_ready
-from helia_core_tester.tests.test_agent_loop import booked_steps
+from helia_core_tester.tests.judge_helpers import booked_steps
 from helia_core_tester.tests.test_judge_cli import SPEC
 
 SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-setup.schema.json").read_text())
@@ -361,7 +362,7 @@ def test_stopped_setup_returns_the_board(tmp_path: Path, monkeypatch, signum: in
         touch {up}; while :; do sleep 0.05; done""")
     code = ("import signal, sys; from pathlib import Path\n"
             "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
-            "from helia_core_tester.agent_loop import setup\n"
+            "from helia_core_tester.judge import setup\n"
             "from helia_core_tester.judge.state import JudgeState\n"
             "state = JudgeState(Path(sys.argv[1]))\n"
             "setup.make_baselines(state, state.load()[0], None, on_done=lambda path: print('done', path.name))\n")
@@ -1075,7 +1076,7 @@ def test_pin_tester_shares_check(monkeypatch) -> None:
     # A given commit does not skip it.
     for sha in (None, COMMIT):
         with pytest.raises(InitError, match=r"^Tester .* is dirty or unknown; commit it\.$"):
-            setup.pin_tester(SimpleNamespace(tester=Path("/none")), sha)
+            pin_tester(SimpleNamespace(tester=Path("/none")), sha)
 
 
 @pytest.mark.parametrize("change", ["edit", "remove", "add", "damage", "family"])

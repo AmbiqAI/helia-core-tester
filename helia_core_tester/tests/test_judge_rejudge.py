@@ -8,12 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from helia_core_tester.agent_loop import judge, setup
-from helia_core_tester.agent_loop.legs import file_lock
 from helia_core_tester.generation.random_shapes import seed_commitment
 from helia_core_tester.judge import cli as judge_cli
+from helia_core_tester.judge import run as judge
+from helia_core_tester.judge import setup
+from helia_core_tester.judge.legs import file_lock
 from helia_core_tester.judge.state import load_ready
-from helia_core_tester.tests.test_agent_loop import _leg
+from helia_core_tester.tests.judge_helpers import _leg
 from helia_core_tester.tests.test_judge_check import Desk
 from helia_core_tester.tests.test_judge_eval import BUSY, SHORT, Court
 from helia_core_tester.tests.test_judge_setup import (  # noqa: F401

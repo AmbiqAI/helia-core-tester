@@ -15,14 +15,15 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from helia_core_tester.agent_loop import judge
-from helia_core_tester.agent_loop.legs import HELD_LOCKS, file_lock
+from helia_core_tester.agent_loop.patch import apply_patch
 from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import cli as judge_cli
+from helia_core_tester.judge import run as judge
+from helia_core_tester.judge.legs import HELD_LOCKS, file_lock
 from helia_core_tester.judge.state import CompilerChanged, StateError
-from helia_core_tester.tests.test_agent_loop import FakeBoard, _leg
+from helia_core_tester.tests.judge_helpers import FakeBoard, _leg
 from helia_core_tester.tests.test_judge_check import Desk, _files, desk  # noqa: F401
 from helia_core_tester.tests.test_judge_setup import Bench, bench, fake_tools, wait_for  # noqa: F401
 from helia_core_tester.tests.test_judge_verdict import CODES, COMMIT, CRASH, HANG, HIDDEN, HangBoard, _outcome, _valid
@@ -243,7 +244,7 @@ def test_diff_hides_paths_and_links(court: Court, tmp_path: Path) -> None:
     copy = tmp_path / "copy"
     (copy / "Source").mkdir(parents=True)
     (copy / "Source" / "a.c").write_text("int a;\n")
-    judge.apply_patch(copy, diff)
+    apply_patch(copy, diff)
     assert (copy / "Source" / "a.c").read_text() == "int a = 1;\n"
 
 
@@ -668,8 +669,7 @@ def test_nohup_is_kept() -> None:
 def test_board_run_outlives_judge(tmp_path: Path, job: str) -> None:
     path = tmp_path / "lock"
     code = ("import sys; from pathlib import Path\n"
-            "from helia_core_tester.agent_loop import setup\n"
-            "from helia_core_tester.judge import cli\n"
+            "from helia_core_tester.judge import cli, setup\n"
             "with cli.file_lock(Path(sys.argv[1])):\n" + job)
     parent = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE, text=True)
     assert parent.stdout.readline() == "up\n"

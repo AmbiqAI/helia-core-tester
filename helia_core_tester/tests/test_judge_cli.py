@@ -9,15 +9,16 @@ from pathlib import Path
 import pytest
 import yaml
 
-from helia_core_tester.agent_loop import config, setup
+from helia_core_tester.agent_loop import config
 from helia_core_tester.agent_loop.workspace import Workspace
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.toolchain import ToolchainSpec
+from helia_core_tester.judge import setup
 from helia_core_tester.judge import spec as judge_spec
 from helia_core_tester.judge import state as judge_state
 from helia_core_tester.judge.spec import SPEC_KEYS, ConfigError, JudgeSpec, load_spec, parse_spec
 from helia_core_tester.judge.state import JudgeState, StateError, load_ready
-from helia_core_tester.tests.test_agent_loop import booked_steps
+from helia_core_tester.tests.judge_helpers import booked_steps
 
 EXAMPLES = sorted((repo_root() / "assets" / "campaigns").glob("*.example.yaml"))
 SPEC = {"name": "dw-s8", "board": "apollo330mP_evb", "target": {"op": "DepthwiseConv", "dtype": "S8"},
@@ -79,6 +80,13 @@ def test_spec_skips_agent_loop(module) -> None:
     code = f"import sys, {module.__name__}; print([m for m in sys.modules if 'agent_loop' in m])"
     done = subprocess.run([sys.executable, "-c", code], cwd=repo_root(), capture_output=True, text=True, check=True)
     assert done.stdout.strip() == "[]"
+
+
+def test_judge_never_imports_agent_loop() -> None:
+    sources = sorted(Path(judge_spec.__file__).parent.glob("*.py"))
+    assert len(sources) > 1
+    # Lazy and relative imports count too.
+    assert [p.name for p in sources if "agent_loop" in p.read_text(encoding="utf-8")] == []
 
 
 # --- state ------------------------------------------------------------------------------

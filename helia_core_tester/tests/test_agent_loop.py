@@ -1,39 +1,29 @@
 from __future__ import annotations
 
-import dataclasses
 import inspect
 import json
 import re
 import shlex
 import shutil
 import subprocess
-import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from helia_core_tester.agent_loop import agent, judge, ledger, loop
+from helia_core_tester.agent_loop import agent, ledger, loop
 from helia_core_tester.agent_loop.config import Campaign, ConfigError, from_json, parse_campaign
-from helia_core_tester.agent_loop.legs import CASE_COLUMNS, gate_leg, is_infra, leg_view, merge_legs
-from helia_core_tester.agent_loop.prompt import render_prompt, route_facts
+from helia_core_tester.agent_loop.patch import apply_patch, clean_patch
+from helia_core_tester.agent_loop.prompt import render_prompt
 from helia_core_tester.agent_loop.workspace import Workspace, claim_secrets
-from helia_core_tester.hardware.toolchain import toolchain_spec
-
-BASE = {
-    "name": "dw-s8", "board": "apollo330mP_evb", "target": {"op": "DepthwiseConv", "dtype": "S8"},
-    "kernels": {"repo": "nn", "ref": "v7.40.0"}, "secrets_dir": "/secret/dw",
-}
-
-
-def _campaign(**over) -> Campaign:
-    data = json.loads(json.dumps(BASE))
-    for key, value in over.items():
-        if key in ("op", "dtype", "case_ids"):
-            data["target"][key] = value
-        else:
-            data[key] = value
-    return parse_campaign(data, Path("/cfg"))
+from helia_core_tester.judge import run as judge
+from helia_core_tester.judge.legs import CASE_COLUMNS, leg_view
+from helia_core_tester.tests.judge_helpers import (  # noqa: F401
+    CONV_ROWS, DW_ROWS, SOFTMAX_ROWS, TC_ROWS, FakeBoard, _case, _judge, _keyed_check, _leg, _ok_check, atfe_root,
+    booked_steps,
+)
+from helia_core_tester.tests.loop_helpers import (  # noqa: F401
+    BASE, PATHS, START_DIFF, _campaign, _replace, _submit, _two_toolchains, ws,
+)
 
 
 # --- config -----------------------------------------------------------------------------
@@ -133,54 +123,6 @@ def test_ledger_counter_ignores_rows(tmp_path: Path) -> None:
     assert led.infra_streak() == 2
 
 
-@pytest.mark.parametrize("legs, wanted, overall", [
-    ({"tcm": {"verdict": "pass"}, "mram": {"verdict": "pass"}}, ("tcm", "mram"), "pass"),
-    ({"tcm": {"verdict": "pass"}, "mram": {"verdict": "fail"}}, ("tcm", "mram"), "fail"),
-    ({"tcm": {"verdict": "no_gain"}, "mram": {"verdict": "pass"}}, ("tcm", "mram"), "no_gain"),
-    ({"tcm": {"verdict": "rejected", "stage": "check"}}, ("tcm", "mram"), "rejected"),
-    ({"tcm": {"verdict": "pass"}}, ("tcm", "mram"), "error"),
-    ({"tcm": {"verdict": "weird"}}, ("tcm",), "error"),
-    ({"tcm": {"verdict": "no_gain"}, "mram": {"verdict": "skipped"}}, ("tcm", "mram"), "no_gain"),
-    ({"tcm": {"verdict": "pass"}, "mram": {"verdict": "skipped"}}, ("tcm", "mram"), "error"),
-])
-def test_merge_legs(legs, wanted, overall) -> None:
-    assert merge_legs(legs, wanted) == overall
-
-
-def test_is_infra() -> None:
-    assert is_infra(None)
-    assert not is_infra({"verdict": "error", "stage": "run"})
-    assert is_infra({"verdict": "refused", "stage": "tester"})
-    assert not is_infra({"verdict": "refused", "stage": "check"})
-    assert not is_infra({"verdict": "fail", "stage": "score"})
-
-
-def _case(cid: str, touched, cycles: int, speedup: float) -> dict:
-    return {"case_id": cid, "touched": touched, "baseline_cycles": int(cycles * speedup), "candidate_cycles": cycles,
-            "speedup": speedup, "band_pct": 1.0, "cycles_per_mac_candidate": 1.5}
-
-
-def test_leg_view_compact() -> None:
-    cases = [_case(f"t{i}", True, 100 * i, 1.1) for i in range(1, 13)]
-    cases += [_case("u1", False, 50, 0.97), _case("u2", False, 60, 1.02)]
-    hints = [{"case_id": c["case_id"], "diagnosis": "x"} for c in cases]
-    verdict = {"verdict": "pass", "stage": "score", "score": 0.1, "cases": cases, "hints": hints, "extra": "dropped",
-               "families": {"depthwise": {"cases": 12, "geomean_speedup": 1.1, "weight": 9}}}
-    view = leg_view(verdict, hints=True)
-    assert [row[0] for row in view["cases"]] == [f"t{i}" for i in range(1, 13)]
-    assert view["untouched_cases"] == {"count": 2, "speedup_min": 0.97, "speedup_max": 1.02}
-    assert [h["case_id"] for h in view["hints"]] == [f"t{i}" for i in range(12, 2, -1)]
-    assert "extra" not in view and view["families"] == {"depthwise": {
-        "cases": 12, "geomean_speedup": 1.1, "regression": None, "untouched_cases": None, "untouched_geomean": None}}
-    assert "hints" not in leg_view(verdict, hints=False)
-
-
-def test_leg_view_cycles_per_op() -> None:
-    case = {**_case("t1", True, 100, 1.1), "cycles_per_mac_candidate": None, "cycles_per_op_candidate": 7.5}
-    view = leg_view({"verdict": "pass", "stage": "score", "cases": [case]}, hints=False)
-    assert dict(zip(CASE_COLUMNS, view["cases"][0]))["cycles_per_unit"] == 7.5
-
-
 def test_ledger_keeps_tolerance_fraction() -> None:
     case = {**_case("t1", True, 100, 1.1), "tolerance_fraction": 0.42}
     verdict = {"verdict": "pass", "stage": "score", "score": 0.1, "cases": [case], "tolerance_fraction": 0.42}
@@ -192,46 +134,6 @@ def test_ledger_keeps_tolerance_fraction() -> None:
 
 
 # --- submit -----------------------------------------------------------------------------
-
-
-@pytest.fixture
-def ws(tmp_path: Path) -> Workspace:
-    w = Workspace(tmp_path / "ws")
-    for tree in ("base", "agent", "submit/tree"):
-        (w.root / tree / "Source").mkdir(parents=True)
-        (w.root / tree / "Source" / "a.c").write_text("int a;\n")
-    # The fake check skips staging.
-    (w.submit_dir / "tree" / "Source" / "a.c").write_text("int a = 1;\n")
-    camp = _campaign(evals=2, retries=1, max_infra_errors=3, secrets_dir=str(tmp_path / "secret"))
-    w.save(camp, {"base_commit": "b" * 40, "tester_commit": "c" * 40})
-    return w
-
-
-class FakeBoard:
-    """Answers each leg call from a script."""
-
-    def __init__(self, outputs: list) -> None:
-        self.outputs, self.calls = list(outputs), []
-
-    def __call__(self, cmd, **kwargs):
-        self.calls.append(cmd)
-        out = self.outputs.pop(0)
-        text = out if isinstance(out, str) else json.dumps(out)
-        return subprocess.CompletedProcess(cmd, 0 if out else 1, stdout=text)
-
-
-def _ok_check(ws, campaign, base, candidate, area, deadline=None):
-    return True, {"check": {"ok": True}, "build": "ok", "code_size": {"delta_bytes": 64}}
-
-
-def _leg(verdict: str, stage: str = "score") -> dict:
-    return {"verdict": verdict, "stage": stage, "score": 0.01, "cases": [_case("c1", True, 90, 1.1)],
-            "families": {"depthwise": {"geomean_speedup": 1.1}}}
-
-
-def _submit(ws: Workspace, board: FakeBoard, capsys, checker=_ok_check) -> tuple[int, dict]:
-    rc = loop.submit(ws, runner=board, checker=checker)
-    return rc, json.loads(capsys.readouterr().out)
 
 
 def test_submit_command_and_diff(ws, capsys, monkeypatch) -> None:
@@ -326,93 +228,6 @@ def test_charged_error_survives_busy_retry(ws: Workspace, capsys, monkeypatch) -
     assert ledger.Ledger(ws.ledger).rows()[0]["charged"]
 
 
-@pytest.mark.parametrize("booked, fits", [(False, 100), (True, 90)])
-@pytest.mark.parametrize("spare", [-1, 0])
-def test_retry_needs_room(ws: Workspace, tmp_path: Path, monkeypatch, booked: bool, fits: int, spare: int) -> None:
-    clock = [0.0]
-
-    def sleep(seconds: float) -> None:
-        clock[0] += seconds
-
-    monkeypatch.setattr(judge, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
-    board = FakeBoard(["", _leg("pass")])
-    verdict, tries = judge.run_leg(ws, ws.load()[0], ws.agent, "x1", "tcm", tmp_path, fits + spare, board, booked)
-    # The pause, a lock wait, an eval.
-    if spare < 0:
-        assert (verdict, tries, clock[0], len(board.calls)) == (judge.BOARD_FAILED, 1, 0, 1)
-    else:
-        assert (verdict["verdict"], tries, clock[0], len(board.calls)) == ("pass", 2, 30, 2)
-        assert board.calls[1][board.calls[1].index("timeout") + 1] == "60"
-
-
-@pytest.mark.parametrize("booked, least", [(False, 70), (True, 60)])
-def test_no_room_runs_nothing(ws: Workspace, tmp_path: Path, monkeypatch, booked: bool, least: int) -> None:
-    monkeypatch.setattr(judge, "time", SimpleNamespace(monotonic=lambda: 0.0))
-    board = FakeBoard([])
-    got = judge.run_leg(ws, ws.load()[0], ws.agent, "x1", "tcm", tmp_path, least - 1, board, booked)
-    assert got == (judge.BOARD_FAILED, 0) and board.calls == []
-
-
-def test_run_bounded_kills_on_deadline() -> None:
-    import time
-
-    start = time.monotonic()
-    with pytest.raises(judge.OutOfTime):
-        judge.run_bounded(["sh", "-c", "sleep 30 & sleep 30"], time.monotonic() + 0.5)
-    assert time.monotonic() - start < 5
-    assert judge.run_bounded(["sh", "-c", "echo hi"], time.monotonic() + 5).stdout == "hi\n"
-    assert judge.run_bounded(["pwd"], time.monotonic() + 5, cwd=Path("/")).stdout == "/\n"
-
-
-def test_dead_parent_keeps_the_lock(tmp_path: Path) -> None:
-    import signal
-    import sys
-    import time
-
-    path = tmp_path / "lock"
-    code = ("import sys, time; from pathlib import Path\n"
-            "from helia_core_tester.agent_loop import judge\n"
-            "with judge.file_lock(Path(sys.argv[1])) as lock:\n"
-            "    judge.run_bounded(['sh', '-c', 'echo up; sleep 2'], time.monotonic() + 30, stdout=sys.stdout, lock=lock)\n")
-    parent = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE, text=True)
-    assert parent.stdout.readline() == "up\n"
-    parent.send_signal(signal.SIGKILL)
-    parent.wait()
-    with pytest.raises(judge.LockBusy), judge.file_lock(path, time.monotonic()):
-        pass
-    # Free once the orphan ends.
-    with judge.file_lock(path, time.monotonic() + 20):
-        pass
-
-
-def test_run_bounded_kills_when_interrupted(tmp_path: Path, monkeypatch) -> None:
-    import time
-
-    real, calls = subprocess.Popen.communicate, []
-
-    def interrupted(self, *args, **kwargs):
-        calls.append(self)
-        if len(calls) == 1:
-            raise KeyboardInterrupt
-        return real(self, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        judge.run_bounded(["sleep", "30"], time.monotonic() + 20)
-    assert calls[0].returncode == -9
-
-
-def test_run_check_times_out(ws: Workspace, monkeypatch) -> None:
-    campaign, _ = ws.load()
-
-    def slow(*args, **kwargs):
-        raise judge.OutOfTime
-
-    monkeypatch.setattr(judge, "_check_steps", slow)
-    ok, out = judge.run_check(ws, campaign, "b" * 40, ws.agent, ws.check_dir, deadline=0.0)
-    assert not ok and "timed out" in out["check"]["error"]
-
-
 def test_submit_respects_deadline(ws: Workspace, capsys, monkeypatch) -> None:
     campaign, facts = ws.load()
     ws.save(Campaign(**{**campaign.__dict__, "submit_deadline_s": 120, "eval_timeout_s": 300}), facts)
@@ -465,13 +280,6 @@ def test_submit_stops_after_infra_streak(ws: Workspace, capsys) -> None:
     assert rc == 5 and "Stop" in view["note"]
 
 
-def _judge(ws: Workspace, out: Path, board: FakeBoard, checker=_ok_check) -> judge.Judged:
-    campaign, facts = ws.load()
-    out.mkdir()
-    return judge.judge_tree(ws, campaign, facts, ws.agent, ws.submit_dir, "x1", out, time.monotonic() + 500, board,
-                            checker)
-
-
 @pytest.mark.parametrize("outputs, overall, infra, files", [
     ([_leg("pass"), _leg("no_gain")], "no_gain", False, ["mram.1.json", "mram.err", "tcm.1.json", "tcm.err"]),
     ([_leg("fail")], "fail", False, ["tcm.1.json", "tcm.err"]),
@@ -499,18 +307,6 @@ def test_judge_tree_matches_submit(ws: Workspace, tmp_path: Path, capsys, monkey
     same = ledger.ledger_row("001", judged.overall, judged.legs, charged=not infra, infra=infra, size=judged.size,
                              diff=judged.diff, attempts=judged.attempts, runs=ws.load()[0].runs)
     assert {**row, "time": ""} == {**same, "time": ""}
-
-
-def test_judge_tree_rejected(ws: Workspace, tmp_path: Path) -> None:
-    checked = {"check": {"ok": False}, "build": "skipped: check failed"}
-    judged = _judge(ws, tmp_path / "out", FakeBoard([]), checker=lambda *args: (False, checked))
-    assert judged == judge.Judged(ok=False, checked=checked, size={"error": "no build"}, diff=judged.diff, legs={},
-                                  attempts={}, infra=False, overall="rejected")
-    assert [p.name for p in (tmp_path / "out").iterdir()] == ["x1.diff"]
-
-
-def test_judge_skips_the_ledger() -> None:
-    assert "ledger" not in inspect.getsource(judge)
 
 
 @pytest.mark.parametrize("ok, checked, code, text", [
@@ -557,7 +353,7 @@ def test_apply_patch_any_prefix(tmp_path: Path, old: str, new: str) -> None:
             f"--- {old}/Include/b.h\t1970-01-01 00:00:00 +0000\n"
             f"+++ {new}/Include/b.h\t2026-10-07 20:23:32 -0400\n"
             "@@ -0,0 +1 @@\n+int b;\n")
-    judge.apply_patch(tree, diff.encode())
+    apply_patch(tree, diff.encode())
     assert (tree / "Source" / "Conv" / "a.c").read_text() == "one\nthree\n"
     assert (tree / "Include" / "b.h").read_text() == "int b;\n"
 
@@ -565,7 +361,7 @@ def test_apply_patch_any_prefix(tmp_path: Path, old: str, new: str) -> None:
 def test_apply_patch_new_file_from_dev_null(tmp_path: Path) -> None:
     tree = _patch_tree(tmp_path)
     diff = b"diff --git a/Source/n.c b/Source/n.c\n--- /dev/null\n+++ b/Source/n.c\n@@ -0,0 +1 @@\n+int n;\n"
-    judge.apply_patch(tree, diff)
+    apply_patch(tree, diff)
     assert (tree / "Source" / "n.c").read_text() == "int n;\n"
 
 
@@ -577,7 +373,7 @@ def test_apply_patch_checks_every_header(tmp_path: Path) -> None:
     diff = (b"--- base/Source/Conv/a.c\n+++ agent/Source/Conv/a.c\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n"
             b"--- a/nsx/x.txt\n+++ b/nsx/x.txt\n@@ -1 +1 @@\n-a\n+evil\n")
     with pytest.raises(ValueError, match="outside Source/Include"):
-        judge.apply_patch(tree, diff)
+        apply_patch(tree, diff)
     assert (tree / "nsx" / "x.txt").read_text() == "a\n" and "three" not in (tree / "Source" / "Conv" / "a.c").read_text()
 
 
@@ -590,19 +386,19 @@ def test_apply_patch_checks_every_header(tmp_path: Path) -> None:
 ])
 def test_clean_patch_rejects(diff: bytes, message: str) -> None:
     with pytest.raises(ValueError, match=message):
-        judge.clean_patch(diff)
+        clean_patch(diff)
 
 
 def test_clean_patch_keeps_no_newline_marker() -> None:
     diff = (b"--- base/Source/a.c\n+++ agent/Source/a.c\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n"
             b"+b\n\\ No newline at end of file\n")
-    assert judge.clean_patch(diff).count(b"\\ No newline") == 2
+    assert clean_patch(diff).count(b"\\ No newline") == 2
 
 
 def test_apply_patch_refuses_other_trees(tmp_path: Path) -> None:
     diff = b"--- base/nsx/x.txt\n+++ agent/nsx/x.txt\n@@ -0,0 +1 @@\n+x\n"
     with pytest.raises(ValueError, match="outside Source/Include"):
-        judge.apply_patch(_patch_tree(tmp_path), diff)
+        apply_patch(_patch_tree(tmp_path), diff)
 
 
 def test_tree_diff_round_trips(ws: Workspace, tmp_path: Path) -> None:
@@ -610,33 +406,14 @@ def test_tree_diff_round_trips(ws: Workspace, tmp_path: Path) -> None:
     copy = tmp_path / "copy"
     (copy / "Source").mkdir(parents=True)
     (copy / "Source" / "a.c").write_text("int a;\n")
-    judge.apply_patch(copy, diff)
+    apply_patch(copy, diff)
     assert (copy / "Source" / "a.c").read_text() == "int a = 1;\n"
-
-
-def test_tree_diff_follows_no_link(ws: Workspace, tmp_path: Path) -> None:
-    (tmp_path / "seed").write_text("s3cret\n")
-    source, base = ws.submit_dir / "tree" / "Source", ws.base / "Source"
-    plain = judge.tree_diff(ws, ws.submit_dir / "tree")
-    # The header matches a plain diff's.
-    want = subprocess.run(["diff", "-ruN", "base/Source", "submit/tree/Source"], cwd=ws.root, capture_output=True).stdout
-    assert plain == want and plain.startswith(b"diff -ruN base/Source/a.c submit/tree/Source/a.c\n")
-    (source / "new.c").symlink_to(tmp_path / "seed")
-    assert judge.tree_diff(ws, ws.submit_dir / "tree") == plain
-    # A linked file or tree stays closed too.
-    (base / "b.c").write_text("int b;\n")
-    (source / "b.c").symlink_to(tmp_path / "seed")
-    diff = judge.tree_diff(ws, ws.submit_dir / "tree")
-    assert b"s3cret" not in diff and plain in diff
-    shutil.rmtree(source)
-    source.symlink_to(tmp_path)
-    assert b"s3cret" not in judge.tree_diff(ws, ws.submit_dir / "tree")
 
 
 def test_disasm_prints_exact_text(ws: Workspace, monkeypatch, capsys) -> None:
     monkeypatch.setattr(judge, "DISASM_LINES", 2)
     monkeypatch.setattr(judge, "run_binutil", lambda tool, args: "0 <arm_fn>:\n a\n b\n\n1 <arm_two>:\n c\n")
-    assert judge.disasm(ws, "arm_fn") == 2 and capsys.readouterr().out == "no build yet: run check first\n"
+    assert loop.disasm(ws, "arm_fn") == 2 and capsys.readouterr().out == "no build yet: run check first\n"
     monkeypatch.setattr(judge, "kernel_lib", lambda build: build)
     for name, code, text in (
         ("arm_fn", 0, "0 <arm_fn>:\n a\n... truncated: 3 lines total\n"),
@@ -644,12 +421,7 @@ def test_disasm_prints_exact_text(ws: Workspace, monkeypatch, capsys) -> None:
         ("arm_no", 1, "function arm_no not found in the kernel library\n"),
         ("", 2, "usage: disasm <function_name> [--toolchain gcc]   (run check first)\n"),
     ):
-        assert judge.disasm(ws, name) == code and capsys.readouterr().out == text
-
-
-def test_size_delta() -> None:
-    out = judge.size_delta({"a.o": 100, "b.o": 50}, {"a.o": 120, "b.o": 50, "c.o": 8})
-    assert out == {"kernel_text_bytes": [150, 178], "delta_bytes": 28, "changed_objects": {"a.o": [100, 120], "c.o": [0, 8]}}
+        assert loop.disasm(ws, name) == code and capsys.readouterr().out == text
 
 
 # --- settings and wrappers --------------------------------------------------------------
@@ -682,41 +454,6 @@ def test_wrappers_are_exact(ws: Workspace) -> None:
 
 
 # --- prompt -----------------------------------------------------------------------------
-
-DW_ROWS = [
-    {"case_id": "dw1", "timed_symbol": "arm_depthwise_conv_wrapper_s8", "inner_symbol": "arm_depthwise_conv_s8_opt",
-     "cycles_per_mac": "3.5", "hidden": "false"},
-    {"case_id": "dw2", "timed_symbol": "arm_depthwise_conv_wrapper_s8", "inner_symbol": "arm_depthwise_conv_s8_opt",
-     "cycles_per_mac": "2.5", "hidden": "false"},
-    {"case_id": "dw3", "timed_symbol": "arm_depthwise_conv_s8_opt_3x3", "inner_symbol": "", "cycles_per_mac": "2.1",
-     "hidden": "false"},
-    {"case_id": "h0123", "timed_symbol": "arm_depthwise_conv_wrapper_s8", "inner_symbol": "secret_route",
-     "cycles_per_mac": "9.9", "hidden": "true"},
-]
-CONV_ROWS = [
-    {"case_id": "c1", "timed_symbol": "arm_convolve_wrapper_s8", "inner_symbol": "arm_convolve_1x1_s8_fast",
-     "cycles_per_mac": "0.6", "hidden": "false"},
-    {"case_id": "c2", "timed_symbol": "arm_convolve_wrapper_s8", "inner_symbol": "arm_convolve_s8",
-     "cycles_per_mac": "0.9", "hidden": "false"},
-]
-PATHS = {"submit": Path("/w/bin/submit"), "check": Path("/w/bin/check"), "disasm": Path("/w/bin/disasm"),
-         "results": Path("/w/agent-results")}
-
-
-START_DIFF = b"--- base/Source/a.c\n+++ agent/Source/ConvolutionFunctions/arm_convolve_s8.c\n@@ -1 +1 @@\n-a\n+b\n"
-TC_ROWS = [{"case_id": "a", "timed_symbol": "arm_transpose_conv_s16", "inner_symbol": "", "cycles_per_mac": "9.0"}]
-SOFTMAX_ROWS = [{"case_id": "a", "timed_symbol": "arm_softmax_s8", "inner_symbol": "", "cycles_per_mac": "",
-                 "cycles_per_op": "780.0"}]
-
-
-def test_route_facts_skip_hidden() -> None:
-    facts = route_facts(DW_ROWS, "cortex-m55")
-    assert [(f["timed"], f["inner"], f["cases"], f["median"], f["best"]) for f in facts] == [
-        ("arm_depthwise_conv_wrapper_s8", "arm_depthwise_conv_s8_opt", 2, 3.0, 2.5),
-        ("arm_depthwise_conv_s8_opt_3x3", "", 1, 2.1, 2.1),
-    ]
-    assert facts[0]["ceiling"] == 0.5
-
 
 def test_prompt_depthwise() -> None:
     text = render_prompt(_campaign(), DW_ROWS, PATHS)
@@ -837,21 +574,6 @@ def test_commands_need_finished_init(ws: Workspace) -> None:
 # --- init helpers -----------------------------------------------------------------------
 
 
-def test_shallow_tree_rebuilds_partial(tmp_path: Path) -> None:
-    from helia_core_tester.agent_loop import setup
-    from helia_core_tester.tests.test_harness_lock import _git as git, _repo
-
-    repo = _repo(tmp_path / "nn", {"Source/a.c": "int a;\n"})
-    sha = git(repo, "rev-parse", "HEAD").strip()
-    dest = tmp_path / "agent"
-    dest.mkdir()
-    (dest / "junk").write_text("half done")
-    setup.shallow_tree(repo, sha, dest, tag=True)
-    assert setup.tree_at(dest, sha, tag=True) and not (dest / "junk").exists()
-    (dest / "Source" / "a.c").write_text("edited\n")
-    assert not setup.tree_at(dest, sha, tag=True)
-
-
 def test_unreadable_start_patch(tmp_path: Path, monkeypatch) -> None:
     from helia_core_tester.agent_loop import setup
 
@@ -886,24 +608,15 @@ def test_rerun_init_clears_ready(tmp_path: Path, monkeypatch) -> None:
 def _stub_init_steps(monkeypatch) -> None:
     """Every judge setup step, as a no-op."""
     from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup as judge_setup
 
     monkeypatch.setattr(setup, "check_paths", lambda ws, c: None)
     monkeypatch.setattr(setup, "pin_tester", lambda ws, sha: "c" * 40)
     monkeypatch.setattr(setup, "_git", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(setup, "shallow_tree", lambda repo, sha, dest, tag=False: dest.mkdir(exist_ok=True))
     for step in ("make_hidden", "make_baselines", "make_size_ref"):
-        monkeypatch.setattr(setup, step, lambda *a, **k: None)
-    monkeypatch.setattr(setup, "recorded_toolchain", lambda out: None)
-
-
-def booked_steps(cmd: list[str]) -> list[tuple[list[str], Path]]:
-    """Each command one booking runs, and its log."""
-    assert cmd[0] == "farm-agent" and cmd[-5:-1] == ["timeout", "86400", "sh", "-c"]
-    trap, _, script = cmd[-1].partition("; ")
-    assert trap == "trap 'exit 143' TERM HUP INT" and "farm-agent" not in script
-    steps = [shlex.split(step) for step in script.split(" && ")]
-    assert all(words[-3] == ">" and words[-1] == "2>&1" for words in steps)
-    return [(words[:-3], Path(words[-2])) for words in steps]
+        monkeypatch.setattr(judge_setup, step, lambda *a, **k: None)
+    monkeypatch.setattr(judge_setup, "recorded_toolchain", lambda out: None)
 
 
 def _init_cli(tmp_path: Path, **campaign):
@@ -920,12 +633,13 @@ def _init_cli(tmp_path: Path, **campaign):
 
 def test_setup_writes_no_agent_files(tmp_path: Path, monkeypatch) -> None:
     from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge.setup import setup_judge
 
     _stub_init_steps(monkeypatch)
     ws, lines = Workspace(tmp_path / "ws"), []
     camp = _campaign(secrets_dir=str(tmp_path / "s"))
     facts = setup.prepare_workspace(ws, camp, echo=lines.append)
-    setup.setup_judge(ws, camp, facts, tmp_path / "h", tmp_path / "seed", echo=lines.append)
+    setup_judge(ws, camp, facts, tmp_path / "h", tmp_path / "seed", echo=lines.append)
     # The last step ran.
     assert lines[-1] == "Building the gcc size reference..." and facts["toolchains"] == {"gcc": None}
     assert not any(p.exists() for p in (ws.prompt, ws.settings, ws.bin, ws.results, ws.ledger))
@@ -934,6 +648,7 @@ def test_setup_writes_no_agent_files(tmp_path: Path, monkeypatch) -> None:
 
 def test_init_saves_ready_last(tmp_path: Path, monkeypatch) -> None:
     from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup as judge_setup
 
     calls = []
     facts = {"tester_commit": "c" * 40, "base_commit": "b" * 40}
@@ -950,7 +665,7 @@ def test_init_saves_ready_last(tmp_path: Path, monkeypatch) -> None:
         save(self, campaign, saved)
 
     monkeypatch.setattr(setup, "prepare_workspace", fake_prepare)
-    monkeypatch.setattr(setup, "setup_judge", lambda *a, **k: calls.append("setup_judge"))
+    monkeypatch.setattr(judge_setup, "setup_judge", lambda *a, **k: calls.append("setup_judge"))
     monkeypatch.setattr(agent, "write_agent_files", lambda ws, c, diff: calls.append(("write_agent_files", diff)))
     monkeypatch.setattr(Workspace, "save", spy_save)
     patch = tmp_path / "start.diff"
@@ -993,57 +708,9 @@ def test_selftest_probes_are_unique(ws: Workspace) -> None:
     assert not set(writes) & {p["arg"] for p in second}
 
 
-def test_hidden_set_targets_campaign_op(tmp_path: Path, monkeypatch) -> None:
-    from helia_core_tester.agent_loop import setup
-
-    camp = _campaign(op="DepthwiseConv")
-    ws = Workspace(tmp_path / "ws")
-    hidden, seed = tmp_path / "h", tmp_path / "seed"
-    # The shortest seed allowed.
-    seed.write_text("5e" * 8)
-    calls = []
-    monkeypatch.setattr(setup, "resolve_board", lambda _: type("B", (), {"cpu": "cortex-m55"}))
-
-    def fake_run(cmd, log, env=None, **_):
-        calls.append((cmd, env))
-        hidden.mkdir(parents=True)
-
-    monkeypatch.setattr(setup, "_run", fake_run)
-    setup.make_hidden(ws, camp, hidden, seed)
-    cmd, env = calls[0]
-    assert cmd[cmd.index("--op") + 1] == "DepthwiseConv" and cmd[cmd.index("--dtype") + 1] == "S8"
-    # The symbol probe reads the base tree.
-    assert env == {"CMSIS_NN_ROOT": str(ws.base)}
-    assert cmd[cmd.index("--hidden-dir") + 1] == str(hidden)
-    # The seed travels by path only.
-    assert cmd[cmd.index("--hidden-seed-file") + 1] == str(seed) and "5e" * 8 not in " ".join(cmd)
-    assert (hidden / "done").is_file() and hidden.stat().st_mode & 0o777 == 0o700
-
-
-@pytest.mark.parametrize("text", [None, b"", b"x" * 15 + b"\n", b"\xff" * 64])
-def test_hidden_set_needs_seed(tmp_path: Path, monkeypatch, text: bytes | None) -> None:
-    from helia_core_tester.agent_loop import setup
-
-    ws, hidden, seed = Workspace(tmp_path / "ws"), tmp_path / "h", tmp_path / "seed"
-    if text is not None:
-        seed.write_bytes(text)
-    hidden.mkdir()
-    (hidden / "partial").write_text("")
-    calls = []
-    monkeypatch.setattr(setup, "_run", lambda *a, **k: calls.append(a))
-    with pytest.raises(setup.InitError, match="Seed file missing or short"):
-        setup.make_hidden(ws, _campaign(), hidden, seed)
-    # Refused before the wipe.
-    assert not calls and (hidden / "partial").is_file()
-    # A finished set needs no seed.
-    (hidden / "done").write_text("")
-    setup.make_hidden(ws, _campaign(), hidden, seed)
-    assert not calls
-
-
 @pytest.mark.parametrize("given", [True, False])
 def test_setup_judge_uses_given_paths(tmp_path: Path, monkeypatch, given: bool) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     make_baselines, sets, cmds = setup.make_baselines, [], []
     _stub_init_steps(monkeypatch)
@@ -1067,30 +734,8 @@ def test_setup_judge_uses_given_paths(tmp_path: Path, monkeypatch, given: bool) 
         setup.setup_judge(ws, camp, {}, *((None, None) if given else (tmp_path / "h", None)), echo=lambda _: None)
 
 
-@pytest.mark.parametrize("hidden, seed", [("ws", "seed"), ("ws/tester", "seed"), (".", "seed"), ("nn/src", "seed"),
-                                          ("h", "h/seed"), ("link/tester", "seed"), ("h", "h/linked")])
-@pytest.mark.parametrize("root", ["ws", "link"])
-def test_hidden_wipe_is_guarded(tmp_path: Path, monkeypatch, root: str, hidden: str, seed: str) -> None:
-    from helia_core_tester.agent_loop import setup
-
-    ws, camp = Workspace(tmp_path / root), _campaign(kernels={"repo": str(tmp_path / "nn"), "ref": "v7.40.0"})
-    (tmp_path / "ws").mkdir()
-    (tmp_path / "link").symlink_to(tmp_path / "ws")
-    folder, seed_file = tmp_path / hidden, tmp_path / seed
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "keep").write_text("")
-    if seed == "h/linked":
-        seed_file.symlink_to(tmp_path / "real")
-    seed_file.write_text("5e" * 32)
-    calls = []
-    monkeypatch.setattr(setup, "_run", lambda *a, **k: calls.append(a))
-    with pytest.raises(ConfigError, match="must sit outside"):
-        setup.make_hidden(ws, camp, folder, seed_file)
-    assert not calls and (folder / "keep").is_file() and seed_file.is_file()
-
-
 def test_secrets_dir_needs_ownership(tmp_path: Path) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     secrets_dir = tmp_path / "s"
     (secrets_dir / "hidden").mkdir(parents=True)
@@ -1115,7 +760,7 @@ def test_secrets_dir_needs_ownership(tmp_path: Path) -> None:
 
 
 def test_init_owns_the_seed(tmp_path: Path, monkeypatch) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     _stub_init_steps(monkeypatch)
     monkeypatch.setattr(agent, "write_agent_files", lambda *a: None)
@@ -1151,7 +796,7 @@ def test_init_refuses_foreign_secrets(tmp_path: Path, monkeypatch) -> None:
 
 @pytest.mark.parametrize("shapes", [0, 4])
 def test_hidden_flag_follows_shapes(tmp_path: Path, monkeypatch, shapes: int) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     make_baselines, cmds = setup.make_baselines, []
     _stub_init_steps(monkeypatch)
@@ -1171,17 +816,6 @@ def test_hidden_flag_follows_shapes(tmp_path: Path, monkeypatch, shapes: int) ->
 # --- toolchains -------------------------------------------------------------------------
 
 
-@pytest.fixture
-def atfe_root(tmp_path: Path, monkeypatch) -> Path:
-    """A fake ATFE_ROOT with bin/clang."""
-    clang = tmp_path / "atfe" / "bin" / "clang"
-    clang.parent.mkdir(parents=True)
-    clang.write_text("#!/bin/sh\necho 22.1.0\n")
-    clang.chmod(0o755)
-    monkeypatch.setenv("ATFE_ROOT", str(clang.parent.parent))
-    return clang.parent.parent
-
-
 def test_toolchains_default_keeps_gcc_files() -> None:
     c = _campaign()
     # Saved as before toolchains existed.
@@ -1194,19 +828,6 @@ def test_saved_campaign_keeps_gcc(ws: Workspace) -> None:
     ws.save(_campaign(), {"toolchains": {"gcc": None}})
     saved = json.loads(ws.state.read_text())
     assert "toolchains" not in saved["campaign"] and saved["toolchains"] == {"gcc": None}
-
-
-def test_atfe_needs_atfe_root(tmp_path: Path, monkeypatch) -> None:
-    clang = tmp_path / "clang"
-    clang.write_text("#!/bin/sh\necho 18.0.0\n")
-    clang.chmod(0o755)
-    monkeypatch.delenv("ATFE_ROOT", raising=False)
-    monkeypatch.setenv("PATH", str(tmp_path))
-    spec = toolchain_spec("atfe")
-    # PATH clang is not ATfE.
-    assert spec.installed() is None
-    with pytest.raises(FileNotFoundError, match="ATFE_ROOT"):
-        spec.objdump()
 
 
 def test_toolchains_expand_legs(atfe_root: Path) -> None:
@@ -1232,24 +853,6 @@ def test_toolchains_rejects(value, message, monkeypatch) -> None:
         _campaign(toolchains=value)
 
 
-def test_size_ref_per_toolchain(ws: Workspace, atfe_root: Path, monkeypatch) -> None:
-    from helia_core_tester.agent_loop import setup
-
-    camp = _campaign(toolchains=["gcc", "atfe"])
-    cmds = []
-    monkeypatch.setattr(setup, "_run", lambda cmd, log, cwd=None: cmds.append((cmd, log)))
-    monkeypatch.setattr(setup, "kernel_lib", lambda build: build)
-    monkeypatch.setattr(setup, "object_sizes", lambda lib: {lib.name: 1})
-    for toolchain in camp.toolchains:
-        setup.make_size_ref(ws, camp, toolchain)
-    # gcc gets no flag: older testers lack it.
-    assert ["--toolchain" in c for c, _ in cmds] == [False, True] and cmds[1][0][-3] == "atfe"
-    assert [Path(c[c.index("--build-dir") + 1]).name for c, _ in cmds] == ["size-ref-build", "size-ref-build-atfe"]
-    assert [log.name for _, log in cmds] == ["size-ref.log", "size-ref-atfe.log"]
-    assert json.loads(ws.size_ref_of("atfe").read_text()) == {"size-ref-build-atfe": 1}
-    assert ws.size_ref_of("gcc") == ws.size_ref
-
-
 def test_disasm_picks_objdump(ws: Workspace, atfe_root: Path, monkeypatch, capsys) -> None:
     _two_toolchains(ws)
     seen = []
@@ -1260,10 +863,10 @@ def test_disasm_picks_objdump(ws: Workspace, atfe_root: Path, monkeypatch, capsy
 
     monkeypatch.setattr(judge, "run_binutil", objdump)
     monkeypatch.setattr(judge, "kernel_lib", lambda build: build / "lib.a")
-    assert judge.disasm(ws, "arm_fn") == 0 and judge.disasm(ws, "arm_fn", "atfe") == 0
+    assert loop.disasm(ws, "arm_fn") == 0 and loop.disasm(ws, "arm_fn", "atfe") == 0
     assert seen == [("arm-none-eabi-objdump", "build"), (str(atfe_root / "bin" / "llvm-objdump"), "build-atfe")]
     assert "bx lr" in capsys.readouterr().out
-    assert judge.disasm(ws, "arm_fn", "icc") == 2 and "gcc|atfe" in capsys.readouterr().out
+    assert loop.disasm(ws, "arm_fn", "icc") == 2 and "gcc|atfe" in capsys.readouterr().out
 
 
 def test_disasm_wrapper_args(ws: Workspace, tmp_path: Path) -> None:
@@ -1284,20 +887,6 @@ def test_disasm_wrapper_args(ws: Workspace, tmp_path: Path) -> None:
 
 
 LEGS4 = ("tcm", "mram", "tcm-atfe", "mram-atfe")
-
-
-def _replace(ws: Workspace, **over) -> None:
-    campaign, facts = ws.load()
-    ws.save(dataclasses.replace(campaign, **over), facts)
-
-
-def _two_toolchains(ws: Workspace) -> None:
-    _replace(ws, toolchains=("gcc", "atfe"))
-
-
-def _keyed_check(ws, campaign, base, candidate, area, deadline=None):
-    return True, {"check": {"ok": True}, "build": {"gcc": "ok", "atfe": "ok"},
-                  "code_size": {"gcc": {"delta_bytes": 64}, "atfe": {"delta_bytes": 48}}}
 
 
 def _leg_gain(verdict: str, gain: float) -> dict:
@@ -1355,10 +944,6 @@ def test_submit_gates_sram_on_mram(ws: Workspace, capsys) -> None:
     assert names == ["tcm", "mram", "sram"] and view["verdict"] == "fail"
 
 
-def test_sram_leg_without_mram_gates_on_tcm() -> None:
-    runs = _campaign(legs=["tcm", "sram"]).runs
-    assert gate_leg(runs[1], runs) == "tcm" and gate_leg(runs[0], runs) is None
-
 def test_status_shows_skipped_legs(ws: Workspace, capsys) -> None:
     from typer.testing import CliRunner
 
@@ -1409,36 +994,6 @@ def test_submit_refuses_toolchain_drift(ws: Workspace, atfe_root: Path, capsys) 
     rc, view = _submit(ws, board, capsys, checker=_keyed_check)
     assert rc == 5 and "Compiler changed" in view["note"] and not board.calls
     assert ledger.Ledger(ws.ledger).charged() == 0
-
-
-def test_baseline_rerecords_on_new_compiler(ws: Workspace, atfe_root: Path, monkeypatch) -> None:
-    from helia_core_tester.agent_loop import setup
-    from helia_core_tester.agent_loop.config import Leg
-
-    out = ws.baseline("tcm-atfe")
-    bundle = out / "bundles" / "s1"
-    bundle.mkdir(parents=True)
-    (out / "baseline.json").write_text("{}")
-    manifest: dict = {"build": {}}
-    monkeypatch.setattr(setup, "read_baseline", lambda path: {"sessions": ["s1"]})
-    leg, camp = Leg("tcm-atfe", "tcm", "atfe"), _campaign(toolchains=["gcc", "atfe"])
-    monkeypatch.setattr(Campaign, "runs", (leg,))
-    for version, stale in ((None, False), ("21.0.0", True), ("22.1.0", False)):
-        manifest["build"]["toolchain"] = version and {"name": "atfe", "version": version}
-        (bundle / "session_manifest.json").write_text(json.dumps(manifest))
-        assert setup.baseline_stale(out, leg) == stale
-    ws.size_ref_of("atfe").write_text("{}")
-    cmds, lines = [], []
-    monkeypatch.setattr(setup, "_run", lambda cmd, log, cwd=None: cmds.append(cmd))
-    setup.make_baselines(ws, camp, None, lines.append)
-    # Nothing stale: no booking, nothing said.
-    assert not cmds and not lines
-    manifest["build"]["toolchain"]["version"] = "21.0.0"
-    (bundle / "session_manifest.json").write_text(json.dumps(manifest))
-    setup.make_baselines(ws, camp, None, lines.append)
-    [(cmd, _)] = booked_steps(cmds[0])
-    assert cmd[cmd.index("--toolchain") + 1] == "atfe" and cmd[cmd.index("--placement") + 1] == "tcm"
-    assert "re-recording" in lines[0] and not bundle.exists() and not ws.size_ref_of("atfe").exists()
 
 
 def test_settings_deny_every_size_ref(ws: Workspace, atfe_root: Path) -> None:

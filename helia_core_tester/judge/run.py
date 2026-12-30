@@ -23,12 +23,12 @@ from helia_core_tester.hardware.session_runner import store_env_args
 
 from helia_core_tester.hardware.nsx_app import PLACEMENTS
 from helia_core_tester.hardware.toolchain import toolchain_spec
-from helia_core_tester.judge.state import JudgePaths
 
-from .config import AnySpec, Leg
 from .legs import HELD_LOCKS, SKIPPED, LockBusy, file_lock, is_infra, merge_legs, skip_reason
-from .workspace import Workspace, kernel_lib
+from .spec import JudgeSpec, Leg
+from .state import JudgePaths
 
+LIB_REL = Path("_nsx/nsx_cmsis_nn/nsx/libnsx_cmsis_nn.a")
 EDIT_TREES = ("Source", "Include")
 # Trees a candidate author must not read.
 READ_DENY = ("Tests",)
@@ -44,6 +44,17 @@ COPY_ERRORS = (errno.EACCES, errno.ENAMETOOLONG, errno.ENOENT, errno.ENOTDIR, er
 MIN_LOCK_S = 10
 MIN_EVAL_S = 60
 BOARD_FAILED = {"verdict": "error", "stage": "board", "reason": "board busy or eval failed"}
+
+
+def kernel_lib(build_dir: Path) -> Path:
+    """The built kernel library."""
+    path = build_dir / LIB_REL
+    if path.is_file():
+        return path
+    found = sorted(build_dir.glob("**/libnsx_cmsis_nn.a"), key=lambda p: p.stat().st_mtime)
+    if not found:
+        raise FileNotFoundError(f"no kernel library under {build_dir}")
+    return found[-1]
 
 
 def object_sizes(lib: Path) -> dict[str, int]:
@@ -136,7 +147,7 @@ def run_bounded(cmd: list[str], deadline: float, stdout=subprocess.PIPE, stderr=
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def run_check(paths: JudgePaths, spec: AnySpec, base_sha: str, candidate: Path, area: Path, deadline: float
+def run_check(paths: JudgePaths, spec: JudgeSpec, base_sha: str, candidate: Path, area: Path, deadline: float
               ) -> tuple[bool, dict[str, Any]]:
     """Stage area/tree; rules, build, size."""
     try:
@@ -145,7 +156,7 @@ def run_check(paths: JudgePaths, spec: AnySpec, base_sha: str, candidate: Path, 
         return False, {"check": {"ok": False, "error": "check or build timed out"}, "build": "timed out"}
 
 
-def _check_steps(paths: JudgePaths, spec: AnySpec, base_sha: str, candidate: Path, area: Path, deadline: float
+def _check_steps(paths: JudgePaths, spec: JudgeSpec, base_sha: str, candidate: Path, area: Path, deadline: float
                  ) -> tuple[bool, dict[str, Any]]:
     out: dict[str, Any] = {}
     with file_lock(area / ".tree.lock", deadline) as lock:
@@ -184,7 +195,7 @@ def _check_steps(paths: JudgePaths, spec: AnySpec, base_sha: str, candidate: Pat
     return False, out
 
 
-def _build_one(paths: JudgePaths, spec: AnySpec, tree: Path, area: Path, toolchain: str, deadline: float,
+def _build_one(paths: JudgePaths, spec: JudgeSpec, tree: Path, area: Path, toolchain: str, deadline: float,
                lock: int) -> tuple[Any, dict]:
     """Build with one toolchain; size vs its ref."""
     compiler = toolchain_spec(toolchain)
@@ -207,23 +218,7 @@ def _build_one(paths: JudgePaths, spec: AnySpec, tree: Path, area: Path, toolcha
         return "ok", {"error": str(exc)}
 
 
-def check(ws: Workspace) -> dict[str, Any]:
-    """The no-board check view."""
-    campaign, facts = ws.load()
-    deadline = time.monotonic() + campaign.submit_deadline_s
-    ok, out = run_check(ws, campaign, facts["base_commit"], ws.agent, ws.check_dir, deadline)
-    return {"result": "ok" if ok else "not_ok", **out}
-
-
-def disasm(ws: Workspace, name: str, toolchain: str = "") -> int:
-    """Print one function from the check build."""
-    campaign, _ = ws.load()
-    code, text = disasm_text(campaign, ws.check_dir, name, toolchain)
-    print(text)
-    return code
-
-
-def disasm_text(spec: AnySpec, area: Path, name: str, toolchain: str = "") -> tuple[int, str]:
+def disasm_text(spec: JudgeSpec, area: Path, name: str, toolchain: str = "") -> tuple[int, str]:
     """Exit code, and the function or problem."""
     toolchain = toolchain or spec.toolchains[0]
     if not FN_RE.fullmatch(name or "") or toolchain not in spec.toolchains:
@@ -251,7 +246,7 @@ def disasm_text(spec: AnySpec, area: Path, name: str, toolchain: str = "") -> tu
     return 0, "\n".join(shown)
 
 
-def toolchain_drift(campaign: AnySpec, facts: dict) -> bool:
+def toolchain_drift(campaign: JudgeSpec, facts: dict) -> bool:
     """A compiler differs from the baselines'."""
     for toolchain in campaign.toolchains:
         old, now = facts["toolchains"].get(toolchain), toolchain_spec(toolchain).installed()
@@ -260,7 +255,7 @@ def toolchain_drift(campaign: AnySpec, facts: dict) -> bool:
     return False
 
 
-def farm_command(spec: AnySpec, reason: str, lock_s: int, cmd: list[str]) -> list[str]:
+def farm_command(spec: JudgeSpec, reason: str, lock_s: int, cmd: list[str]) -> list[str]:
     """Book the board for one command."""
     return ["farm-agent", "run", spec.bench_id, "--reason", reason, "--timeout", str(lock_s), "--", *store_env_args(),
             *cmd]
@@ -307,7 +302,7 @@ def run_board(cmd: list[str], timeout: Optional[float] = None, **options: Any) -
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out)
 
 
-def leg_command(paths: JudgePaths, spec: AnySpec, tree: Path, leg: str, eval_s: int) -> list[str]:
+def leg_command(paths: JudgePaths, spec: JudgeSpec, tree: Path, leg: str, eval_s: int) -> list[str]:
     """One timed `candidate eval`."""
     cmd = ["timeout", str(eval_s), *paths.tester_cmd(), "candidate", "eval", "--kernels", str(tree), "--baseline",
            str(paths.baseline(leg))]
@@ -316,7 +311,7 @@ def leg_command(paths: JudgePaths, spec: AnySpec, tree: Path, leg: str, eval_s: 
     return cmd
 
 
-def _budget(spec: AnySpec, deadline: float) -> Optional[tuple[int, int]]:
+def _budget(spec: JudgeSpec, deadline: float) -> Optional[tuple[int, int]]:
     """Lock wait and eval time left."""
     left = int(deadline - time.monotonic())
     eval_s = min(spec.eval_timeout_s, left - MIN_LOCK_S)
@@ -325,7 +320,7 @@ def _budget(spec: AnySpec, deadline: float) -> Optional[tuple[int, int]]:
     return min(spec.lock_timeout_s, left - eval_s), eval_s
 
 
-def run_leg(paths: JudgePaths, spec: AnySpec, tree: Path, label: str, leg: str, out: Path, deadline: float,
+def run_leg(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, leg: str, out: Path, deadline: float,
             runner=subprocess.run, booked: bool = False) -> tuple[dict, int]:
     """One leg; retry errors while time lasts."""
     verdict: Optional[dict] = None
@@ -368,12 +363,12 @@ def run_leg(paths: JudgePaths, spec: AnySpec, tree: Path, label: str, leg: str, 
     return {k: verdict.get(k) for k in ("verdict", "stage", "reason") if verdict.get(k)}, attempt
 
 
-def leg_order(spec: AnySpec) -> list[Leg]:
+def leg_order(spec: JudgeSpec) -> list[Leg]:
     """tcm, mram, sram: each gates the next."""
     return sorted(spec.runs, key=lambda r: (spec.toolchains.index(r.toolchain), PLACEMENTS.index(r.placement)))
 
 
-def run_legs(paths: JudgePaths, spec: AnySpec, tree: Path, label: str, out: Path, deadline: float,
+def run_legs(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, out: Path, deadline: float,
              runner=subprocess.run, booked: bool = False) -> tuple[dict[str, dict], dict[str, int], bool]:
     """Legs, attempts, and whether the board failed."""
     legs: dict[str, dict] = {}
@@ -405,7 +400,7 @@ class Judged:
     overall: str
 
 
-def judge_tree(paths: JudgePaths, spec: AnySpec, facts: dict, candidate: Path, area: Path, label: str, out: Path,
+def judge_tree(paths: JudgePaths, spec: JudgeSpec, facts: dict, candidate: Path, area: Path, label: str, out: Path,
                deadline: float, runner=subprocess.run, checker=run_check, leg_runs=run_legs) -> Judged:
     """Freeze, check, run every leg, merge."""
     # Legs judge this frozen copy.
@@ -418,82 +413,3 @@ def judge_tree(paths: JudgePaths, spec: AnySpec, facts: dict, candidate: Path, a
     legs, attempts, infra = leg_runs(paths, spec, area / "tree", label, out, deadline, runner)
     overall = "error" if infra else merge_legs(legs, spec.leg_names)
     return Judged(ok, checked, size, diff, legs, attempts, infra, overall)
-
-
-HUNK_RE = re.compile(rb"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
-# Git extended headers we accept.
-GIT_META = (b"diff ", b"index ", b"new file mode ", b"deleted file mode ")
-
-
-def _rewrite_path(mark: bytes, line: bytes) -> bytes:
-    """Map any diff path to a/<tree>/..."""
-    body = line.rstrip(b"\r\n")
-    path, sep, tail = body[4:].partition(b"\t")
-    tail += line[len(body):]
-    if path == b"/dev/null":
-        return line
-    for tree in EDIT_TREES:
-        key = tree.encode() + b"/"
-        at = path.find(b"/" + key)
-        rel = path[at + 1:] if at >= 0 else path if path.startswith(key) else None
-        if rel is not None and b"/../" not in b"/" + rel + b"/":
-            side = b"a/" if mark == b"--- " else b"b/"
-            return mark + side + rel + sep + tail
-    raise ValueError(f"patch touches {path.decode(errors='replace')}, outside Source/Include")
-
-
-def clean_patch(diff: bytes) -> bytes:
-    """Strict parse; every header pair checked."""
-    lines = diff.splitlines(keepends=True)
-    out, i, headers = [], 0, False
-    while i < len(lines):
-        line = lines[i]
-        if line.startswith(b"--- "):
-            if i + 1 >= len(lines) or not lines[i + 1].startswith(b"+++ "):
-                raise ValueError("patch: --- without +++")
-            out += [_rewrite_path(b"--- ", line), _rewrite_path(b"+++ ", lines[i + 1])]
-            i, headers = i + 2, True
-            continue
-        hunk = HUNK_RE.match(line)
-        if hunk:
-            if not headers:
-                raise ValueError("patch: hunk before file headers")
-            old = int(hunk.group(1) or 1)
-            new = int(hunk.group(2) or 1)
-            out.append(line)
-            i += 1
-            # Consume exactly the hunk body.
-            while old > 0 or new > 0:
-                if i >= len(lines):
-                    raise ValueError("patch: hunk ends early")
-                body, kind = lines[i], lines[i][:1]
-                if kind == b" ":
-                    old, new = old - 1, new - 1
-                elif kind == b"-":
-                    old -= 1
-                elif kind == b"+":
-                    new -= 1
-                elif kind != b"\\":
-                    raise ValueError("patch: bad hunk line")
-                if old < 0 or new < 0:
-                    raise ValueError("patch: hunk longer than its header")
-                out.append(body)
-                i += 1
-            while i < len(lines) and lines[i].startswith(b"\\"):
-                out.append(lines[i])
-                i += 1
-            continue
-        if line.startswith(GIT_META):
-            out.append(line)
-            i += 1
-            continue
-        raise ValueError(f"patch: unexpected line {line[:60]!r}")
-    return b"".join(out)
-
-
-def apply_patch(tree: Path, diff: bytes) -> None:
-    """Apply a base -> agent diff to tree."""
-    proc = subprocess.run(["patch", "-p1", "--batch", "--forward", "-d", str(tree)], input=clean_patch(diff),
-                          capture_output=True)
-    if proc.returncode != 0:
-        raise ValueError(f"start patch does not apply: {proc.stdout.decode(errors='replace')[-500:]}")
