@@ -97,11 +97,11 @@ def baseline_rows(baseline: Path) -> list[dict]:
     return list(load_bundle(baseline / "bundles" / first).rows.values())
 
 
-def _gates(campaign: JudgeSpec) -> list[list[str]]:
+def _gates(spec: JudgeSpec) -> list[list[str]]:
     """[earlier, later] placements; one compiler shows all."""
-    runs = [r for r in campaign.runs if r.toolchain == campaign.toolchains[0]]
+    runs = [r for r in spec.runs if r.toolchain == spec.toolchains[0]]
     names = {r.name: r.placement for r in runs}
-    return [[names[gate], r.placement] for r in runs if (gate := gate_leg(r, campaign.runs))]
+    return [[names[gate], r.placement] for r in runs if (gate := gate_leg(r, spec.runs))]
 
 
 def brief_facts(spec: JudgeSpec, rows: list[dict]) -> dict[str, Any]:

@@ -246,9 +246,9 @@ def disasm_text(spec: JudgeSpec, area: Path, name: str, toolchain: str = "") -> 
     return 0, "\n".join(shown)
 
 
-def toolchain_drift(campaign: JudgeSpec, facts: dict) -> bool:
+def toolchain_drift(spec: JudgeSpec, facts: dict) -> bool:
     """A compiler differs from the baselines'."""
-    for toolchain in campaign.toolchains:
+    for toolchain in spec.toolchains:
         old, now = facts["toolchains"].get(toolchain), toolchain_spec(toolchain).installed()
         if old and now and old != now:
             return True
