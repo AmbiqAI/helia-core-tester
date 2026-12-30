@@ -25,7 +25,7 @@ from helia_core_tester.hardware.nsx_app import PLACEMENTS
 from helia_core_tester.hardware.toolchain import toolchain_spec
 
 from .legs import HELD_LOCKS, SKIPPED, LockBusy, file_lock, is_infra, merge_legs, skip_reason
-from .spec import Leg, LegRuns
+from .spec import JudgeSpec, Leg
 from .state import JudgePaths
 
 LIB_REL = Path("_nsx/nsx_cmsis_nn/nsx/libnsx_cmsis_nn.a")
@@ -147,7 +147,7 @@ def run_bounded(cmd: list[str], deadline: float, stdout=subprocess.PIPE, stderr=
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def run_check(paths: JudgePaths, spec: LegRuns, base_sha: str, candidate: Path, area: Path, deadline: float
+def run_check(paths: JudgePaths, spec: JudgeSpec, base_sha: str, candidate: Path, area: Path, deadline: float
               ) -> tuple[bool, dict[str, Any]]:
     """Stage area/tree; rules, build, size."""
     try:
@@ -156,7 +156,7 @@ def run_check(paths: JudgePaths, spec: LegRuns, base_sha: str, candidate: Path, 
         return False, {"check": {"ok": False, "error": "check or build timed out"}, "build": "timed out"}
 
 
-def _check_steps(paths: JudgePaths, spec: LegRuns, base_sha: str, candidate: Path, area: Path, deadline: float
+def _check_steps(paths: JudgePaths, spec: JudgeSpec, base_sha: str, candidate: Path, area: Path, deadline: float
                  ) -> tuple[bool, dict[str, Any]]:
     out: dict[str, Any] = {}
     with file_lock(area / ".tree.lock", deadline) as lock:
@@ -195,7 +195,7 @@ def _check_steps(paths: JudgePaths, spec: LegRuns, base_sha: str, candidate: Pat
     return False, out
 
 
-def _build_one(paths: JudgePaths, spec: LegRuns, tree: Path, area: Path, toolchain: str, deadline: float,
+def _build_one(paths: JudgePaths, spec: JudgeSpec, tree: Path, area: Path, toolchain: str, deadline: float,
                lock: int) -> tuple[Any, dict]:
     """Build with one toolchain; size vs its ref."""
     compiler = toolchain_spec(toolchain)
@@ -218,7 +218,7 @@ def _build_one(paths: JudgePaths, spec: LegRuns, tree: Path, area: Path, toolcha
         return "ok", {"error": str(exc)}
 
 
-def disasm_text(spec: LegRuns, area: Path, name: str, toolchain: str = "") -> tuple[int, str]:
+def disasm_text(spec: JudgeSpec, area: Path, name: str, toolchain: str = "") -> tuple[int, str]:
     """Exit code, and the function or problem."""
     toolchain = toolchain or spec.toolchains[0]
     if not FN_RE.fullmatch(name or "") or toolchain not in spec.toolchains:
@@ -246,7 +246,7 @@ def disasm_text(spec: LegRuns, area: Path, name: str, toolchain: str = "") -> tu
     return 0, "\n".join(shown)
 
 
-def toolchain_drift(campaign: LegRuns, facts: dict) -> bool:
+def toolchain_drift(campaign: JudgeSpec, facts: dict) -> bool:
     """A compiler differs from the baselines'."""
     for toolchain in campaign.toolchains:
         old, now = facts["toolchains"].get(toolchain), toolchain_spec(toolchain).installed()
@@ -255,7 +255,7 @@ def toolchain_drift(campaign: LegRuns, facts: dict) -> bool:
     return False
 
 
-def farm_command(spec: LegRuns, reason: str, lock_s: int, cmd: list[str]) -> list[str]:
+def farm_command(spec: JudgeSpec, reason: str, lock_s: int, cmd: list[str]) -> list[str]:
     """Book the board for one command."""
     return ["farm-agent", "run", spec.bench_id, "--reason", reason, "--timeout", str(lock_s), "--", *store_env_args(),
             *cmd]
@@ -302,7 +302,7 @@ def run_board(cmd: list[str], timeout: Optional[float] = None, **options: Any) -
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout=out)
 
 
-def leg_command(paths: JudgePaths, spec: LegRuns, tree: Path, leg: str, eval_s: int) -> list[str]:
+def leg_command(paths: JudgePaths, spec: JudgeSpec, tree: Path, leg: str, eval_s: int) -> list[str]:
     """One timed `candidate eval`."""
     cmd = ["timeout", str(eval_s), *paths.tester_cmd(), "candidate", "eval", "--kernels", str(tree), "--baseline",
            str(paths.baseline(leg))]
@@ -311,7 +311,7 @@ def leg_command(paths: JudgePaths, spec: LegRuns, tree: Path, leg: str, eval_s: 
     return cmd
 
 
-def _budget(spec: LegRuns, deadline: float) -> Optional[tuple[int, int]]:
+def _budget(spec: JudgeSpec, deadline: float) -> Optional[tuple[int, int]]:
     """Lock wait and eval time left."""
     left = int(deadline - time.monotonic())
     eval_s = min(spec.eval_timeout_s, left - MIN_LOCK_S)
@@ -320,7 +320,7 @@ def _budget(spec: LegRuns, deadline: float) -> Optional[tuple[int, int]]:
     return min(spec.lock_timeout_s, left - eval_s), eval_s
 
 
-def run_leg(paths: JudgePaths, spec: LegRuns, tree: Path, label: str, leg: str, out: Path, deadline: float,
+def run_leg(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, leg: str, out: Path, deadline: float,
             runner=subprocess.run, booked: bool = False) -> tuple[dict, int]:
     """One leg; retry errors while time lasts."""
     verdict: Optional[dict] = None
@@ -363,12 +363,12 @@ def run_leg(paths: JudgePaths, spec: LegRuns, tree: Path, label: str, leg: str, 
     return {k: verdict.get(k) for k in ("verdict", "stage", "reason") if verdict.get(k)}, attempt
 
 
-def leg_order(spec: LegRuns) -> list[Leg]:
+def leg_order(spec: JudgeSpec) -> list[Leg]:
     """tcm, mram, sram: each gates the next."""
     return sorted(spec.runs, key=lambda r: (spec.toolchains.index(r.toolchain), PLACEMENTS.index(r.placement)))
 
 
-def run_legs(paths: JudgePaths, spec: LegRuns, tree: Path, label: str, out: Path, deadline: float,
+def run_legs(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, out: Path, deadline: float,
              runner=subprocess.run, booked: bool = False) -> tuple[dict[str, dict], dict[str, int], bool]:
     """Legs, attempts, and whether the board failed."""
     legs: dict[str, dict] = {}
@@ -400,7 +400,7 @@ class Judged:
     overall: str
 
 
-def judge_tree(paths: JudgePaths, spec: LegRuns, facts: dict, candidate: Path, area: Path, label: str, out: Path,
+def judge_tree(paths: JudgePaths, spec: JudgeSpec, facts: dict, candidate: Path, area: Path, label: str, out: Path,
                deadline: float, runner=subprocess.run, checker=run_check, leg_runs=run_legs) -> Judged:
     """Freeze, check, run every leg, merge."""
     # Legs judge this frozen copy.

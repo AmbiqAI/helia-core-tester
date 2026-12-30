@@ -19,7 +19,7 @@ from helia_core_tester.hardware.run_summary import bundle_toolchain
 from helia_core_tester.hardware.toolchain import DEFAULT_TOOLCHAIN, toolchain_spec
 
 from .run import farm_command, kernel_lib, object_sizes, run_board
-from .spec import ConfigError, Leg, LegRuns
+from .spec import ConfigError, JudgeSpec, Leg
 from .state import JudgePaths
 
 Echo = Callable[[str], None]
@@ -54,7 +54,7 @@ def _inside(child: Path, parent: Path) -> bool:
     return child == parent or parent in child.parents
 
 
-def check_secret_path(name: str, path: Path, ws: JudgePaths, campaign: LegRuns) -> None:
+def check_secret_path(name: str, path: Path, ws: JudgePaths, campaign: JudgeSpec) -> None:
     """Secrets live apart from everything else."""
     for other in (ws.root, campaign.kernels_repo, repo_root()):
         real = other.resolve()
@@ -118,7 +118,7 @@ def empty_folder(folder: Path) -> None:
             child.unlink()
 
 
-def make_hidden(ws: JudgePaths, campaign: LegRuns, hidden: Path, seed: Path | None) -> None:
+def make_hidden(ws: JudgePaths, campaign: JudgeSpec, hidden: Path, seed: Path | None) -> None:
     """Private hidden set from the seed."""
     if (hidden / "done").is_file():
         return
@@ -157,7 +157,7 @@ def baseline_stale(out: Path, leg: Leg) -> bool:
     return bool(old and now and old != now)
 
 
-def baseline_command(ws: JudgePaths, campaign: LegRuns, leg: Leg, hidden: Path | None) -> list[str]:
+def baseline_command(ws: JudgePaths, campaign: JudgeSpec, leg: Leg, hidden: Path | None) -> list[str]:
     """`candidate baseline` for one leg."""
     cmd = [*ws.tester_cmd(), "candidate", "baseline", "--kernels", str(ws.base), "--board", campaign.board,
            "--out", str(ws.baseline(leg.name)), "--repeats", str(campaign.repeats), "--placement", leg.placement,
@@ -184,7 +184,7 @@ def baseline_log(ws: JudgePaths, leg: Leg) -> Path:
     return ws.logs / f"baseline-{leg.name}.log"
 
 
-def make_baselines(ws: JudgePaths, campaign: LegRuns, hidden: Path | None, echo: Echo = print, *,
+def make_baselines(ws: JudgePaths, campaign: JudgeSpec, hidden: Path | None, echo: Echo = print, *,
                    reason_prefix: str = "agent-loop", on_done: Callable[[Path], None] = lambda path: None) -> None:
     """Record stale baselines under one booking."""
     stale = [leg for leg in campaign.runs if baseline_stale(ws.baseline(leg.name), leg)]
@@ -229,7 +229,7 @@ def toolchain_args(toolchain: str) -> list[str]:
     return [] if toolchain == DEFAULT_TOOLCHAIN else ["--toolchain", toolchain]
 
 
-def make_size_ref(ws: JudgePaths, campaign: LegRuns, toolchain: str) -> None:
+def make_size_ref(ws: JudgePaths, campaign: JudgeSpec, toolchain: str) -> None:
     """Base kernel code bytes per object."""
     ref, build = ws.size_ref_of(toolchain), ws.size_build_of(toolchain)
     if ref.is_file():
@@ -242,7 +242,7 @@ def make_size_ref(ws: JudgePaths, campaign: LegRuns, toolchain: str) -> None:
     ref.write_text(json.dumps(sizes, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def setup_judge(ws: JudgePaths, campaign: LegRuns, facts: dict, hidden: Path | None, seed: Path | None,
+def setup_judge(ws: JudgePaths, campaign: JudgeSpec, facts: dict, hidden: Path | None, seed: Path | None,
                 echo: Echo = print, *, reason_prefix: str = "agent-loop",
                 on_done: Callable[[Path], None] = lambda path: None) -> None:
     """Judge setup steps; done steps are skipped.

@@ -19,7 +19,7 @@ from helia_core_tester.hardware.score import load_bundle
 
 from .legs import gate_leg
 from .run import EDIT_TREES, READ_DENY
-from .spec import LegRuns
+from .spec import JudgeSpec
 from .verdict import pass_bar
 
 BRIEF_TEMPLATE = Path(__file__).with_name("brief.md.j2")
@@ -97,14 +97,14 @@ def baseline_rows(baseline: Path) -> list[dict]:
     return list(load_bundle(baseline / "bundles" / first).rows.values())
 
 
-def _gates(campaign: LegRuns) -> list[list[str]]:
+def _gates(campaign: JudgeSpec) -> list[list[str]]:
     """[earlier, later] placements; one compiler shows all."""
     runs = [r for r in campaign.runs if r.toolchain == campaign.toolchains[0]]
     names = {r.name: r.placement for r in runs}
     return [[names[gate], r.placement] for r in runs if (gate := gate_leg(r, campaign.runs))]
 
 
-def brief_facts(spec: LegRuns, rows: list[dict]) -> dict[str, Any]:
+def brief_facts(spec: JudgeSpec, rows: list[dict]) -> dict[str, Any]:
     """Facts for the text; hidden rows only counted."""
     board = resolve_board(spec.board)
     public = [r for r in rows if r.get("hidden") != "true"]
@@ -132,13 +132,13 @@ def _template(path: Path) -> jinja2.Template:
     return env.from_string(path.read_text(encoding="utf-8"))
 
 
-def _compilers(spec: LegRuns) -> dict[str, Any]:
+def _compilers(spec: JudgeSpec) -> dict[str, Any]:
     """Compiler names both templates use."""
     many = len(spec.toolchains) > 1
     return {"toolchains": spec.toolchains if many else (), "has_atfe": "atfe" in spec.toolchains}
 
 
-def render_brief(spec: LegRuns, rows: list[dict]) -> dict[str, Any]:
+def render_brief(spec: JudgeSpec, rows: list[dict]) -> dict[str, Any]:
     """Text, its sections, and the facts behind them."""
     facts, compilers = brief_facts(spec, rows), _compilers(spec)
     routes = facts["routes"]
