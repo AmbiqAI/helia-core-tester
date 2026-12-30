@@ -97,11 +97,11 @@ def baseline_rows(baseline: Path) -> list[dict]:
     return list(load_bundle(baseline / "bundles" / first).rows.values())
 
 
-def _gates(campaign: JudgeSpec) -> list[list[str]]:
+def _gates(spec: JudgeSpec) -> list[list[str]]:
     """[earlier, later] placements; one compiler shows all."""
-    runs = [r for r in campaign.runs if r.toolchain == campaign.toolchains[0]]
+    runs = [r for r in spec.runs if r.toolchain == spec.toolchains[0]]
     names = {r.name: r.placement for r in runs}
-    return [[names[gate], r.placement] for r in runs if (gate := gate_leg(r, campaign.runs))]
+    return [[names[gate], r.placement] for r in runs if (gate := gate_leg(r, spec.runs))]
 
 
 def brief_facts(spec: JudgeSpec, rows: list[dict]) -> dict[str, Any]:
@@ -133,7 +133,7 @@ def _template(path: Path) -> jinja2.Template:
 
 
 def _compilers(spec: JudgeSpec) -> dict[str, Any]:
-    """Compiler names both templates use."""
+    """Compiler names the legs text needs."""
     many = len(spec.toolchains) > 1
     return {"toolchains": spec.toolchains if many else (), "has_atfe": "atfe" in spec.toolchains}
 

@@ -30,7 +30,7 @@ DAY_S = "86400"
 
 
 class InitError(RuntimeError):
-    """A step of init failed."""
+    """A setup step failed."""
 
 
 def _run(cmd: list[str], log: Path, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -54,29 +54,28 @@ def _inside(child: Path, parent: Path) -> bool:
     return child == parent or parent in child.parents
 
 
-def check_secret_path(name: str, path: Path, ws: JudgePaths, campaign: JudgeSpec) -> None:
+def check_secret_path(name: str, path: Path, ws: JudgePaths, spec: JudgeSpec) -> None:
     """Secrets live apart from everything else."""
-    for other in (ws.root, campaign.kernels_repo, repo_root()):
+    for other in (ws.root, spec.kernels_repo, repo_root()):
         real = other.resolve()
         if _inside(path, real) or _inside(real, path):
             raise ConfigError(f"{name} must sit outside {other}")
 
 
-def tree_at(dest: Path, sha: str, tag: bool) -> bool:
-    """Clean checkout at sha, tagged if asked."""
+def tree_at(dest: Path, sha: str) -> bool:
+    """Clean checkout at sha."""
     try:
         head = _git("rev-parse", "HEAD", cwd=dest)
-        tagged = not tag or _git("rev-parse", "base^{commit}", cwd=dest) == sha
         clean = not _git("status", "--porcelain", cwd=dest)
     except InitError:
         return False
-    return head == sha and tagged and clean
+    return head == sha and clean
 
 
-def shallow_tree(repo: Path, sha: str, dest: Path, tag: bool = False) -> None:
+def shallow_tree(repo: Path, sha: str, dest: Path) -> None:
     """Standalone one-commit clone, no remote."""
     if dest.exists():
-        if tree_at(dest, sha, tag):
+        if tree_at(dest, sha):
             return
         # Interrupted earlier; start over.
         shutil.rmtree(dest)
@@ -84,8 +83,6 @@ def shallow_tree(repo: Path, sha: str, dest: Path, tag: bool = False) -> None:
     _git("init", "-q", str(dest), cwd=dest.parent)
     _git("fetch", "-q", "--depth", "1", f"file://{repo}", sha, cwd=dest)
     _git("checkout", "-q", "--detach", "FETCH_HEAD", cwd=dest)
-    if tag:
-        _git("tag", "base", cwd=dest)
 
 
 def read_seed(seed: Path | None) -> bytes:
@@ -118,20 +115,20 @@ def empty_folder(folder: Path) -> None:
             child.unlink()
 
 
-def make_hidden(ws: JudgePaths, campaign: JudgeSpec, hidden: Path, seed: Path | None) -> None:
+def make_hidden(ws: JudgePaths, spec: JudgeSpec, hidden: Path, seed: Path | None) -> None:
     """Private hidden set from the seed."""
     if (hidden / "done").is_file():
         return
     read_seed(seed)
-    check_secret_path("Hidden folder", hidden.resolve(), ws, campaign)
+    check_secret_path("Hidden folder", hidden.resolve(), ws, spec)
     check_seed_path(hidden, seed)
     # A missing folder could be claimed elsewhere.
     empty_folder(hidden)
-    cpu = resolve_board(campaign.board).cpu
-    suite = run_suite((campaign.dtype,))
-    _run([*ws.tester_cmd(), "generate", "--cpu", cpu, "--random-shapes", str(campaign.hidden_shapes),
-          "--hidden-dir", str(hidden), "--hidden-seed-file", str(seed), "--op", campaign.op,
-          "--dtype", campaign.dtype, *(["--suite", suite] if suite else [])], ws.logs / "hidden.log",
+    cpu = resolve_board(spec.board).cpu
+    suite = run_suite((spec.dtype,))
+    _run([*ws.tester_cmd(), "generate", "--cpu", cpu, "--random-shapes", str(spec.hidden_shapes),
+          "--hidden-dir", str(hidden), "--hidden-seed-file", str(seed), "--op", spec.op,
+          "--dtype", spec.dtype, *(["--suite", suite] if suite else [])], ws.logs / "hidden.log",
          cwd=ws.tester,
          # Probe the base tree's kernels.
          env={"CMSIS_NN_ROOT": str(ws.base)})
@@ -157,12 +154,12 @@ def baseline_stale(out: Path, leg: Leg) -> bool:
     return bool(old and now and old != now)
 
 
-def baseline_command(ws: JudgePaths, campaign: JudgeSpec, leg: Leg, hidden: Path | None) -> list[str]:
+def baseline_command(ws: JudgePaths, spec: JudgeSpec, leg: Leg, hidden: Path | None) -> list[str]:
     """`candidate baseline` for one leg."""
-    cmd = [*ws.tester_cmd(), "candidate", "baseline", "--kernels", str(ws.base), "--board", campaign.board,
-           "--out", str(ws.baseline(leg.name)), "--repeats", str(campaign.repeats), "--placement", leg.placement,
-           *toolchain_args(leg.toolchain), "--op", campaign.op, "--dtype", campaign.dtype]
-    for case_id in campaign.case_ids:
+    cmd = [*ws.tester_cmd(), "candidate", "baseline", "--kernels", str(ws.base), "--board", spec.board,
+           "--out", str(ws.baseline(leg.name)), "--repeats", str(spec.repeats), "--placement", leg.placement,
+           *toolchain_args(leg.toolchain), "--op", spec.op, "--dtype", spec.dtype]
+    for case_id in spec.case_ids:
         cmd += ["--case-id", case_id]
     return cmd if hidden is None else [*cmd, "--hidden-set", str(hidden)]
 
@@ -184,12 +181,12 @@ def baseline_log(ws: JudgePaths, leg: Leg) -> Path:
     return ws.logs / f"baseline-{leg.name}.log"
 
 
-def make_baselines(ws: JudgePaths, campaign: JudgeSpec, hidden: Path | None, echo: Echo = print, *,
-                   reason_prefix: str = "agent-loop", on_done: Callable[[Path], None] = lambda path: None) -> None:
+def make_baselines(ws: JudgePaths, spec: JudgeSpec, hidden: Path | None, echo: Echo = print, *,
+                   on_done: Callable[[Path], None] = lambda path: None) -> None:
     """Record stale baselines under one booking."""
-    stale = [leg for leg in campaign.runs if baseline_stale(ws.baseline(leg.name), leg)]
+    stale = [leg for leg in spec.runs if baseline_stale(ws.baseline(leg.name), leg)]
     # Vouch for old legs before the wait.
-    for leg in campaign.runs:
+    for leg in spec.runs:
         if leg not in stale:
             on_done(ws.baseline(leg.name))
     if not stale:
@@ -197,15 +194,15 @@ def make_baselines(ws: JudgePaths, campaign: JudgeSpec, hidden: Path | None, ech
     steps = []
     for leg in stale:
         clear_baseline(ws, leg, echo)
-        steps.append(f"{shlex.join(baseline_command(ws, campaign, leg, hidden))} > "
+        steps.append(f"{shlex.join(baseline_command(ws, spec, leg, hidden))} > "
                      f"{shlex.quote(str(baseline_log(ws, leg)))} 2>&1")
     # On a stop, sh outlives its step.
     script = "trap 'exit 143' TERM HUP INT; " + " && ".join(steps)
     # `timeout` passes stop signals to the step.
-    cmd = farm_command(campaign, f"{reason_prefix} {campaign.name} baseline", campaign.lock_timeout_s,
+    cmd = farm_command(spec, f"judge {spec.name} baseline", spec.lock_timeout_s,
                        ["timeout", DAY_S, "sh", "-c", script])
     log = ws.logs / "baselines.log"
-    echo(f"Recording baselines on {campaign.bench_id}: {', '.join(leg.name for leg in stale)}...")
+    echo(f"Recording baselines on {spec.bench_id}: {', '.join(leg.name for leg in stale)}...")
     try:
         _run(cmd, log, cwd=ws.tester)
     except BaseException as exc:
@@ -229,39 +226,39 @@ def toolchain_args(toolchain: str) -> list[str]:
     return [] if toolchain == DEFAULT_TOOLCHAIN else ["--toolchain", toolchain]
 
 
-def make_size_ref(ws: JudgePaths, campaign: JudgeSpec, toolchain: str) -> None:
+def make_size_ref(ws: JudgePaths, spec: JudgeSpec, toolchain: str) -> None:
     """Base kernel code bytes per object."""
     ref, build = ws.size_ref_of(toolchain), ws.size_build_of(toolchain)
     if ref.is_file():
         return
     suffix = toolchain_spec(toolchain).dir_suffix
-    _run([*ws.tester_cmd(), "hardware", "build", "--board", campaign.board, "--cmsis-nn-root", str(ws.base),
+    _run([*ws.tester_cmd(), "hardware", "build", "--board", spec.board, "--cmsis-nn-root", str(ws.base),
           *toolchain_args(toolchain), "--build-dir", str(build)], ws.logs / f"size-ref{suffix}.log",
          cwd=ws.tester)
     sizes = object_sizes(kernel_lib(build))
     ref.write_text(json.dumps(sizes, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def setup_judge(ws: JudgePaths, campaign: JudgeSpec, facts: dict, hidden: Path | None, seed: Path | None,
-                echo: Echo = print, *, reason_prefix: str = "agent-loop",
+def setup_judge(ws: JudgePaths, spec: JudgeSpec, facts: dict, hidden: Path | None, seed: Path | None,
+                echo: Echo = print, *,
                 on_done: Callable[[Path], None] = lambda path: None) -> None:
     """Judge setup steps; done steps are skipped.
 
     `on_done` gets each step's output path.
     """
-    if bool(campaign.hidden_shapes) != (hidden is not None):
+    if bool(spec.hidden_shapes) != (hidden is not None):
         raise InitError("Hidden folder must match hidden_shapes")
     if hidden is not None:
-        make_hidden(ws, campaign, hidden, seed)
+        make_hidden(ws, spec, hidden, seed)
         on_done(hidden)
-    make_baselines(ws, campaign, hidden, echo, reason_prefix=reason_prefix, on_done=on_done)
-    # Submit refuses if these change.
+    make_baselines(ws, spec, hidden, echo, on_done=on_done)
+    # Evals refuse if these change.
     firsts: dict[str, str] = {}
-    for leg in campaign.runs:
+    for leg in spec.runs:
         firsts.setdefault(leg.toolchain, leg.name)
     facts["toolchains"] = {t: recorded_toolchain(ws.baseline(name)) for t, name in firsts.items()}
-    ws.save(campaign, facts)
-    for toolchain in campaign.toolchains:
+    ws.save(spec, facts)
+    for toolchain in spec.toolchains:
         echo(f"Building the {toolchain} size reference...")
-        make_size_ref(ws, campaign, toolchain)
+        make_size_ref(ws, spec, toolchain)
         on_done(ws.size_ref_of(toolchain))

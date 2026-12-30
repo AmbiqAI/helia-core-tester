@@ -14,13 +14,13 @@ from helia_core_tester.judge import run as judge
 from helia_core_tester.judge import setup
 from helia_core_tester.judge.legs import file_lock
 from helia_core_tester.judge.state import load_ready
-from helia_core_tester.tests.judge_helpers import _leg
+from helia_core_tester.tests.judge_helpers import HANG, _leg
 from helia_core_tester.tests.test_judge_check import Desk
 from helia_core_tester.tests.test_judge_eval import BUSY, SHORT, Court
 from helia_core_tester.tests.test_judge_setup import (  # noqa: F401
     ALL_STEPS, CASE_ID, OTHER_SEED, SEED, Bench, _commit, _tree, bench,
 )
-from helia_core_tester.tests.test_judge_verdict import CODES, HANG, _outcome, _valid
+from helia_core_tester.tests.test_judge_verdict import CODES, _outcome, _valid
 
 THIRD_SEED = "f00d" * 16
 

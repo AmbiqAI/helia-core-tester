@@ -76,23 +76,16 @@ def size_delta(ref: dict[str, int], cur: dict[str, int]) -> dict[str, Any]:
 
 def tree_diff(paths: JudgePaths, tree: Path) -> bytes:
     """base -> tree diff over the edit trees."""
-    if tree.is_relative_to(paths.root):
-        return _diff_trees(paths.root, str(tree.relative_to(paths.root)))
+    out = b""
     with tempfile.TemporaryDirectory() as folder:
         # Short names keep outer paths out.
         (Path(folder) / "base").symlink_to(paths.base)
         (Path(folder) / "tree").symlink_to(tree)
-        return _diff_trees(Path(folder), "tree")
-
-
-def _diff_trees(root: Path, tree: str) -> bytes:
-    """Diff root/base against root/tree."""
-    out = b""
-    for name in EDIT_TREES:
-        # A link could point at a secret.
-        proc = subprocess.run(["diff", "-ruN", "--no-dereference", f"base/{name}", f"{tree}/{name}"], cwd=root,
-                              capture_output=True)
-        out += proc.stdout
+        for name in EDIT_TREES:
+            # A link could point at a secret.
+            proc = subprocess.run(["diff", "-ruN", "--no-dereference", f"base/{name}", f"tree/{name}"], cwd=folder,
+                                  capture_output=True)
+            out += proc.stdout
     # diff echoes its flags; keep saved headers.
     return re.sub(rb"(?m)^diff -ruN --no-dereference ", b"diff -ruN ", out)
 
@@ -246,9 +239,9 @@ def disasm_text(spec: JudgeSpec, area: Path, name: str, toolchain: str = "") -> 
     return 0, "\n".join(shown)
 
 
-def toolchain_drift(campaign: JudgeSpec, facts: dict) -> bool:
+def toolchain_drift(spec: JudgeSpec, facts: dict) -> bool:
     """A compiler differs from the baselines'."""
-    for toolchain in campaign.toolchains:
+    for toolchain in spec.toolchains:
         old, now = facts["toolchains"].get(toolchain), toolchain_spec(toolchain).installed()
         if old and now and old != now:
             return True
@@ -321,25 +314,21 @@ def _budget(spec: JudgeSpec, deadline: float) -> Optional[tuple[int, int]]:
 
 
 def run_leg(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, leg: str, out: Path, deadline: float,
-            runner=subprocess.run, booked: bool = False) -> tuple[dict, int]:
+            runner=subprocess.run) -> tuple[dict, int]:
     """One leg; retry errors while time lasts."""
     verdict: Optional[dict] = None
     # A charged error outlives later busy retries.
     charged: Optional[dict] = None
     attempt = 0
-    # A booked board needs no lock wait.
-    end = deadline + MIN_LOCK_S if booked else deadline
     while attempt <= spec.retries:
         pause = RETRY_PAUSE_S if attempt else 0
-        # What the pause will leave.
-        times = _budget(spec, end - pause)
-        if times is None:
+        # The board is booked: no lock wait.
+        eval_s = min(spec.eval_timeout_s, int(deadline - pause - time.monotonic()))
+        if eval_s < MIN_EVAL_S:
             break
         time.sleep(pause)
         attempt += 1
-        cmd = leg_command(paths, spec, tree, leg, times[1])
-        if not booked:
-            cmd = farm_command(spec, f"agent-loop {spec.name} {label} {leg}", times[0], cmd)
+        cmd = leg_command(paths, spec, tree, leg, eval_s)
         err = out / f"{label}.{leg}.err"
         with err.open("a", encoding="utf-8") as handle:
             proc = runner(cmd, cwd=paths.tester, stdout=subprocess.PIPE, stderr=handle, text=True)
@@ -350,7 +339,7 @@ def run_leg(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, leg: str
             verdict = None
         if verdict is None and proc.returncode == TIMED_OUT:
             # A hang is the candidate's.
-            return {"verdict": "error", "stage": "run", "reason": f"eval timed out after {times[1]} s"}, attempt
+            return {"verdict": "error", "stage": "run", "reason": f"eval timed out after {eval_s} s"}, attempt
         if is_infra(verdict):
             continue
         if verdict.get("verdict") != "error":
@@ -369,7 +358,7 @@ def leg_order(spec: JudgeSpec) -> list[Leg]:
 
 
 def run_legs(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, out: Path, deadline: float,
-             runner=subprocess.run, booked: bool = False) -> tuple[dict[str, dict], dict[str, int], bool]:
+             runner=subprocess.run) -> tuple[dict[str, dict], dict[str, int], bool]:
     """Legs, attempts, and whether the board failed."""
     legs: dict[str, dict] = {}
     attempts: dict[str, int] = {}
@@ -378,7 +367,7 @@ def run_legs(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, out: Pa
         if reason:
             legs[run.name] = {"verdict": SKIPPED, "reason": reason}
             continue
-        legs[run.name], attempts[run.name] = run_leg(paths, spec, tree, label, run.name, out, deadline, runner, booked)
+        legs[run.name], attempts[run.name] = run_leg(paths, spec, tree, label, run.name, out, deadline, runner)
         if is_infra(legs[run.name]) or legs[run.name].get("stage") == "board":
             return legs, attempts, True
     return legs, attempts, False
@@ -392,7 +381,6 @@ class Judged:
     ok: bool
     checked: dict[str, Any]
     size: dict[str, Any]
-    diff: bytes
     legs: dict[str, dict]
     attempts: dict[str, int]
     # The board or setup failed.
@@ -405,11 +393,10 @@ def judge_tree(paths: JudgePaths, spec: JudgeSpec, facts: dict, candidate: Path,
     """Freeze, check, run every leg, merge."""
     # Legs judge this frozen copy.
     ok, checked = checker(paths, spec, facts["base_commit"], candidate, area, deadline)
-    diff = tree_diff(paths, area / "tree")
-    (out / f"{label}.diff").write_bytes(diff)
+    (out / f"{label}.diff").write_bytes(tree_diff(paths, area / "tree"))
     size = checked.get("code_size") or {"error": "no build"}
     if not ok:
-        return Judged(ok, checked, size, diff, legs={}, attempts={}, infra=False, overall="rejected")
+        return Judged(ok, checked, size, legs={}, attempts={}, infra=False, overall="rejected")
     legs, attempts, infra = leg_runs(paths, spec, area / "tree", label, out, deadline, runner)
     overall = "error" if infra else merge_legs(legs, spec.leg_names)
-    return Judged(ok, checked, size, diff, legs, attempts, infra, overall)
+    return Judged(ok, checked, size, legs, attempts, infra, overall)

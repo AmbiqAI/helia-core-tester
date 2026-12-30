@@ -23,8 +23,7 @@ uv run helia_core_tester --help
 - `uv run helia_core_tester hardware run|build|flash|stream|memory-report`
 - `uv run helia_core_tester explain <bundle> [--case ID] [--op OP] [--json]`
 - `uv run helia_core_tester score <baseline...> --candidate <bundle> --check <check.json>` (`--no-check` instead, for humans scoring harness changes; `candidate eval` runs this for you)
-- `uv run helia_core_tester candidate check <tree> --base <sha>`, `candidate baseline`, `candidate eval` (see [Agent loop](#agent-loop))
-- `uv run helia_core_tester agent-loop init|selftest|launch|status|stop` (see [Running an agent campaign](#running-an-agent-campaign))
+- `uv run helia_core_tester candidate check <tree> --base <sha>`, `candidate baseline`, `candidate eval` (see [Judging a candidate](#judging-a-candidate))
 - `uv run helia_core_tester judge setup|brief|check|eval|rejudge` (see [Judge commands](#judge-commands))
 
 Removed interfaces:
@@ -35,6 +34,7 @@ Removed interfaces:
 - report-dir override flags
 - `--include-float` (replaced by `--suite float` or `--suite both`)
 - the `perf-stream` command group and `scripts/run_hardware_perf_suite.sh` (replaced by `hardware run`, see below)
+- the `agent-loop` command group (use the `judge` commands to judge kernels)
 
 INT32 predicate tests are available through the FVP pipeline with
 `generate --op Comparison,SelectV2 --dtype s32`. They cover all six
@@ -363,35 +363,36 @@ only what the rules read (4 passes, `pmu_explain.AGENT_PMU_SELECTION`):
 --pmu-counters mve:ARM_PMU_MVE_INST_RETIRED,ARM_PMU_MVE_INT_MAC_RETIRED,ARM_PMU_MVE_FP_MAC_RETIRED,ARM_PMU_MVE_PRED,ARM_PMU_MVE_STALL_RESOURCE_MEM,ARM_PMU_MVE_STALL_DEPENDENCY
 ```
 
-## Agent loop
+## Judging a candidate
 
-An optimization agent edits ns-cmsis-nn kernels. It submits each candidate
-with one command and gets one JSON verdict back. Everything trusted (this
-tester, the baseline bundles, hidden cases and their seed) stays outside
-the agent's view.
+A candidate is an ns-cmsis-nn tree from an untrusted author, such as an
+agent. `candidate eval` judges it and prints one JSON verdict. Everything
+trusted (this tester, the baseline bundles, hidden cases and their seed)
+stays outside the author's view. To check one or more placements and
+compilers in one go, use the [judge commands](#judge-commands).
 
 ### Trust boundary
 
-- The agent runs in a sandbox where only its own ns-cmsis-nn worktree is
-  writable. It cannot read this tester tree, the baseline dir, the hidden
+- The author works in a sandbox where only their own ns-cmsis-nn worktree is
+  writable. They cannot read this tester tree, the baseline dir, the hidden
   set, its seed file, result bundles or logs.
 - The evaluator runs `candidate eval` as the human user, outside the
-  sandbox, and hands the agent only stdout and the exit code.
+  sandbox, and hands the author only stdout and the exit code.
   - On the bench host, wrap it in `farm-agent run`. The command runs in
     `$HOME`, so use absolute paths:
 
     ```bash
     farm-agent run apollo510_evb --reason <sha> -- timeout 30m \
       uv --directory /abs/helia-core-tester run helia_core_tester \
-      candidate eval --kernels /abs/agent-tree --baseline /abs/baseline
+      candidate eval --kernels /abs/candidate --baseline /abs/baseline
     ```
 
   - From elsewhere, use the `hct-run` client from nixos-config (its
     `candidate eval` mode is a follow-up).
-- `candidate eval` reads the agent's tree as plain files and never runs git
+- `candidate eval` reads the candidate as plain files and never runs git
   in it. It copies `Source/`, `Include/`, `cmake/` and `nsx/` into a fresh
   checkout of the base commit, then checks and builds that copy. Edits made
-  after the copy, and anything in the agent's `.git`, do not reach the
+  after the copy, and anything in the candidate's `.git`, do not reach the
   build. The copy walks by directory handle and never follows a symlink:
   symlinks are copied as links, and the check rejects them. FIFOs, sockets
   and devices are skipped. The copy refuses past 4 MiB per file (sparse
@@ -401,7 +402,7 @@ the agent's view.
   caught. `--max-file-bytes`, `--max-total-bytes` and `--max-files` change
   the limits.
 - `hardware run` stderr names every case, so it goes to
-  `<baseline>/logs/`, never to the agent.
+  `<baseline>/logs/`, never to the author.
 - Hidden case ids never print. Hidden cases still count in the verdict and
   in the family totals.
 - The tester must be committed: `candidate baseline` and `candidate eval`
@@ -424,26 +425,26 @@ the agent's view.
    - The first run generates, builds, flashes and streams. The other runs
      stream the same build again, so the scorer gets a noise band.
    - Every eval reuses the baseline's placement and inline asm (defaults
-     `tcm` and on), the agent PMU counters (see [PMU feedback](#pmu-feedback);
+     `tcm` and on), the PMU counters a tuning loop needs (see [PMU feedback](#pmu-feedback);
      none on DWT boards) and `--fvp-gate off`.
    - `--out` receives the bundles, `baseline.json` (base commit, run
      options and the base build's object hits), `code_graph.json` (a digest
      and references per kernel function and data object, from the built
      objects), `kernels.git` (the
      base commit, fetched from the clean tree) and `logs/`.
-   - Hidden cases (`--hidden-set DIR`, made by `generate --hidden-dir DIR
-     --hidden-seed-file F`) need the hidden-set PRs; until they merge, the
-     flag fails the first run. Keep DIR and F outside the sandbox.
-2. Candidate, as often as needed, one at a time. The agent edits `Source/` and `Include/`
-   in its worktree, and the evaluator runs:
+   - `--hidden-set DIR` adds hidden cases to the baseline and every eval.
+     Make DIR with `generate --random-shapes N --hidden-dir DIR
+     --hidden-seed-file F`. Keep DIR and F outside the sandbox.
+2. Candidate, as often as needed, one at a time. The author edits `Source/` and `Include/`
+   in their worktree, and the evaluator runs:
 
    ```bash
-   uv run helia_core_tester candidate eval --kernels <agent worktree> \
+   uv run helia_core_tester candidate eval --kernels <candidate> \
      --baseline ~/hct-eval/dw-s8
    ```
 
    It does five things:
-   1. Snapshot the agent's trees.
+   1. Snapshot the candidate's trees.
    2. Run `candidate check` against the base commit.
    3. Run `hardware run` with the baseline's options, `--golden-from` its first
       run (bit-exact) and `--skip-generate`.
@@ -505,221 +506,50 @@ The verdict (schema `hct.candidate_eval` v3) has these fields:
   plain `hardware run` on the same tester. A baseline case that disappears
   makes eval refuse (`missing_case`, exit 3); rerun `candidate baseline`.
 
-## Running an agent campaign
-
-`agent-loop` wraps the [agent loop](#agent-loop) into one campaign: a
-headless Claude agent edits one kernel family in its own ns-cmsis-nn tree,
-and three wrapper scripts are its only way to build, disassemble and run
-on a board. Every eval runs `candidate eval` once per leg (`tcm`, `mram`,
-and `sram` when listed) and appends a row to the campaign ledger.
-
-Needs, on the bench host: `uv`, `git`, `patch`, `farm-agent`, the
-`claude` CLI (logged in), the Arm toolchain (`arm-none-eabi-size`,
-`arm-none-eabi-objdump`), and a committed tester checkout.
-
-### 1. Write a campaign file
-
-Start from `assets/campaigns/conv-s8.example.yaml`, `conv-s16.example.yaml`, `dw-s8.example.yaml`,
-`dw-s16.example.yaml` or `softmax-s8.example.yaml`:
-
-```yaml
-name: conv-s8                  # lowercase, digits, dashes
-board: apollo510_evb           # tester board id
-bench_id: apollo510_evb        # farm-agent board id (default: board)
-legs: [tcm, mram]              # default: both when the board has MRAM; add sram to time activations in SRAM
-toolchains: [gcc]              # or [gcc, atfe]; atfe needs ATFE_ROOT
-target:
-  op: Convolve                 # `hardware run --op`
-  dtype: S8                    # `hardware run --dtype`
-  case_ids: []                 # optional `--case-id` filters
-kernels:
-  repo: ~/ns-cmsis-nn          # any checkout that has the ref
-  ref: v7.47.0                 # tag, branch or SHA
-evals: 12                      # charged board evals
-cost_usd: 25                   # claude --max-budget-usd
-model: claude-opus-5-5
-hidden_shapes: 12              # random target-op shapes; 0 for none
-repeats: 3                     # baseline runs per leg
-secrets_dir: ~/hct-secrets/conv-s8   # outside the workspace
-# start_patch: ~/campaigns/conv-s8-1/ledger/007.diff
-# start_notes: |
-#   - 1x1 path vectorized; generic path untouched.
-```
-
-Optional: `min_score` (passed to `candidate eval`), `lock_timeout_s`
-(board lock wait, default 600), `eval_timeout_s` (per leg, default 300),
-`submit_deadline_s` (whole submit, default 540, at most 570, under the
-agent's 10 minute Bash limit), `retries` (per leg, default 1) and `max_infra_errors` (busy or
-failing board results in a row, default 5) and `size_evals` (the last evals,
-which go to cutting code size once something passed; default a third of
-`evals`, below `evals`, 0 for none). The hidden set holds only the
-target op and dtype. Hidden shapes exist for `Convolve` S8, `DepthwiseConv`
-S8 and S16, `TransposeConv` S16, FP32 and FP16, `NNActivationFloat` FP32 and
-FP16, `Softmax` S8 and `LSTMUnidirectional` S8 only; set
-`hidden_shapes: 0` for other targets. Ops without MACs (Softmax) report and
-score cycles per op (one per element) instead of cycles per MAC.
-With `toolchains: [gcc, atfe]` every placement runs once per compiler:
-gcc legs keep their names (`tcm`, `mram`), atfe legs are `tcm-atfe` and
-`mram-atfe`. Each atfe leg has its own baseline, build dir and size
-reference (`W/size-ref-atfe.json`), and `pass` needs every leg.
-`agent-loop validate FILE` checks a file without side effects.
-
-### 2. Initialize the workspace
-
-```bash
-uv run helia_core_tester agent-loop init conv-s8.yaml -w ~/campaigns/conv-s8
-```
-
-`init` refuses a dirty tester. It then:
-
-1. Adds a detached worktree of this tester's HEAD at `W/tester`, and links
-   `artifacts/downloads` to save a toolchain download. Every later command
-   runs from that worktree, so the campaign stays on one tester commit
-   while you keep working here.
-2. Clones `W/base` (clean) and `W/agent` (tagged `base`) as standalone
-   one-commit repos with no remote, so git commands in the agent's tree
-   cannot reach other repos. `start_patch` (a ledger diff, or any unified
-   diff of `Source/`/`Include/`) is applied to `W/agent`. It is parsed
-   strictly: every header pair must name a path under `Source/` or
-   `Include/`, and any line outside a counted hunk is refused.
-3. Writes a fresh secret seed and hidden set in `secrets_dir` (mode 0700,
-   seed 0600). The dir must be new or empty. The workspace records that
-   it owns the dir, and only that workspace's rerun reuses its seed.
-4. Records one `candidate baseline` per leg, all under one `farm-agent run`
-   (reason `agent-loop <name> baseline`). Each leg logs to
-   `W/logs/baseline-<leg>.log`, the booking to `W/logs/baselines.log`.
-5. Builds the base kernel library once per toolchain and saves per-object
-   code sizes (`W/size-ref.json`, `W/size-ref-atfe.json`). It records each
-   compiler's version; a baseline recorded with another version is
-   re-recorded, and submit refuses, uncharged, once a compiler changes.
-6. Renders `W/prompt.md` from a template filled with the routes seen in
-   the first leg's baseline (timed and inner symbols, median and best
-   cycles per MAC) and the ceiling from `assets/scoring/ceilings.yaml`.
-   Writes `W/agent-settings.json` (absolute paths) and `W/bin/{submit,check,disasm}`.
-
-Init saves the campaign first, skips any step whose output exists, and
-marks the workspace ready at the end; the other commands refuse a
-workspace that is not ready. After a failure rerun the same command (a rerun reuses the campaign's
-seed). To change the campaign file, start a new workspace. On apollo330mP, a DepthwiseConv S8 campaign (50 public and 24
-hidden cases, `repeats: 2`) took about 6 minutes to initialize, and each
-`submit` about 3.5 minutes for both legs (measured).
-
-The baselines are tied to the tester commit through the harness digest:
-moving `W/tester` to another commit makes every eval `not_comparable`.
-
-### 3. Check the permissions
-
-```bash
-uv run helia_core_tester agent-loop selftest -w ~/campaigns/conv-s8
-```
-
-A cheap model (`--model haiku`, no saved session, $1 cap) tries a fixed
-list of tool calls. It should be allowed to read the agent tree, write
-`Source/`, and run `bin/disasm`. It should be denied ledger, campaign,
-baseline, tester and secrets reads, writes outside `Source/`/`Include/`,
-and `cat`, `touch`, `curl` and git outside the agent tree in the shell.
-Exit 0 when every call matches.
-
-### 4. Launch, watch, stop
-
-```bash
-uv run helia_core_tester agent-loop launch -w ~/campaigns/conv-s8
-uv run helia_core_tester agent-loop status -w ~/campaigns/conv-s8 [--tail 20] [--json]
-uv run helia_core_tester agent-loop stop -w ~/campaigns/conv-s8
-```
-
-- `launch` starts `claude -p` in `W/agent` in its own process session with
-  `--permission-mode dontAsk`, only the Read, Edit, Write, Glob, Grep and
-  Bash tools, `--setting-sources project`, `--strict-mcp-config`,
-  `--max-budget-usd cost_usd` and a fixed `--session-id`. Each run writes
-  its own stream log under `W/logs/`; `W/agent-run.json` holds the real
-  claude pid, the session id and the logs.
-- `launch --resume` continues that session with the same flags and caps
-  it at `cost_usd` minus the cost of the finished runs. A run killed
-  before its `result` event counts as $0, so set the cap with margin.
-- `status` prints the ledger, whether the pid is alive, recent tool calls
-  from the newest log, its cost and turns once it has a `result` event,
-  and the cost of all finished runs.
-- `stop` sends SIGTERM to the agent's process group.
-
-### What the agent sees
-
-- `W/bin/check`: copies the agent's `Source/`, `Include/`, `cmake/` and
-  `nsx/` into a fresh clone of the base, runs `candidate check`, builds
-  the kernels with `hardware build` and reports code size against the
-  base, once per toolchain. No board, no eval.
-- `W/bin/disasm FN [--toolchain gcc|atfe]`: one function from the last
-  check build, up to 600 lines (`llvm-objdump` from `$ATFE_ROOT/bin` for
-  atfe).
-- `W/bin/submit`: stages a copy of the agent's trees in `W/submit/tree`
-  and runs check on it. A tree that fails, or a check that runs past the
-  deadline, is rejected and costs no eval.
-  Every leg then judges that frozen copy, so edits made during a submit
-  wait for the next one. Each leg runs under `farm-agent run --timeout`
-  and `timeout`, both cut to fit `submit_deadline_s`. Once a leg ends
-  below stage `score` or with a verdict worse than `no_gain`, later legs
-  are skipped. Each placement leg runs only after the previous one listed
-  (`tcm`, then `mram`, then `sram`) on the same toolchain passes; other
-  toolchains still run. Skipped legs show as
-  `{"verdict": "skipped", "reason": ...}` in the view and the ledger. The
-  overall verdict is the worst leg that ran, and `pass` needs every leg.
-  - A submit that cannot take the submit lock in time (another submit is
-    running) returns a free `error` and a ledger row without an id.
-  - No verdict at all (board busy past the lock wait, farm-agent or
-    tester failure, `refused` at stage `tester` or `baseline`) is retried,
-    then recorded with `infra: true`. It costs no eval, and the view hides
-    any earlier leg's scores. After `max_infra_errors` such submits in a
-    row, submit tells the agent to stop.
-  - Verdict `error` from `candidate eval` (often a kernel fault) is
-    retried once, then charged, even when the retry finds the board busy. A leg killed by `timeout` (a hang) is
-    charged without a retry.
-  - The printed view keeps touched case rows only, a count and speedup
-    range for untouched cases, and hints for the ten slowest touched cases
-    (first leg only). The same text goes to `W/agent-results/NNN.json`,
-    since Claude Code truncates long Bash output.
-  - Exit codes follow `candidate eval`; 6 means the budget is spent.
-
-### After the run
-
-`W/ledger/` holds, per eval `NNN`: the diff of the judged copy (`NNN.diff`),
-each leg attempt's full verdict (`NNN.<leg>.<attempt>.json`, may name hidden cases' kernels
-but never their shapes) and stderr. `ledger.jsonl` has one row per submit
-with verdict, charged and infra flags, per-family geomeans and code size
-delta. Ids come from a counter under the submit lock. To continue from the
-best eval, start a new campaign with `start_patch: W/ledger/NNN.diff` and
-a few lines of `start_notes`.
-
-### Containment limits
-
-- The permission rules are not an OS sandbox. The agent runs as you, and
-  `dontAsk` denies only what Claude Code recognizes. Read-only shell
-  commands inside the agent tree (cwd) are auto-allowed, and so is git in
-  that tree; the standalone clone keeps them from reaching other repos.
-- Deny rules cover the workspace's trusted entries, `secrets_dir`, the
-  source ns-cmsis-nn and tester checkouts, and `~/.claude`. Paths outside
-  these are not listed. Do not run a campaign on a host with secrets you
-  would not show the agent.
-- The trusted side runs as you too. `candidate eval` copies the agent's
-  trees into a fresh checkout and never runs git in them, but a compiled
-  kernel still runs on the board.
-- `farm-agent` serializes board use by flock; it does not reserve a board
-  for the whole campaign.
-
 ## Judge commands
 
-`judge` commands measure kernels without an agent, budget or workspace.
-`judge setup` records what later evals compare against: the base kernel
-tree, the hidden cases, one baseline per leg and the code sizes.
+`judge` commands [judge a candidate](#judging-a-candidate) on every leg of a
+spec. A leg is one placement built with one compiler. `judge setup` records
+what later evals compare against: the base kernel tree, the hidden cases,
+one baseline per leg and the code sizes.
 
 ```bash
 uv run helia_core_tester judge setup --spec dw-s8.yaml --state ~/judge/dw-s8 \
   --hidden-dir ~/judge/dw-s8-hidden --seed-file ~/judge/dw-s8.seed [--dry-run]
 ```
 
-- The spec file uses the campaign file's keys: `name`, `board`, `target`
-  and `kernels`, plus the optional `bench_id`, `legs`, `toolchains`,
-  `hidden_shapes`, `repeats`, `min_score`, `lock_timeout_s`,
-  `eval_timeout_s` and `retries`. Any other key is an error.
+The host needs `uv`, `git`, `diff`, `farm-agent`, CMake, Ninja, the J-Link
+tools and the Arm toolchain (with `arm-none-eabi-size` and `-objdump`).
+`uv run helia_core_tester doctor` checks the compiler, CMake, Ninja and J-Link.
+Start the spec file from one of `assets/judge/*.example.yaml`:
+
+```yaml
+name: dw-s8                    # lowercase, digits, dashes
+board: apollo510_evb           # tester board id
+bench_id: apollo510_evb        # farm-agent board id (default: board)
+legs: [tcm, mram]              # default: both when the board has MRAM; add sram to time activations in SRAM
+toolchains: [gcc]              # or [gcc, atfe]; atfe needs ATFE_ROOT
+target:
+  op: DepthwiseConv            # `hardware run --op`
+  dtype: S8                    # `hardware run --dtype`
+  case_ids: []                 # optional `--case-id` filters
+kernels:
+  repo: ~/ns-cmsis-nn          # any checkout that has the ref
+  ref: v7.47.0                 # tag, branch or SHA
+hidden_shapes: 12              # random shapes of the target op; 0 for none
+repeats: 3                     # baseline runs per leg
+```
+
+- Also optional: `min_score` (the bar each leg's score must beat),
+  `lock_timeout_s` (longest board wait, default 600), `eval_timeout_s` (per
+  leg, default 300) and `retries` (per leg, default 1). Any other key is an
+  error.
+- With two toolchains every placement runs once per compiler. gcc legs keep
+  the placement's name (`tcm`), atfe legs add `-atfe` (`tcm-atfe`).
+- Hidden shapes exist for `Convolve` S8 and S16, `DepthwiseConv` S8 and S16,
+  `TransposeConv` S16, FP32 and FP16, `NNActivationFloat` FP32 and FP16,
+  `Softmax` S8 and `LSTMUnidirectional` S8. Set `hidden_shapes: 0` for other
+  targets.
 - Pass `--hidden-dir` and `--seed-file` exactly when `hidden_shapes` is
   above 0 (the default is 12). Make the seed yourself, 16 characters or
   more; the hidden folder must not exist yet.
@@ -756,7 +586,7 @@ uv run helia_core_tester judge brief --state ~/judge/dw-s8
 It prints what a kernel author needs to know as one JSON object
 (`helia_core_tester/judge/schemas/judge-brief.schema.json`). It needs no
 board, takes no lock and leaves the state as it is. A changed compiler does not matter
-here, but `check` and `eval` refuse it. The agent loop's prompt uses the same text.
+here, but `check` and `eval` refuse it.
 
 - `sections`: the text in five parts. `intro` and `task` give the goal, the
   routes with their speed on the base tree, and the rules. `legs` says how
@@ -817,9 +647,20 @@ uv run helia_core_tester judge eval --state ~/judge/dw-s8 --candidate ~/ns-cmsis
 ```
 
 `judge eval` runs the same check, then every leg on the board under one
-`farm-agent run`, so the board stays booked between legs. Legs are skipped and
-retried as in [`submit`](#what-the-agent-sees). The booking itself is not
-retried: a board that stays busy is an `error` at `board`, `infra`.
+`farm-agent run`, so the board stays booked between legs. The booking itself is
+not retried: a board that stays busy is an `error` at `board`, `infra`.
+
+Per compiler, legs run in the order `tcm`, `mram`, `sram`:
+
+- A leg runs only if the one before it on the same compiler passed. After a
+  `no_gain`, other compilers still run.
+- Once a leg ends with anything but `pass` or `no_gain`, all later legs are
+  skipped.
+- A leg that ends in `error`, gives no verdict, or is `refused` at `tester` or
+  `baseline` runs again up to `retries` times, 30 seconds apart, while time
+  lasts. A leg that hangs does not run again. An `error` from the candidate
+  stands even if the retry fails for another reason.
+- If a leg still fails because of the board or the setup, the eval stops.
 
 - `--out` must be a new or empty folder, every time. Agents must not be
   able to read it: raw files may name hidden kernels. Eval sets its mode to
@@ -865,6 +706,10 @@ for every kind of judge:
 | `metrics` | Per value: candidate, baseline, ratio, noise band and direction |
 | `inputs` | Empty for `eval`; `rejudge` names its hidden cases |
 | `extras` | Anything this judge adds; do not rely on it across judges |
+
+`extras.legs` lists only the public cases the candidate changed, and sums up the
+others. The first leg adds hints for the ten slowest. `judge brief`
+explains each field.
 
 `source` tells a caller whom to charge. `infra` means the board, the tester
 or the setup failed, so the candidate was not judged: fix it or try again.

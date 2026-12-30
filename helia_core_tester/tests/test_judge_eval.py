@@ -15,7 +15,6 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from helia_core_tester.agent_loop.patch import apply_patch
 from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.toolchain import ToolchainSpec
@@ -23,10 +22,10 @@ from helia_core_tester.judge import cli as judge_cli
 from helia_core_tester.judge import run as judge
 from helia_core_tester.judge.legs import HELD_LOCKS, file_lock
 from helia_core_tester.judge.state import CompilerChanged, StateError
-from helia_core_tester.tests.judge_helpers import FakeBoard, _leg
+from helia_core_tester.tests.judge_helpers import CRASH, HANG, FakeBoard, HangBoard, _leg
 from helia_core_tester.tests.test_judge_check import Desk, _files, desk  # noqa: F401
 from helia_core_tester.tests.test_judge_setup import Bench, bench, fake_tools, wait_for  # noqa: F401
-from helia_core_tester.tests.test_judge_verdict import CODES, COMMIT, CRASH, HANG, HIDDEN, HangBoard, _outcome, _valid
+from helia_core_tester.tests.test_judge_verdict import CODES, COMMIT, HIDDEN, _outcome, _valid
 
 BUSY = ("error", "board", "infra", "Another judge command is using this state")
 FAILED = ("error", "board", "infra", "Board busy or eval failed")
@@ -244,7 +243,7 @@ def test_diff_hides_paths_and_links(court: Court, tmp_path: Path) -> None:
     copy = tmp_path / "copy"
     (copy / "Source").mkdir(parents=True)
     (copy / "Source" / "a.c").write_text("int a;\n")
-    apply_patch(copy, diff)
+    subprocess.run(["patch", "-p1", "-d", str(copy)], input=diff, check=True)
     assert (copy / "Source" / "a.c").read_text() == "int a = 1;\n"
 
 

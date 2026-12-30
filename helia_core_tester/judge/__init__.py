@@ -1,1 +1,1 @@
-"""Kernel judge, separate from the agent loop."""
+"""Judge kernels against a recorded baseline."""

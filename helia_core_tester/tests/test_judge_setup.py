@@ -11,14 +11,12 @@ import sys
 import time
 from importlib import resources
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator
 from typer.testing import CliRunner
 
 from helia_core_tester import __version__
-from helia_core_tester.agent_loop.setup import pin_tester
 from helia_core_tester.cli import app
 from helia_core_tester.core.path_layout import generated_tests_dir
 from helia_core_tester.generation.random_shapes import hidden_root, hidden_secret, seed_commitment
@@ -255,7 +253,7 @@ def test_setup_records_ready(bench: Bench) -> None:
     assert facts == {
         "base_commit": bench.base, "tester": {"commit": COMMIT, "root": str(repo_root())}, "toolchains": {"gcc": GCC},
         "hidden": {"dir": str(bench.hidden), "seed_commitment": commitment, "cases": 4}, "ready": True}
-    assert (state.base / "k.c").read_text() == "one" and state.size_ref.is_file()
+    assert (state.base / "k.c").read_text() == "one" and state.size_ref_of("gcc").is_file()
     assert bench.state.stat().st_mode & 0o777 == 0o700 and SEED not in (bench.state / "judge.json").read_text()
 
     # A rerun skips done steps.
@@ -1069,14 +1067,6 @@ def test_interrupt_is_left_alone(bench: Bench, monkeypatch) -> None:
     monkeypatch.setattr(judge_cli, "load_spec", stop)
     with pytest.raises(KeyboardInterrupt):
         judge_cli.setup_command(bench.spec, bench.state, None, None, False)
-
-
-def test_pin_tester_shares_check(monkeypatch) -> None:
-    monkeypatch.setattr(judge_state, "tester_state", lambda root: {"commit": COMMIT, "dirty": True, "diff": None})
-    # A given commit does not skip it.
-    for sha in (None, COMMIT):
-        with pytest.raises(InitError, match=r"^Tester .* is dirty or unknown; commit it\.$"):
-            pin_tester(SimpleNamespace(tester=Path("/none")), sha)
 
 
 @pytest.mark.parametrize("change", ["edit", "remove", "add", "damage", "family"])

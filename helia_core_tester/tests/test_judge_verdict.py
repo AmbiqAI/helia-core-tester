@@ -6,7 +6,6 @@ import dataclasses
 import itertools
 import json
 import math
-import subprocess
 from importlib import resources
 from pathlib import Path
 
@@ -14,14 +13,14 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from helia_core_tester import __version__
-from helia_core_tester.agent_loop import ledger
 from helia_core_tester.hardware.candidate_eval import verdict_from
 from helia_core_tester.judge import run as judge
-from helia_core_tester.judge.legs import INFRA_STAGES, ORDER, merge_legs
+from helia_core_tester.judge.legs import CASE_COLUMNS, INFRA_STAGES, ORDER, leg_view, merge_legs
 from helia_core_tester.judge.spec import JudgeSpec, parse_spec
 from helia_core_tester.judge.verdict import REASON_CHARS, kernel_core, unjudged_core
-from helia_core_tester.tests.judge_helpers import FakeBoard, _judge, _keyed_check, _leg
-from helia_core_tester.tests.loop_helpers import _submit, _two_toolchains, ws  # noqa: F401
+from helia_core_tester.tests.judge_helpers import (  # noqa: F401
+    CRASH, HANG, FakeBoard, HangBoard, _judge, _keyed_check, _leg, atfe_root, replace_spec, ws,
+)
 
 SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-verdict.schema.json").read_text())
 COMMIT = "c" * 40
@@ -41,7 +40,7 @@ def _spec(**over) -> JudgeSpec:
 
 def _judged(legs: dict, infra: bool = False, spec: JudgeSpec | None = None, **over) -> judge.Judged:
     overall = "error" if infra else merge_legs(legs, (spec or _spec()).leg_names)
-    return judge.Judged(**{"ok": True, "checked": {}, "size": SIZE, "diff": b"", "legs": legs,
+    return judge.Judged(**{"ok": True, "checked": {}, "size": SIZE, "legs": legs,
                            "attempts": dict.fromkeys(legs, 1), "infra": infra, "overall": overall, **over})
 
 
@@ -122,17 +121,16 @@ def test_pass_document() -> None:
              "ratio": 1.064, "direction": "lower"}],
         "inputs": {},
     }
-    # The agent sees these same fields.
-    view = ledger.agent_view("pass", legs, evals_left=1, size=SIZE, runs=_spec().runs)
-    same = {k: v for k, v in view.items() if k not in ("exit_code", "evals_left")}
-    assert extras == {"kind": "hct.kernel_eval", **same, "attempts": {"tcm": 1, "mram": 1}}
+    # Hints only for the first leg.
+    views = {name: leg_view(leg, hints=name == "tcm") for name, leg in legs.items()}
+    assert extras == {"kind": "hct.kernel_eval", "verdict": "pass", "code_size": SIZE, "cases_columns": CASE_COLUMNS,
+                      "legs": views, "attempts": {"tcm": 1, "mram": 1}}
 
 
-def test_agent_view_order() -> None:
-    view = ledger.agent_view("pass", {"tcm": _leg("pass")}, evals_left=1, size=SIZE, note="n", next_step="x",
-                             runs=_spec(toolchains=("gcc", "atfe")).runs)
-    assert list(view) == ["verdict", "exit_code", "evals_left", "note", "next", "code_size", "toolchains",
-                          "cases_columns", "legs"]
+def test_extras_order() -> None:
+    spec = _spec(toolchains=("gcc", "atfe"))
+    doc = _core(_judged({"tcm": _leg("pass")}, spec=spec), spec)
+    assert list(doc["extras"]) == ["kind", "verdict", "code_size", "toolchains", "cases_columns", "legs", "attempts"]
 
 
 def test_status_follows_merge() -> None:
@@ -197,19 +195,6 @@ def test_unjudged_without_spec() -> None:
 # --- source, from real leg runs ---------------------------------------------------------
 
 
-CRASH = {"verdict": "error", "stage": "run", "reason": "hardware run exited 5"}
-HANG = subprocess.CompletedProcess([], judge.TIMED_OUT, stdout="")
-
-
-class HangBoard(FakeBoard):
-    """Hands finished processes straight back."""
-
-    def __call__(self, cmd, **kwargs):
-        if isinstance(self.outputs[0], subprocess.CompletedProcess):
-            return self.outputs.pop(0)
-        return super().__call__(cmd, **kwargs)
-
-
 @pytest.mark.parametrize("outputs, status, stage, source, statuses", [
     ([_leg("pass"), _leg("pass")], "pass", None, None, ["pass", "pass"]),
     ([_leg("pass"), _leg("no_gain")], "no_gain", "score", "candidate", ["pass", "no_gain"]),
@@ -224,31 +209,31 @@ class HangBoard(FakeBoard):
     *(([{"verdict": "refused", "stage": stage, "reason": HIDDEN}] * 2, "refused", stage, "infra", ["refused", "skipped"])
       for stage in INFRA_STAGES),
 ])
-def test_source_matches_charge(ws, tmp_path, capsys, monkeypatch, outputs, status, stage, source, statuses) -> None:  # noqa: F811
+def test_source_of_real_legs(ws, tmp_path, monkeypatch, outputs, status, stage, source, statuses) -> None:  # noqa: F811
     monkeypatch.setattr(judge, "RETRY_PAUSE_S", 0)
-    campaign, facts = ws.load()
+    spec, facts = ws.load()
     judged = _judge(ws, tmp_path / "out", HangBoard(outputs))
-    doc = _core(judged, campaign.spec(), facts)
+    doc = _core(judged, spec, facts)
     assert (doc["status"], doc["stage"], doc["source"]) == (status, stage, source)
     assert (doc["source"] == "infra") == judged.infra and HIDDEN not in json.dumps(doc)
     assert [leg["status"] for leg in doc["legs"]] == statuses
     if judged.infra:
         # No free scores.
         assert doc["metrics"] == [] and doc["extras"]["legs"] == {} and "0.01" not in json.dumps(doc)
-    _, view = _submit(ws, HangBoard(outputs), capsys)
-    assert ledger.Ledger(ws.ledger).rows()[0]["charged"] == (doc["source"] != "infra")
-    assert doc["extras"]["legs"] == view["legs"] and doc["extras"]["verdict"] == view["verdict"]
+    else:
+        assert doc["extras"]["legs"] == {name: leg_view(leg, name == "tcm") for name, leg in judged.legs.items()}
+    assert doc["extras"]["verdict"] == judged.overall
 
 
 def test_run_reason_is_kept() -> None:
     assert _core(_judged({"tcm": CRASH}))["reason"] == "hardware run exited 5"
 
 
-def test_two_toolchains(ws, tmp_path: Path) -> None:  # noqa: F811
-    _two_toolchains(ws)
+def test_two_toolchains(ws, tmp_path: Path, atfe_root: Path) -> None:  # noqa: F811
+    replace_spec(ws, toolchains=("gcc", "atfe"))
     judged = _judge(ws, tmp_path / "out", FakeBoard([_leg("pass"), _leg("pass"), _leg("fail")]), _keyed_check)
     judged = dataclasses.replace(judged, size={"gcc": SIZE, "atfe": {"error": "no size reference"}})
-    doc = _core(judged, ws.load()[0].spec())
+    doc = _core(judged, ws.load()[0])
     assert doc["status"] == "fail" and [leg["status"] for leg in doc["legs"]] == ["pass", "pass", "fail", "skipped"]
     assert [leg["settings"]["toolchain_version"] for leg in doc["legs"]] == ["14.2.1", "14.2.1", None, None]
     assert [m["group"] for m in doc["metrics"] if m["name"] == "code_bytes"] == ["gcc"]
@@ -314,7 +299,7 @@ def test_hidden_ids_stay_out(tmp_path: Path) -> None:
 def test_reason_is_fixed_text() -> None:
     doc = _core(_judged({"tcm": {"verdict": "refused", "stage": "check", "reason": "Source/a.c: over 9 bytes"}}))
     assert doc["reason"] == doc["legs"][0]["reason"] == "Candidate check did not finish"
-    # The agent sees this text today.
+    # The extras keep the original.
     assert doc["extras"]["legs"]["tcm"]["reason"] == "Source/a.c: over 9 bytes"
 
 

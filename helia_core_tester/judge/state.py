@@ -61,10 +61,6 @@ class JudgeDirs:
         return self.root / "logs"
 
     @property
-    def size_ref(self) -> Path:
-        return self.root / "size-ref.json"
-
-    @property
     def size_build(self) -> Path:
         return self.root / "size-ref-build"
 

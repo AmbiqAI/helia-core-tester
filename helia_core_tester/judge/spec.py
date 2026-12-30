@@ -129,9 +129,9 @@ def _at_least(data: dict, key: str, low: int) -> None:
         raise ConfigError(f"{key}: must be >= {low}")
 
 
-def parse_spec(data: Any, base: Path, where: str = "spec") -> JudgeSpec:
+def parse_spec(data: Any, base: Path) -> JudgeSpec:
     """Validate a loaded YAML mapping."""
-    top = _keys(data, SPEC_KEYS, where)
+    top = _keys(data, SPEC_KEYS, "spec")
     target = _keys(top["target"], _TARGET, "target")
     kernels = _keys(top["kernels"], _KERNELS, "kernels")
     if not NAME_RE.fullmatch(top["name"]):

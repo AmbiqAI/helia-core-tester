@@ -1,0 +1,21 @@
+# Judge spec for `helia_core_tester judge setup`.
+name: softmax-s8
+board: apollo510_evb
+# farm-agent board id; defaults to board.
+bench_id: apollo510_evb
+# No weights: MRAM adds nothing.
+legs: [tcm]
+toolchains: [gcc, atfe]
+target:
+  op: Softmax
+  dtype: S8
+  # Optional: only these case ids.
+  case_ids: []
+kernels:
+  repo: ~/ns-cmsis-nn
+  ref: v7.47.0
+# Softmax weighs 0.02 in score; 0.0001 is about 0.5 % gain.
+min_score: 0.0001
+# Random s8 softmax shapes, 0 for none.
+hidden_shapes: 12
+repeats: 3

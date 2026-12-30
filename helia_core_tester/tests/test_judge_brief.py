@@ -1,4 +1,4 @@
-"""`judge brief`: shared prompt text, facts and exit codes."""
+"""`judge brief`: text, facts and exit codes."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from jsonschema import Draft202012Validator, ValidationError
 from typer.testing import CliRunner
 
 from helia_core_tester import __version__
-from helia_core_tester.agent_loop.prompt import render_prompt
 from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.candidate_check import FROZEN_FILES
@@ -22,8 +21,9 @@ from helia_core_tester.hardware.candidate_eval import RunSpec
 from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import cli as judge_cli
 from helia_core_tester.judge.brief import BRIEF_TEMPLATE, render_brief, route_facts
-from helia_core_tester.tests.judge_helpers import CONV_ROWS, DW_ROWS, SOFTMAX_ROWS, TC_ROWS, atfe_root  # noqa: F401
-from helia_core_tester.tests.loop_helpers import PATHS, START_DIFF, _campaign
+from helia_core_tester.tests.judge_helpers import (  # noqa: F401
+    CONV_ROWS, DW_ROWS, SOFTMAX_ROWS, TC_ROWS, atfe_root, make_spec,
+)
 from helia_core_tester.tests.test_judge_check import COMMIT, Desk, _files, desk  # noqa: F401
 
 SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-brief.schema.json").read_text())
@@ -32,58 +32,68 @@ HEAD = {"schema": "judge-brief", "schema_version": 1,
 
 GOLDENS = Path(__file__).parent / "fixtures" / "judge_brief"
 UNTIMED_ROWS = [{**DW_ROWS[0], "cycles_per_mac": ""}]
-# Name -> campaign keys, rows, start patch.
+# Name -> spec keys, rows.
 VARIANTS = {
-    "depthwise": ({}, DW_ROWS, None),
-    "sram": ({"legs": ["tcm", "mram", "sram"]}, DW_ROWS, None),
-    "sram-no-mram": ({"legs": ["tcm", "sram"]}, DW_ROWS, None),
-    "convolve-start": ({"op": "Convolve", "legs": ["tcm"], "evals": 8, "start_notes": "- 1x1 path vectorized."},
-                       CONV_ROWS, START_DIFF),
-    "transpose-conv": ({"op": "TransposeConv", "dtype": "S16", "legs": ["tcm"]}, TC_ROWS, None),
-    "softmax": ({"op": "Softmax", "legs": ["tcm"]}, SOFTMAX_ROWS, None),
-    "both-toolchains": ({"toolchains": ["gcc", "atfe"]}, DW_ROWS, None),
-    "atfe-only": ({"toolchains": ["atfe"], "legs": ["tcm"]}, DW_ROWS, None),
-    "two-phases": ({"evals": 6}, DW_ROWS, None),
-    "no-size-phase": ({"size_evals": 0}, DW_ROWS, None),
-    "untimed": ({}, UNTIMED_ROWS, None),
-    "no-mve": ({"board": "apollo3p_evb", "legs": ["tcm"]}, DW_ROWS, None),
+    "depthwise": ({}, DW_ROWS),
+    "sram": ({"legs": ["tcm", "mram", "sram"]}, DW_ROWS),
+    "sram-no-mram": ({"legs": ["tcm", "sram"]}, DW_ROWS),
+    "convolve": ({"op": "Convolve", "legs": ["tcm"]}, CONV_ROWS),
+    "transpose-conv": ({"op": "TransposeConv", "dtype": "S16", "legs": ["tcm"]}, TC_ROWS),
+    "softmax": ({"op": "Softmax", "legs": ["tcm"]}, SOFTMAX_ROWS),
+    "both-toolchains": ({"toolchains": ["gcc", "atfe"]}, DW_ROWS),
+    "atfe-only": ({"toolchains": ["atfe"], "legs": ["tcm"]}, DW_ROWS),
+    "untimed": ({}, UNTIMED_ROWS),
+    "no-mve": ({"board": "apollo3p_evb", "legs": ["tcm"]}, DW_ROWS),
 }
-
-
-def prompt_text(name: str) -> str:
-    keys, rows, diff = VARIANTS[name]
-    return render_prompt(_campaign(**keys), rows, PATHS, start_diff=diff)
-
-
-@pytest.mark.parametrize("name", VARIANTS)
-def test_prompt_matches_golden(name: str, atfe_root: Path) -> None:  # noqa: F811
-    assert prompt_text(name).encode() == (GOLDENS / f"{name}.md").read_bytes()
-
-
-# --- text and facts ---------------------------------------------------------------------
 
 
 def brief_of(name: str) -> dict:
     """The brief from judge inputs alone."""
-    keys, rows, _ = VARIANTS[name]
-    brief = render_brief(_campaign(**keys).spec(), rows)
+    keys, rows = VARIANTS[name]
+    brief = render_brief(make_spec(**keys), rows)
     brief["facts"]["base_commit"] = "b" * 40
     Draft202012Validator(SCHEMA).validate({**HEAD, **brief})
     return brief
 
 
 @pytest.mark.parametrize("name", VARIANTS)
+def test_text_matches_golden(name: str, atfe_root: Path) -> None:  # noqa: F811
+    assert brief_of(name)["text"].encode() == (GOLDENS / f"{name}.md").read_bytes()
+
+
+# --- text and facts ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", VARIANTS)
 def test_brief_has_no_driver_text(name: str, atfe_root: Path) -> None:  # noqa: F811
     brief = brief_of(name)
     assert list(brief["sections"]) == ["intro", "task", "legs", "verdict", "notes"]
-    prompt = prompt_text(name)
-    for part, section in brief["sections"].items():
+    for section in brief["sections"].values():
         assert section in brief["text"] and section == section.strip()
-        # The agent loop covers the notes itself.
-        assert (section in prompt) == (part != "notes")
     for word in ("evals", "submit", "Bash", "size phase", "disasm", "/w/", "working directory", "git tag",
                  "previous attempt", "secret_route", "h0123"):
         assert word not in json.dumps(brief)
+
+
+@pytest.mark.parametrize("name, present, absent", [
+    ("depthwise", ["s8 depthwise convolution faster on the Cortex-M55", "3 public, plus 1 hidden", "leg `mram`",
+                   "`arm_depthwise_conv_wrapper_s8` -> `arm_depthwise_conv_s8_opt`: 2 cases, median 3.0",
+                   "Depthwise has no reduction", "mram leg runs only after the tcm leg", "verdict `skipped`",
+                   "comparison_failed", "prepare_regression"], ["atfe", "Built with"]),
+    ("sram", ["leg `sram`: weights in MRAM and activations and scratch in SRAM",
+              "mram leg runs only after the tcm leg", "sram leg runs only after the mram leg"], []),
+    ("sram-no-mram", ["sram leg runs only after the tcm leg"], ["mram leg"]),
+    ("convolve", ["s8 convolution faster", "ceiling 0.125"], ["epthwise", "leg `mram`", "mram leg runs"]),
+    ("transpose-conv", ["s16 transpose convolution faster", "`arm_transpose_conv_s16`: 1 case"], ["epthwise"]),
+    ("softmax", ["s8 softmax faster", "median 780.0 cycles/op", "ceiling 4.0", "cycles per op"], ["cycles/MAC"]),
+    ("both-toolchains", ["leg `tcm-atfe`", "Built with gcc.", "Built with ATfE clang.", "optimize(...)",
+                         "once per compiler: gcc and atfe"], []),
+    ("atfe-only", ["Every leg builds with atfe", "Built with ATfE clang.", "optimize(...)"], ["once per compiler"]),
+])
+def test_text_fits_the_spec(name: str, present: list[str], absent: list[str], atfe_root: Path) -> None:  # noqa: F811
+    text = brief_of(name)["text"]
+    assert [words for words in present if words not in text] == []
+    assert [words for words in absent if words in text] == []
 
 
 def test_route_facts_skip_hidden() -> None:
@@ -125,7 +135,7 @@ def test_facts_softmax_per_op() -> None:
 
 @pytest.mark.parametrize("cycles", ["", "nan", "inf", "0"])
 def test_untimed_route_is_null(cycles: str) -> None:
-    brief = render_brief(_campaign().spec(), [{**DW_ROWS[0], "cycles_per_mac": cycles}])
+    brief = render_brief(make_spec(), [{**DW_ROWS[0], "cycles_per_mac": cycles}])
     route = brief["facts"]["routes"][0]
     assert (route["cases"], route["median"], route["best"], brief["facts"]["median"]) == (1, None, None, None)
     assert "median n/a cycles/op, best n/a" in brief["text"] and json.dumps(brief, allow_nan=False)
@@ -133,7 +143,7 @@ def test_untimed_route_is_null(cycles: str) -> None:
 
 def test_notes_name_bar_and_locks() -> None:
     assert "above 0.005 (about 0.5 % faster)" in brief_of("depthwise")["sections"]["notes"]
-    brief = render_brief(_campaign(min_score=0.05).spec(), DW_ROWS)
+    brief = render_brief(make_spec(min_score=0.05), DW_ROWS)
     notes = brief["sections"]["notes"]
     assert "above 0.05 (about 5.1 % faster)" in notes and brief["facts"]["min_score"] == 0.05
     assert all(f"`{name}`" in notes for name in (*FROZEN_FILES, "Tests/", "check.findings", "build"))
@@ -141,10 +151,19 @@ def test_notes_name_bar_and_locks() -> None:
 
 @pytest.mark.parametrize("bar", [1000.0, 0.0, -0.5])
 def test_odd_bar_has_no_percentage(bar: float) -> None:
-    camp = _campaign(min_score=bar)
-    brief = render_brief(camp.spec(), DW_ROWS)
+    brief = render_brief(make_spec(min_score=bar), DW_ROWS)
     assert f"above {bar}. `score`" in brief["sections"]["notes"] and brief["facts"]["min_score"] == bar
-    assert render_prompt(camp, DW_ROWS, PATHS) == prompt_text("depthwise")
+    # Only the notes name the bar.
+    plain = brief_of("depthwise")["sections"]
+    assert {**brief["sections"], "notes": ""} == {**plain, "notes": ""}
+
+
+def test_text_says_what_refuses() -> None:
+    sections = {name: " ".join(text.split()) for name, text in brief_of("depthwise")["sections"].items()}
+    assert "An edit in `cmake/` or `nsx/` gets the candidate refused" in sections["task"]
+    assert "the judge never sees any other edit" in sections["task"] and "nsx/" not in sections["notes"]
+    assert "never reaches the board. Then `legs` is empty" in sections["notes"]
+    assert "the leg is `rejected` at stage `objects` after its board run" in sections["notes"]
 
 
 def test_template_ships_in_wheel() -> None:
