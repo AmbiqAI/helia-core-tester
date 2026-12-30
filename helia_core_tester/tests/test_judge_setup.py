@@ -32,7 +32,7 @@ from helia_core_tester.judge.legs import file_lock
 from helia_core_tester.judge.setup import InitError
 from helia_core_tester.judge.spec import parse_spec
 from helia_core_tester.judge.state import JudgeState, StateError, load_ready
-from helia_core_tester.tests.test_agent_loop import booked_steps
+from helia_core_tester.tests.judge_helpers import booked_steps
 from helia_core_tester.tests.test_judge_cli import SPEC
 
 SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-setup.schema.json").read_text())

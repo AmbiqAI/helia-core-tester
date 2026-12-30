@@ -21,10 +21,9 @@ from helia_core_tester.hardware.candidate_check import FROZEN_FILES
 from helia_core_tester.hardware.candidate_eval import RunSpec
 from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import cli as judge_cli
-from helia_core_tester.judge.brief import BRIEF_TEMPLATE, render_brief
-from helia_core_tester.tests.test_agent_loop import (  # noqa: F401
-    CONV_ROWS, DW_ROWS, PATHS, SOFTMAX_ROWS, START_DIFF, TC_ROWS, _campaign, atfe_root,
-)
+from helia_core_tester.judge.brief import BRIEF_TEMPLATE, render_brief, route_facts
+from helia_core_tester.tests.judge_helpers import CONV_ROWS, DW_ROWS, SOFTMAX_ROWS, TC_ROWS, atfe_root  # noqa: F401
+from helia_core_tester.tests.loop_helpers import PATHS, START_DIFF, _campaign
 from helia_core_tester.tests.test_judge_check import COMMIT, Desk, _files, desk  # noqa: F401
 
 SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-brief.schema.json").read_text())
@@ -85,6 +84,15 @@ def test_brief_has_no_driver_text(name: str, atfe_root: Path) -> None:  # noqa: 
     for word in ("evals", "submit", "Bash", "size phase", "disasm", "/w/", "working directory", "git tag",
                  "previous attempt", "secret_route", "h0123"):
         assert word not in json.dumps(brief)
+
+
+def test_route_facts_skip_hidden() -> None:
+    facts = route_facts(DW_ROWS, "cortex-m55")
+    assert [(f["timed"], f["inner"], f["cases"], f["median"], f["best"]) for f in facts] == [
+        ("arm_depthwise_conv_wrapper_s8", "arm_depthwise_conv_s8_opt", 2, 3.0, 2.5),
+        ("arm_depthwise_conv_s8_opt_3x3", "", 1, 2.1, 2.1),
+    ]
+    assert facts[0]["ceiling"] == 0.5
 
 
 def test_facts_one_toolchain() -> None:

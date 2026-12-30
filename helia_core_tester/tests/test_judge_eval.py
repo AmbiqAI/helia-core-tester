@@ -23,7 +23,7 @@ from helia_core_tester.judge import cli as judge_cli
 from helia_core_tester.judge import run as judge
 from helia_core_tester.judge.legs import HELD_LOCKS, file_lock
 from helia_core_tester.judge.state import CompilerChanged, StateError
-from helia_core_tester.tests.test_agent_loop import FakeBoard, _leg
+from helia_core_tester.tests.judge_helpers import FakeBoard, _leg
 from helia_core_tester.tests.test_judge_check import Desk, _files, desk  # noqa: F401
 from helia_core_tester.tests.test_judge_setup import Bench, bench, fake_tools, wait_for  # noqa: F401
 from helia_core_tester.tests.test_judge_verdict import CODES, COMMIT, CRASH, HANG, HIDDEN, HangBoard, _outcome, _valid

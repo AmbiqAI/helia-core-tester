@@ -20,9 +20,8 @@ from helia_core_tester.judge import run as judge
 from helia_core_tester.judge.legs import INFRA_STAGES, ORDER, merge_legs
 from helia_core_tester.judge.spec import JudgeSpec, parse_spec
 from helia_core_tester.judge.verdict import REASON_CHARS, kernel_core, unjudged_core
-from helia_core_tester.tests.test_agent_loop import (  # noqa: F401
-    FakeBoard, _judge, _keyed_check, _leg, _ok_check, _submit, _two_toolchains, ws,
-)
+from helia_core_tester.tests.judge_helpers import FakeBoard, _judge, _keyed_check, _leg
+from helia_core_tester.tests.loop_helpers import _submit, _two_toolchains, ws  # noqa: F401
 
 SCHEMA = json.loads(resources.files("helia_core_tester.judge").joinpath("schemas/judge-verdict.schema.json").read_text())
 COMMIT = "c" * 40

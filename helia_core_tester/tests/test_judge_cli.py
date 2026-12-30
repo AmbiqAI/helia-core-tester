@@ -18,7 +18,7 @@ from helia_core_tester.judge import spec as judge_spec
 from helia_core_tester.judge import state as judge_state
 from helia_core_tester.judge.spec import SPEC_KEYS, ConfigError, JudgeSpec, load_spec, parse_spec
 from helia_core_tester.judge.state import JudgeState, StateError, load_ready
-from helia_core_tester.tests.test_agent_loop import booked_steps
+from helia_core_tester.tests.judge_helpers import booked_steps
 
 EXAMPLES = sorted((repo_root() / "assets" / "campaigns").glob("*.example.yaml"))
 SPEC = {"name": "dw-s8", "board": "apollo330mP_evb", "target": {"op": "DepthwiseConv", "dtype": "S8"},
