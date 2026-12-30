@@ -1,17 +1,18 @@
-"""Campaign loop: budget, ledger rows and submit."""
+"""Campaign loop: budget, ledger, submit, check, disasm."""
 
 from __future__ import annotations
 
 import json
 import subprocess
 import time
+from typing import Any
 
 from helia_core_tester.hardware.candidate_eval import VERDICT_EXITS
+from helia_core_tester.judge import run as judge
+from helia_core_tester.judge.legs import LockBusy, file_lock
 
-from . import judge
 from .config import Campaign
 from .ledger import EXIT_BUDGET, Ledger, agent_view, ledger_row, next_note, passing_evals
-from .legs import LockBusy, file_lock
 from .workspace import Workspace
 
 
@@ -82,3 +83,19 @@ def _submit_locked(ws: Workspace, campaign: Campaign, facts: dict, ledger: Ledge
         view = agent_view(judged.overall, legs, evals_left=left, size=judged.size,
                           runs=campaign.runs, note=note, next_step=next_step)
         return _emit(ws, eid, view)
+
+
+def check(ws: Workspace) -> dict[str, Any]:
+    """The no-board check view."""
+    campaign, facts = ws.load()
+    deadline = time.monotonic() + campaign.submit_deadline_s
+    ok, out = judge.run_check(ws, campaign, facts["base_commit"], ws.agent, ws.check_dir, deadline)
+    return {"result": "ok" if ok else "not_ok", **out}
+
+
+def disasm(ws: Workspace, name: str, toolchain: str = "") -> int:
+    """Print one function from the check build."""
+    campaign, _ = ws.load()
+    code, text = judge.disasm_text(campaign, ws.check_dir, name, toolchain)
+    print(text)
+    return code

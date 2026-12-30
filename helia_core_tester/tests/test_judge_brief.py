@@ -14,13 +14,14 @@ from jsonschema import Draft202012Validator, ValidationError
 from typer.testing import CliRunner
 
 from helia_core_tester import __version__
-from helia_core_tester.agent_loop.prompt import BRIEF_TEMPLATE, render_brief, render_prompt
+from helia_core_tester.agent_loop.prompt import render_prompt
 from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.candidate_check import FROZEN_FILES
 from helia_core_tester.hardware.candidate_eval import RunSpec
 from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import cli as judge_cli
+from helia_core_tester.judge.brief import BRIEF_TEMPLATE, render_brief
 from helia_core_tester.tests.test_agent_loop import (  # noqa: F401
     CONV_ROWS, DW_ROWS, PATHS, SOFTMAX_ROWS, START_DIFF, TC_ROWS, _campaign, atfe_root,
 )

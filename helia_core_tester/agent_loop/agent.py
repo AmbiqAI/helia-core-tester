@@ -12,12 +12,13 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from helia_core_tester.hardware.boards import repo_root
+from helia_core_tester.judge.brief import baseline_rows
+from helia_core_tester.judge.legs import skipped
+from helia_core_tester.judge.run import READ_DENY
 
 from .config import Campaign
-from .judge import READ_DENY
 from .ledger import Ledger, passing_evals, phase_text
-from .legs import skipped
-from .prompt import baseline_rows, render_prompt
+from .prompt import render_prompt
 from .workspace import Workspace
 
 TOOLS = "Read,Edit,Write,Glob,Grep,Bash"

@@ -6,11 +6,11 @@ import math
 from typing import Any, Optional
 
 from helia_core_tester import __version__
-from helia_core_tester.agent_loop.judge import Judged
-from helia_core_tester.agent_loop.legs import ORDER, SKIPPED, eval_view, merge_legs, skipped
 from helia_core_tester.hardware.candidate_eval import VERDICT_EXITS
 from helia_core_tester.hardware.score import DEFAULT_MIN_SCORE
 
+from .legs import ORDER, SKIPPED, eval_view, merge_legs, skipped
+from .run import Judged
 from .spec import JudgeSpec, Leg
 
 REASON_CHARS = 200

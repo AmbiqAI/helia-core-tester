@@ -13,12 +13,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from helia_core_tester.agent_loop import agent, judge, ledger, loop
+from helia_core_tester.agent_loop import agent, ledger, loop
 from helia_core_tester.agent_loop.config import Campaign, ConfigError, from_json, parse_campaign
-from helia_core_tester.agent_loop.legs import CASE_COLUMNS, gate_leg, is_infra, leg_view, merge_legs
-from helia_core_tester.agent_loop.prompt import render_prompt, route_facts
+from helia_core_tester.agent_loop.patch import apply_patch, clean_patch
+from helia_core_tester.agent_loop.prompt import render_prompt
 from helia_core_tester.agent_loop.workspace import Workspace, claim_secrets
 from helia_core_tester.hardware.toolchain import toolchain_spec
+from helia_core_tester.judge import run as judge
+from helia_core_tester.judge.brief import route_facts
+from helia_core_tester.judge.legs import CASE_COLUMNS, gate_leg, is_infra, leg_view, merge_legs
 
 BASE = {
     "name": "dw-s8", "board": "apollo330mP_evb", "target": {"op": "DepthwiseConv", "dtype": "S8"},
@@ -371,7 +374,7 @@ def test_dead_parent_keeps_the_lock(tmp_path: Path) -> None:
 
     path = tmp_path / "lock"
     code = ("import sys, time; from pathlib import Path\n"
-            "from helia_core_tester.agent_loop import judge\n"
+            "from helia_core_tester.judge import run as judge\n"
             "with judge.file_lock(Path(sys.argv[1])) as lock:\n"
             "    judge.run_bounded(['sh', '-c', 'echo up; sleep 2'], time.monotonic() + 30, stdout=sys.stdout, lock=lock)\n")
     parent = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE, text=True)
@@ -557,7 +560,7 @@ def test_apply_patch_any_prefix(tmp_path: Path, old: str, new: str) -> None:
             f"--- {old}/Include/b.h\t1970-01-01 00:00:00 +0000\n"
             f"+++ {new}/Include/b.h\t2026-10-07 20:23:32 -0400\n"
             "@@ -0,0 +1 @@\n+int b;\n")
-    judge.apply_patch(tree, diff.encode())
+    apply_patch(tree, diff.encode())
     assert (tree / "Source" / "Conv" / "a.c").read_text() == "one\nthree\n"
     assert (tree / "Include" / "b.h").read_text() == "int b;\n"
 
@@ -565,7 +568,7 @@ def test_apply_patch_any_prefix(tmp_path: Path, old: str, new: str) -> None:
 def test_apply_patch_new_file_from_dev_null(tmp_path: Path) -> None:
     tree = _patch_tree(tmp_path)
     diff = b"diff --git a/Source/n.c b/Source/n.c\n--- /dev/null\n+++ b/Source/n.c\n@@ -0,0 +1 @@\n+int n;\n"
-    judge.apply_patch(tree, diff)
+    apply_patch(tree, diff)
     assert (tree / "Source" / "n.c").read_text() == "int n;\n"
 
 
@@ -577,7 +580,7 @@ def test_apply_patch_checks_every_header(tmp_path: Path) -> None:
     diff = (b"--- base/Source/Conv/a.c\n+++ agent/Source/Conv/a.c\n@@ -1,2 +1,2 @@\n one\n-two\n+three\n"
             b"--- a/nsx/x.txt\n+++ b/nsx/x.txt\n@@ -1 +1 @@\n-a\n+evil\n")
     with pytest.raises(ValueError, match="outside Source/Include"):
-        judge.apply_patch(tree, diff)
+        apply_patch(tree, diff)
     assert (tree / "nsx" / "x.txt").read_text() == "a\n" and "three" not in (tree / "Source" / "Conv" / "a.c").read_text()
 
 
@@ -590,19 +593,19 @@ def test_apply_patch_checks_every_header(tmp_path: Path) -> None:
 ])
 def test_clean_patch_rejects(diff: bytes, message: str) -> None:
     with pytest.raises(ValueError, match=message):
-        judge.clean_patch(diff)
+        clean_patch(diff)
 
 
 def test_clean_patch_keeps_no_newline_marker() -> None:
     diff = (b"--- base/Source/a.c\n+++ agent/Source/a.c\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n"
             b"+b\n\\ No newline at end of file\n")
-    assert judge.clean_patch(diff).count(b"\\ No newline") == 2
+    assert clean_patch(diff).count(b"\\ No newline") == 2
 
 
 def test_apply_patch_refuses_other_trees(tmp_path: Path) -> None:
     diff = b"--- base/nsx/x.txt\n+++ agent/nsx/x.txt\n@@ -0,0 +1 @@\n+x\n"
     with pytest.raises(ValueError, match="outside Source/Include"):
-        judge.apply_patch(_patch_tree(tmp_path), diff)
+        apply_patch(_patch_tree(tmp_path), diff)
 
 
 def test_tree_diff_round_trips(ws: Workspace, tmp_path: Path) -> None:
@@ -610,7 +613,7 @@ def test_tree_diff_round_trips(ws: Workspace, tmp_path: Path) -> None:
     copy = tmp_path / "copy"
     (copy / "Source").mkdir(parents=True)
     (copy / "Source" / "a.c").write_text("int a;\n")
-    judge.apply_patch(copy, diff)
+    apply_patch(copy, diff)
     assert (copy / "Source" / "a.c").read_text() == "int a = 1;\n"
 
 
@@ -636,7 +639,7 @@ def test_tree_diff_follows_no_link(ws: Workspace, tmp_path: Path) -> None:
 def test_disasm_prints_exact_text(ws: Workspace, monkeypatch, capsys) -> None:
     monkeypatch.setattr(judge, "DISASM_LINES", 2)
     monkeypatch.setattr(judge, "run_binutil", lambda tool, args: "0 <arm_fn>:\n a\n b\n\n1 <arm_two>:\n c\n")
-    assert judge.disasm(ws, "arm_fn") == 2 and capsys.readouterr().out == "no build yet: run check first\n"
+    assert loop.disasm(ws, "arm_fn") == 2 and capsys.readouterr().out == "no build yet: run check first\n"
     monkeypatch.setattr(judge, "kernel_lib", lambda build: build)
     for name, code, text in (
         ("arm_fn", 0, "0 <arm_fn>:\n a\n... truncated: 3 lines total\n"),
@@ -644,7 +647,7 @@ def test_disasm_prints_exact_text(ws: Workspace, monkeypatch, capsys) -> None:
         ("arm_no", 1, "function arm_no not found in the kernel library\n"),
         ("", 2, "usage: disasm <function_name> [--toolchain gcc]   (run check first)\n"),
     ):
-        assert judge.disasm(ws, name) == code and capsys.readouterr().out == text
+        assert loop.disasm(ws, name) == code and capsys.readouterr().out == text
 
 
 def test_size_delta() -> None:
@@ -838,7 +841,7 @@ def test_commands_need_finished_init(ws: Workspace) -> None:
 
 
 def test_shallow_tree_rebuilds_partial(tmp_path: Path) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
     from helia_core_tester.tests.test_harness_lock import _git as git, _repo
 
     repo = _repo(tmp_path / "nn", {"Source/a.c": "int a;\n"})
@@ -886,14 +889,15 @@ def test_rerun_init_clears_ready(tmp_path: Path, monkeypatch) -> None:
 def _stub_init_steps(monkeypatch) -> None:
     """Every judge setup step, as a no-op."""
     from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup as judge_setup
 
     monkeypatch.setattr(setup, "check_paths", lambda ws, c: None)
     monkeypatch.setattr(setup, "pin_tester", lambda ws, sha: "c" * 40)
     monkeypatch.setattr(setup, "_git", lambda *a, **k: "b" * 40)
     monkeypatch.setattr(setup, "shallow_tree", lambda repo, sha, dest, tag=False: dest.mkdir(exist_ok=True))
     for step in ("make_hidden", "make_baselines", "make_size_ref"):
-        monkeypatch.setattr(setup, step, lambda *a, **k: None)
-    monkeypatch.setattr(setup, "recorded_toolchain", lambda out: None)
+        monkeypatch.setattr(judge_setup, step, lambda *a, **k: None)
+    monkeypatch.setattr(judge_setup, "recorded_toolchain", lambda out: None)
 
 
 def booked_steps(cmd: list[str]) -> list[tuple[list[str], Path]]:
@@ -920,12 +924,13 @@ def _init_cli(tmp_path: Path, **campaign):
 
 def test_setup_writes_no_agent_files(tmp_path: Path, monkeypatch) -> None:
     from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge.setup import setup_judge
 
     _stub_init_steps(monkeypatch)
     ws, lines = Workspace(tmp_path / "ws"), []
     camp = _campaign(secrets_dir=str(tmp_path / "s"))
     facts = setup.prepare_workspace(ws, camp, echo=lines.append)
-    setup.setup_judge(ws, camp, facts, tmp_path / "h", tmp_path / "seed", echo=lines.append)
+    setup_judge(ws, camp, facts, tmp_path / "h", tmp_path / "seed", echo=lines.append)
     # The last step ran.
     assert lines[-1] == "Building the gcc size reference..." and facts["toolchains"] == {"gcc": None}
     assert not any(p.exists() for p in (ws.prompt, ws.settings, ws.bin, ws.results, ws.ledger))
@@ -934,6 +939,7 @@ def test_setup_writes_no_agent_files(tmp_path: Path, monkeypatch) -> None:
 
 def test_init_saves_ready_last(tmp_path: Path, monkeypatch) -> None:
     from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup as judge_setup
 
     calls = []
     facts = {"tester_commit": "c" * 40, "base_commit": "b" * 40}
@@ -950,7 +956,7 @@ def test_init_saves_ready_last(tmp_path: Path, monkeypatch) -> None:
         save(self, campaign, saved)
 
     monkeypatch.setattr(setup, "prepare_workspace", fake_prepare)
-    monkeypatch.setattr(setup, "setup_judge", lambda *a, **k: calls.append("setup_judge"))
+    monkeypatch.setattr(judge_setup, "setup_judge", lambda *a, **k: calls.append("setup_judge"))
     monkeypatch.setattr(agent, "write_agent_files", lambda ws, c, diff: calls.append(("write_agent_files", diff)))
     monkeypatch.setattr(Workspace, "save", spy_save)
     patch = tmp_path / "start.diff"
@@ -994,7 +1000,7 @@ def test_selftest_probes_are_unique(ws: Workspace) -> None:
 
 
 def test_hidden_set_targets_campaign_op(tmp_path: Path, monkeypatch) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     camp = _campaign(op="DepthwiseConv")
     ws = Workspace(tmp_path / "ws")
@@ -1022,7 +1028,7 @@ def test_hidden_set_targets_campaign_op(tmp_path: Path, monkeypatch) -> None:
 
 @pytest.mark.parametrize("text", [None, b"", b"x" * 15 + b"\n", b"\xff" * 64])
 def test_hidden_set_needs_seed(tmp_path: Path, monkeypatch, text: bytes | None) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     ws, hidden, seed = Workspace(tmp_path / "ws"), tmp_path / "h", tmp_path / "seed"
     if text is not None:
@@ -1043,7 +1049,7 @@ def test_hidden_set_needs_seed(tmp_path: Path, monkeypatch, text: bytes | None) 
 
 @pytest.mark.parametrize("given", [True, False])
 def test_setup_judge_uses_given_paths(tmp_path: Path, monkeypatch, given: bool) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     make_baselines, sets, cmds = setup.make_baselines, [], []
     _stub_init_steps(monkeypatch)
@@ -1071,7 +1077,7 @@ def test_setup_judge_uses_given_paths(tmp_path: Path, monkeypatch, given: bool) 
                                           ("h", "h/seed"), ("link/tester", "seed"), ("h", "h/linked")])
 @pytest.mark.parametrize("root", ["ws", "link"])
 def test_hidden_wipe_is_guarded(tmp_path: Path, monkeypatch, root: str, hidden: str, seed: str) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     ws, camp = Workspace(tmp_path / root), _campaign(kernels={"repo": str(tmp_path / "nn"), "ref": "v7.40.0"})
     (tmp_path / "ws").mkdir()
@@ -1090,7 +1096,7 @@ def test_hidden_wipe_is_guarded(tmp_path: Path, monkeypatch, root: str, hidden: 
 
 
 def test_secrets_dir_needs_ownership(tmp_path: Path) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     secrets_dir = tmp_path / "s"
     (secrets_dir / "hidden").mkdir(parents=True)
@@ -1115,7 +1121,7 @@ def test_secrets_dir_needs_ownership(tmp_path: Path) -> None:
 
 
 def test_init_owns_the_seed(tmp_path: Path, monkeypatch) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     _stub_init_steps(monkeypatch)
     monkeypatch.setattr(agent, "write_agent_files", lambda *a: None)
@@ -1151,7 +1157,7 @@ def test_init_refuses_foreign_secrets(tmp_path: Path, monkeypatch) -> None:
 
 @pytest.mark.parametrize("shapes", [0, 4])
 def test_hidden_flag_follows_shapes(tmp_path: Path, monkeypatch, shapes: int) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     make_baselines, cmds = setup.make_baselines, []
     _stub_init_steps(monkeypatch)
@@ -1233,7 +1239,7 @@ def test_toolchains_rejects(value, message, monkeypatch) -> None:
 
 
 def test_size_ref_per_toolchain(ws: Workspace, atfe_root: Path, monkeypatch) -> None:
-    from helia_core_tester.agent_loop import setup
+    from helia_core_tester.judge import setup
 
     camp = _campaign(toolchains=["gcc", "atfe"])
     cmds = []
@@ -1260,10 +1266,10 @@ def test_disasm_picks_objdump(ws: Workspace, atfe_root: Path, monkeypatch, capsy
 
     monkeypatch.setattr(judge, "run_binutil", objdump)
     monkeypatch.setattr(judge, "kernel_lib", lambda build: build / "lib.a")
-    assert judge.disasm(ws, "arm_fn") == 0 and judge.disasm(ws, "arm_fn", "atfe") == 0
+    assert loop.disasm(ws, "arm_fn") == 0 and loop.disasm(ws, "arm_fn", "atfe") == 0
     assert seen == [("arm-none-eabi-objdump", "build"), (str(atfe_root / "bin" / "llvm-objdump"), "build-atfe")]
     assert "bx lr" in capsys.readouterr().out
-    assert judge.disasm(ws, "arm_fn", "icc") == 2 and "gcc|atfe" in capsys.readouterr().out
+    assert loop.disasm(ws, "arm_fn", "icc") == 2 and "gcc|atfe" in capsys.readouterr().out
 
 
 def test_disasm_wrapper_args(ws: Workspace, tmp_path: Path) -> None:
@@ -1412,8 +1418,8 @@ def test_submit_refuses_toolchain_drift(ws: Workspace, atfe_root: Path, capsys) 
 
 
 def test_baseline_rerecords_on_new_compiler(ws: Workspace, atfe_root: Path, monkeypatch) -> None:
-    from helia_core_tester.agent_loop import setup
-    from helia_core_tester.agent_loop.config import Leg
+    from helia_core_tester.judge import setup
+    from helia_core_tester.judge.spec import Leg
 
     out = ws.baseline("tcm-atfe")
     bundle = out / "bundles" / "s1"

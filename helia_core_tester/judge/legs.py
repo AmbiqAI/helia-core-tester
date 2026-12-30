@@ -11,7 +11,7 @@ from typing import Any, Iterator, Optional
 
 from helia_core_tester.hardware.nsx_app import PLACEMENTS
 
-from .config import Leg
+from .spec import Leg
 
 # Worst first; unknown counts as error.
 ORDER = ("error", "rejected", "refused", "not_comparable", "fail", "no_gain", "pass")

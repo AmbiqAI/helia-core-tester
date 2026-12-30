@@ -14,9 +14,10 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from helia_core_tester import __version__
-from helia_core_tester.agent_loop import judge, ledger
-from helia_core_tester.agent_loop.legs import INFRA_STAGES, ORDER, merge_legs
+from helia_core_tester.agent_loop import ledger
 from helia_core_tester.hardware.candidate_eval import verdict_from
+from helia_core_tester.judge import run as judge
+from helia_core_tester.judge.legs import INFRA_STAGES, ORDER, merge_legs
 from helia_core_tester.judge.spec import JudgeSpec, parse_spec
 from helia_core_tester.judge.verdict import REASON_CHARS, kernel_core, unjudged_core
 from helia_core_tester.tests.test_agent_loop import (  # noqa: F401

@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 from helia_core_tester.hardware.candidate_eval import EXIT_ERROR, VERDICT_EXITS
-
-from .config import Leg
-from .legs import eval_view, family_geomeans, size_deltas, skipped, toolchain_gains, toolchain_names
+from helia_core_tester.judge.legs import (
+    eval_view, family_geomeans, size_deltas, skipped, toolchain_gains, toolchain_names,
+)
+from helia_core_tester.judge.spec import Leg
 
 EXIT_BUDGET = 6
 

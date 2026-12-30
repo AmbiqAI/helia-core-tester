@@ -7,8 +7,10 @@ from pathlib import Path
 
 import typer
 
+from helia_core_tester.judge.setup import InitError
+
 from .config import ConfigError, load_campaign
-from .workspace import InitError, Workspace, prepare_secrets
+from .workspace import Workspace, prepare_secrets
 
 agent_loop_app = typer.Typer(help="Run a kernel optimization agent campaign.", no_args_is_help=True)
 
@@ -34,8 +36,10 @@ def init_command(
     workspace: Path = WS_OPT,
 ) -> None:
     """Pin the tester, clone trees, record baselines, write agent files."""
+    from helia_core_tester.judge.setup import setup_judge
+
     from .agent import write_agent_files
-    from .setup import prepare_workspace, read_start_patch, setup_judge
+    from .setup import prepare_workspace, read_start_patch
 
     ws = Workspace(workspace)
     try:
@@ -83,7 +87,7 @@ def submit_command(workspace: Path = WS_OPT) -> None:
 @agent_loop_app.command("check")
 def check_command(workspace: Path = WS_OPT) -> None:
     """Rules, build and size, no board (agent wrapper)."""
-    from .judge import check
+    from .loop import check
 
     view = check(_ws(workspace))
     typer.echo(json.dumps({"result": view["result"], "evals_used": 0, **view}, indent=1))
@@ -97,7 +101,7 @@ def disasm_command(
     toolchain: str = typer.Option("", "--toolchain", help="gcc or atfe build (default: first)."),
 ) -> None:
     """Disassemble one function from the check build (agent wrapper)."""
-    from .judge import disasm
+    from .loop import disasm
 
     raise typer.Exit(disasm(_ws(workspace), function, toolchain))
 
