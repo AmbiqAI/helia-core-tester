@@ -15,7 +15,6 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from helia_core_tester.agent_loop.patch import apply_patch
 from helia_core_tester.cli import app
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.toolchain import ToolchainSpec
@@ -244,7 +243,7 @@ def test_diff_hides_paths_and_links(court: Court, tmp_path: Path) -> None:
     copy = tmp_path / "copy"
     (copy / "Source").mkdir(parents=True)
     (copy / "Source" / "a.c").write_text("int a;\n")
-    apply_patch(copy, diff)
+    subprocess.run(["patch", "-p1", "-d", str(copy)], input=diff, check=True)
     assert (copy / "Source" / "a.c").read_text() == "int a = 1;\n"
 
 

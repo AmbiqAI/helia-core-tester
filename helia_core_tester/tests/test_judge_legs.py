@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from helia_core_tester.judge.legs import CASE_COLUMNS, gate_leg, is_infra, leg_view, merge_legs
+from helia_core_tester.judge.legs import CASE_COLUMNS, gate_leg, is_infra, leg_view, merge_legs, skip_reason
 from helia_core_tester.tests.judge_helpers import _case, make_spec
 
 
@@ -45,6 +45,13 @@ def test_leg_view_compact() -> None:
     assert "hints" not in leg_view(verdict, hints=False)
 
 
+def test_leg_view_keeps_tolerance_fraction() -> None:
+    case = {**_case("t1", True, 100, 1.1), "tolerance_fraction": 0.42}
+    view = leg_view({"verdict": "pass", "stage": "score", "cases": [case], "tolerance_fraction": 0.42}, hints=False)
+    assert view["tolerance_fraction"] == 0.42
+    assert dict(zip(CASE_COLUMNS, view["cases"][0]))["tolerance_fraction"] == 0.42
+
+
 def test_leg_view_cycles_per_op() -> None:
     case = {**_case("t1", True, 100, 1.1), "cycles_per_mac_candidate": None, "cycles_per_op_candidate": 7.5}
     view = leg_view({"verdict": "pass", "stage": "score", "cases": [case]}, hints=False)
@@ -54,3 +61,16 @@ def test_leg_view_cycles_per_op() -> None:
 def test_sram_leg_without_mram_gates_on_tcm() -> None:
     runs = make_spec(legs=["tcm", "sram"]).runs
     assert gate_leg(runs[1], runs) == "tcm" and gate_leg(runs[0], runs) is None
+
+
+@pytest.mark.parametrize("tcm, reason", [
+    ({"verdict": "pass", "stage": "score"}, None),
+    ({"verdict": "no_gain", "stage": "score"}, "tcm did not pass"),
+    ({"verdict": "fail", "stage": "score"}, "tcm was fail"),
+    # Stopped before scoring.
+    ({"verdict": "pass", "stage": "run"}, "tcm was pass"),
+    ({"verdict": "skipped", "reason": "x"}, "tcm did not pass"),
+])
+def test_skip_reason(tcm: dict, reason: str | None) -> None:
+    runs = make_spec().runs
+    assert skip_reason(runs[1], {"tcm": tcm}, runs) == reason

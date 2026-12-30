@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shlex
 import subprocess
@@ -121,20 +122,30 @@ class FakeBoard:
         return subprocess.CompletedProcess(cmd, 0 if out else 1, stdout=text)
 
 
-def _ok_check(ws, campaign, base, candidate, area, deadline=None):
+def _ok_check(ws, spec, base, candidate, area, deadline=None):
     return True, {"check": {"ok": True}, "build": "ok", "code_size": {"delta_bytes": 64}}
 
 
-def _keyed_check(ws, campaign, base, candidate, area, deadline=None):
+def _keyed_check(ws, spec, base, candidate, area, deadline=None):
     return True, {"check": {"ok": True}, "build": {"gcc": "ok", "atfe": "ok"},
                   "code_size": {"gcc": {"delta_bytes": 64}, "atfe": {"delta_bytes": 48}}}
 
 
 def _judge(ws, out: Path, board: FakeBoard, checker=_ok_check) -> judge.Judged:
-    campaign, facts = ws.load()
+    spec, facts = ws.load()
     out.mkdir()
-    return judge.judge_tree(ws, campaign, facts, ws.agent, ws.submit_dir, "x1", out, time.monotonic() + 500, board,
-                            checker)
+    return judge.judge_tree(ws, spec, facts, ws.agent, ws.submit_dir, "x1", out, time.monotonic() + 500, board, checker)
+
+
+def replace_spec(ws: JudgeState, **over) -> None:
+    """Save the state with spec fields changed."""
+    spec, facts = ws.load()
+    ws.save(dataclasses.replace(spec, **over), facts)
+
+
+def legs_run(board: FakeBoard) -> list[str]:
+    """Each leg call's baseline name."""
+    return [Path(cmd[cmd.index("--baseline") + 1]).name for cmd in board.calls]
 
 
 def booked_steps(cmd: list[str]) -> list[tuple[list[str], Path]]:

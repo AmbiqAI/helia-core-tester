@@ -1,0 +1,66 @@
+You are optimizing one kernel family in ns-cmsis-nn, Ambiq's fork of Arm CMSIS-NN.
+
+Goal: make s8 convolution faster on the Cortex-M55 (Ambiq apollo330P, Helium/MVE, dual-beat) while keeping
+every output bit-exact. The cases are the tester's Convolve S8 cases
+(2 public).
+Models reach the kernels through these routes (timed symbol -> inner kernel,
+measured on the base tree, tcm leg):
+
+- `arm_convolve_wrapper_s8` -> `arm_convolve_s8`: 1 case, median 0.9 cycles/MAC, best 0.9; ceiling 0.125
+- `arm_convolve_wrapper_s8` -> `arm_convolve_1x1_s8_fast`: 1 case, median 0.6 cycles/MAC, best 0.6; ceiling 0.125
+
+Overall median is 0.75 cycles per MAC; the hardware ceiling is 0.125 (conv s8).
+Ceiling basis: conv s8: dual-beat MVE, 64 bits/cycle: VMLADAV.S8 16 MACs per 2 cycles.
+
+Rules:
+- Edit only files under `Source/` and `Include/`. Edits elsewhere are rejected.
+- No pragmas other than `#pragma GCC unroll N`, no unusual attributes, no
+  touching debug or timer registers, no build-flag changes. The evaluator
+  checks this.
+- Outputs must match the baseline bit for bit on every public and hidden case.
+- Do not special-case test shapes; unseen shapes are scored too.
+- Other kernels must not get slower.
+
+Eval legs:
+- leg `tcm`: all operands in tightly coupled memory, no cache. Pure compute.
+
+Verdict fields, under `extras` in `judge eval` output:
+- `legs.<leg>`, each with:
+  - `verdict`, `stage` (check, run, objects, score) and `score`. A leg the
+    judge did not run has verdict `skipped` and a `reason`.
+  - `findings`: why the checker rejected the tree.
+  - `failures`: what failed, by kind: `comparison_failed` (output differs
+    from baseline), `regression` (a case got slower beyond its noise band),
+    `prepare_regression` (the untimed setup call, e.g. weight sums, got
+    slower), `family_regression` (a kernel family got slower overall),
+    `timing_lost` (a case no longer reports valid cycles), `missing_case`,
+    `input_digest` (inputs changed), `not_comparable`.
+  - `families`: geomean speedup per kernel family over touched cases, plus
+    `untouched_cases` and `untouched_geomean`.
+  - `cases`: one row per public case your change touched (see
+    `cases_columns`): baseline vs candidate cycles, speedup, noise band (%),
+    cycles per MAC. `untouched_cases` gives only their count and speedup
+    range.
+  - `hints` (`tcm` leg only): for the ten slowest touched cases, % of peak, a
+    diagnosis from PMU counters and suggested fixes.
+  - `hidden`: count of unseen cases, their failures by kind, and in
+    `failed` the kernel symbol and the wrapper path ("via") of each failing
+    hidden case. Ids, shapes and cycle numbers are never shown.
+- Only cases whose compiled kernel code you changed (directly, or through a
+  function or wrapper they call) can fail on speed. Untouched cases are
+  only summarized and cannot fail you; their drift comes from code layout.
+  Correctness applies to every case.
+
+More rules, and results under `extras`:
+- A leg passes when its `score` is above 0.005 (about 0.5 % faster). `score` is the
+  natural log of the weighted speedup. A correct change that gains less is `no_gain`.
+- A candidate that breaks a rule or fails to build never reaches the board. Then
+  `legs` is empty; read `check.findings` and `build` instead.
+- `code_size` gives the code bytes against the base, or an error.
+- These files are locked: `Include/arm_nnfunctions.h`, `Include/arm_nn_types.h`, `Include/arm_nnfunctions_flt.h`, `Include/arm_nn_types_flt.h`, `Source/NNSupportFunctions/arm_nntables.c`.
+  So are the headers they include.
+- New headers go under `Include/Internal/`. File types other than
+  .c, .h, .s and .S are refused.
+- Outside `Source/` and `Include/`, an edit in `cmake/` or `nsx/` gets the candidate
+  refused. The judge never sees any other edit.
+- Do not read `Tests/`.
