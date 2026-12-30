@@ -432,9 +432,9 @@ compilers in one go, use the [judge commands](#judge-commands).
      and references per kernel function and data object, from the built
      objects), `kernels.git` (the
      base commit, fetched from the clean tree) and `logs/`.
-   - Hidden cases (`--hidden-set DIR`, made by `generate --hidden-dir DIR
-     --hidden-seed-file F`) need the hidden-set PRs; until they merge, the
-     flag fails the first run. Keep DIR and F outside the sandbox.
+   - `--hidden-set DIR` adds hidden cases to the baseline and every eval.
+     Make DIR with `generate --random-shapes N --hidden-dir DIR
+     --hidden-seed-file F`. Keep DIR and F outside the sandbox.
 2. Candidate, as often as needed, one at a time. The author edits `Source/` and `Include/`
    in their worktree, and the evaluator runs:
 
@@ -518,9 +518,10 @@ uv run helia_core_tester judge setup --spec dw-s8.yaml --state ~/judge/dw-s8 \
   --hidden-dir ~/judge/dw-s8-hidden --seed-file ~/judge/dw-s8.seed [--dry-run]
 ```
 
-The host needs `uv`, `git`, `diff`, `farm-agent` and the Arm toolchain
-(`arm-none-eabi-gcc`, `-size` and `-objdump`). Start the spec file from one of
-`assets/judge/*.example.yaml`:
+The host needs `uv`, `git`, `diff`, `farm-agent`, CMake, Ninja, the J-Link
+tools and the Arm toolchain (with `arm-none-eabi-size` and `-objdump`).
+`uv run helia_core_tester doctor` checks the compiler, CMake, Ninja and J-Link.
+Start the spec file from one of `assets/judge/*.example.yaml`:
 
 ```yaml
 name: dw-s8                    # lowercase, digits, dashes
