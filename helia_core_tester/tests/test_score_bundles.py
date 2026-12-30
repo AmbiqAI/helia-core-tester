@@ -282,7 +282,7 @@ def _with_compare(path, strict, golden=None):
 
 def test_candidate_may_be_stricter_never_looser(tmp_path):
     loose_base = _with_compare(_bundle(tmp_path, "a"), False)
-    # The agent loop: --golden-from the baseline.
+    # Candidate eval: --golden-from the baseline.
     assert _score([loose_base], [_with_compare(_bundle(tmp_path, "b"), True, "a")])["verdict"] == "pass"
     strict_base = _with_compare(_bundle(tmp_path, "c"), True)
     report = _score([strict_base], [_with_compare(_bundle(tmp_path, "d"), False)])

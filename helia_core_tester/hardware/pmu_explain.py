@@ -22,7 +22,7 @@ from .boards import repo_root
 SCHEMA = "hct.pmu_explain"
 SCHEMA_VERSION = 3
 
-# Counters the agent loop should request.
+# Counters every candidate eval requests.
 AGENT_PMU_SELECTION: dict[str, list[str]] = {
     "cpu": ["ARM_PMU_INST_RETIRED", "ARM_PMU_STALL_FRONTEND", "ARM_PMU_STALL_BACKEND"],
     "memory": ["ARM_PMU_L1D_CACHE_REFILL"],

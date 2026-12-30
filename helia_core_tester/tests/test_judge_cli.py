@@ -6,17 +6,16 @@ import math
 from pathlib import Path
 
 import pytest
-import yaml
 
 from helia_core_tester.hardware.boards import repo_root
 from helia_core_tester.hardware.toolchain import ToolchainSpec
 from helia_core_tester.judge import setup
 from helia_core_tester.judge import state as judge_state
-from helia_core_tester.judge.spec import SPEC_KEYS, ConfigError, JudgeSpec, Leg, load_spec, parse_spec
+from helia_core_tester.judge.spec import ConfigError, JudgeSpec, Leg, load_spec, parse_spec
 from helia_core_tester.judge.state import JudgeState, StateError, load_ready
 from helia_core_tester.tests.judge_helpers import atfe_root, booked_steps, fill_keys  # noqa: F401
 
-EXAMPLES = sorted((repo_root() / "assets" / "campaigns").glob("*.example.yaml"))
+EXAMPLES = repo_root() / "assets" / "judge"
 SPEC = {"name": "dw-s8", "board": "apollo330mP_evb", "target": {"op": "DepthwiseConv", "dtype": "S8"},
         "kernels": {"repo": "nn", "ref": "a" * 40}}
 
@@ -25,10 +24,10 @@ def _parse(**over) -> JudgeSpec:
     return parse_spec(fill_keys(SPEC, over), Path("/cfg"))
 
 
-@pytest.mark.parametrize("path", EXAMPLES, ids=lambda p: p.name)
-def test_examples_parse(path: Path, atfe_root: Path) -> None:  # noqa: F811
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    spec = parse_spec({k: v for k, v in data.items() if k in SPEC_KEYS}, path.parent)
+@pytest.mark.parametrize("name", ["conv-s16", "conv-s8", "dw-s16", "dw-s8", "lstm-s8", "softmax-s8"])
+def test_examples_parse(name: str, atfe_root: Path) -> None:  # noqa: F811
+    spec = load_spec(EXAMPLES / f"{name}.example.yaml")
+    assert spec.name == name
     # A saved spec compares equal.
     assert JudgeSpec.from_json(json.loads(json.dumps(spec.to_json()))) == spec
 
