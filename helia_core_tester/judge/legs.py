@@ -15,7 +15,7 @@ from .spec import Leg
 
 # Worst first; unknown counts as error.
 ORDER = ("error", "rejected", "refused", "not_comparable", "fail", "no_gain", "pass")
-# Stages the agent cannot cause.
+# Stages the candidate cannot cause.
 INFRA_STAGES = ("tester", "baseline")
 CASE_COLUMNS = ["case_id", "baseline_cycles", "candidate_cycles", "speedup", "band_pct", "cycles_per_unit",
                 "tolerance_fraction"]
@@ -137,22 +137,15 @@ def toolchain_names(runs: tuple[Leg, ...]) -> list[str]:
     return list(dict.fromkeys(leg.toolchain for leg in runs))
 
 
-def size_deltas(size: dict, runs: tuple[Leg, ...]) -> Any:
-    """Delta bytes; keyed when several toolchains."""
-    if len(toolchain_names(runs)) < 2:
-        return size.get("delta_bytes")
-    return {name: (size.get(name) or {}).get("delta_bytes") for name in toolchain_names(runs)}
-
-
 def toolchain_gains(legs: dict, runs: tuple[Leg, ...], size: dict) -> Optional[dict[str, Any]]:
     """Geomean and code bytes per toolchain."""
     if len(toolchain_names(runs)) < 2:
         return None
-    deltas, out = size_deltas(size, runs), {}
+    out = {}
     for name in toolchain_names(runs):
         means = [g for leg in runs if leg.toolchain == name for g in family_geomeans(legs.get(leg.name)).values() if g]
         out[name] = {"geomean": round(statistics.geometric_mean(means), 4) if means else None,
-                     "size_delta": deltas[name]}
+                     "size_delta": (size.get(name) or {}).get("delta_bytes")}
     return out
 
 

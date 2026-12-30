@@ -173,13 +173,14 @@ def test_judge_tree_files(ws: JudgeFolder, tmp_path: Path, capsys, no_pause, out
     assert judged.size == {"delta_bytes": 64} and judged.checked["build"] == "ok"
     assert sorted(p.name for p in out.iterdir()) == sorted(["x1.diff", *(f"x1.{name}" for name in files)])
     assert (out / "x1.diff").read_bytes() == judged.diff and capsys.readouterr().out == ""
+    # The caller holds the booking.
+    assert all(cmd[0] == "timeout" for cmd in board.calls)
     # Every leg judges the frozen copy.
     assert {cmd[cmd.index("--kernels") + 1] for cmd in board.calls} == {str(ws.submit_dir / "tree")}
 
 
-@pytest.mark.parametrize("booked, fits", [(False, 100), (True, 90)])
 @pytest.mark.parametrize("spare", [-1, 0])
-def test_retry_needs_room(ws: JudgeFolder, tmp_path: Path, monkeypatch, booked: bool, fits: int, spare: int) -> None:
+def test_retry_needs_room(ws: JudgeFolder, tmp_path: Path, monkeypatch, spare: int) -> None:
     clock = [0.0]
 
     def sleep(seconds: float) -> None:
@@ -187,8 +188,8 @@ def test_retry_needs_room(ws: JudgeFolder, tmp_path: Path, monkeypatch, booked: 
 
     monkeypatch.setattr(judge, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
     board = FakeBoard(["", _leg("pass")])
-    verdict, tries = judge.run_leg(ws, ws.load()[0], ws.agent, "x1", "tcm", tmp_path, fits + spare, board, booked)
-    # The pause, a lock wait, an eval.
+    verdict, tries = judge.run_leg(ws, ws.load()[0], ws.agent, "x1", "tcm", tmp_path, 90 + spare, board)
+    # The pause, then an eval.
     if spare < 0:
         assert (verdict, tries, clock[0], len(board.calls)) == (judge.BOARD_FAILED, 1, 0, 1)
     else:
@@ -196,11 +197,10 @@ def test_retry_needs_room(ws: JudgeFolder, tmp_path: Path, monkeypatch, booked: 
         assert board.calls[1][board.calls[1].index("timeout") + 1] == "60"
 
 
-@pytest.mark.parametrize("booked, least", [(False, 70), (True, 60)])
-def test_no_room_runs_nothing(ws: JudgeFolder, tmp_path: Path, monkeypatch, booked: bool, least: int) -> None:
+def test_no_room_runs_nothing(ws: JudgeFolder, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(judge, "time", SimpleNamespace(monotonic=lambda: 0.0))
     board = FakeBoard([])
-    got = judge.run_leg(ws, ws.load()[0], ws.agent, "x1", "tcm", tmp_path, least - 1, board, booked)
+    got = judge.run_leg(ws, ws.load()[0], ws.agent, "x1", "tcm", tmp_path, 59, board)
     assert got == (judge.BOARD_FAILED, 0) and board.calls == []
 
 

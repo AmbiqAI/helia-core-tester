@@ -368,7 +368,7 @@ def record_state(run: Setup) -> None:
     shallow_tree(spec.kernels_repo, facts["base_commit"], state.base)
     drop_changed(run)
     setup_judge(state, spec, facts, run.hidden, run.seed, lambda text: typer.echo(text, err=True),
-                reason_prefix="judge", on_done=lambda path: seal_step(run, path))
+                on_done=lambda path: seal_step(run, path))
     # Board runs are long; files may have changed.
     for path in setup_steps(run):
         if step_changed(run, path):
@@ -467,7 +467,7 @@ def check_steps(state: JudgeState, spec: JudgeSpec, facts: dict[str, Any]) -> No
     hidden = facts["hidden"] and Path(facts["hidden"]["dir"])
     run = Setup(dry_run=True, state=state, hidden=hidden, spec=spec, facts=facts)
     try:
-        same = isinstance(facts.get("digests"), dict) and tree_at(state.base, facts["base_commit"], tag=False)
+        same = isinstance(facts.get("digests"), dict) and tree_at(state.base, facts["base_commit"])
         same = same and not any(step_changed(run, path) for path in setup_steps(run))
     except OSError:
         same = False
@@ -664,8 +664,7 @@ def legs_command(
     # The waiting eval holds the state lock.
     paths = JudgeState(state)
     spec, _ = paths.load()
-    legs, attempts, infra = run_legs(paths, spec, candidate, label, out, deadline, fair_runner(spec.eval_timeout_s),
-                                     booked=True)
+    legs, attempts, infra = run_legs(paths, spec, candidate, label, out, deadline, fair_runner(spec.eval_timeout_s))
     typer.echo(json.dumps({"legs": legs, "attempts": attempts, "infra": infra}))
 
 

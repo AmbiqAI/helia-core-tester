@@ -253,7 +253,7 @@ def test_setup_records_ready(bench: Bench) -> None:
     assert facts == {
         "base_commit": bench.base, "tester": {"commit": COMMIT, "root": str(repo_root())}, "toolchains": {"gcc": GCC},
         "hidden": {"dir": str(bench.hidden), "seed_commitment": commitment, "cases": 4}, "ready": True}
-    assert (state.base / "k.c").read_text() == "one" and state.size_ref.is_file()
+    assert (state.base / "k.c").read_text() == "one" and state.size_ref_of("gcc").is_file()
     assert bench.state.stat().st_mode & 0o777 == 0o700 and SEED not in (bench.state / "judge.json").read_text()
 
     # A rerun skips done steps.

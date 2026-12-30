@@ -30,7 +30,7 @@ DAY_S = "86400"
 
 
 class InitError(RuntimeError):
-    """A step of init failed."""
+    """A setup step failed."""
 
 
 def _run(cmd: list[str], log: Path, cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
@@ -62,21 +62,20 @@ def check_secret_path(name: str, path: Path, ws: JudgePaths, campaign: JudgeSpec
             raise ConfigError(f"{name} must sit outside {other}")
 
 
-def tree_at(dest: Path, sha: str, tag: bool) -> bool:
-    """Clean checkout at sha, tagged if asked."""
+def tree_at(dest: Path, sha: str) -> bool:
+    """Clean checkout at sha."""
     try:
         head = _git("rev-parse", "HEAD", cwd=dest)
-        tagged = not tag or _git("rev-parse", "base^{commit}", cwd=dest) == sha
         clean = not _git("status", "--porcelain", cwd=dest)
     except InitError:
         return False
-    return head == sha and tagged and clean
+    return head == sha and clean
 
 
-def shallow_tree(repo: Path, sha: str, dest: Path, tag: bool = False) -> None:
+def shallow_tree(repo: Path, sha: str, dest: Path) -> None:
     """Standalone one-commit clone, no remote."""
     if dest.exists():
-        if tree_at(dest, sha, tag):
+        if tree_at(dest, sha):
             return
         # Interrupted earlier; start over.
         shutil.rmtree(dest)
@@ -84,8 +83,6 @@ def shallow_tree(repo: Path, sha: str, dest: Path, tag: bool = False) -> None:
     _git("init", "-q", str(dest), cwd=dest.parent)
     _git("fetch", "-q", "--depth", "1", f"file://{repo}", sha, cwd=dest)
     _git("checkout", "-q", "--detach", "FETCH_HEAD", cwd=dest)
-    if tag:
-        _git("tag", "base", cwd=dest)
 
 
 def read_seed(seed: Path | None) -> bytes:
@@ -185,7 +182,7 @@ def baseline_log(ws: JudgePaths, leg: Leg) -> Path:
 
 
 def make_baselines(ws: JudgePaths, campaign: JudgeSpec, hidden: Path | None, echo: Echo = print, *,
-                   reason_prefix: str = "agent-loop", on_done: Callable[[Path], None] = lambda path: None) -> None:
+                   on_done: Callable[[Path], None] = lambda path: None) -> None:
     """Record stale baselines under one booking."""
     stale = [leg for leg in campaign.runs if baseline_stale(ws.baseline(leg.name), leg)]
     # Vouch for old legs before the wait.
@@ -202,7 +199,7 @@ def make_baselines(ws: JudgePaths, campaign: JudgeSpec, hidden: Path | None, ech
     # On a stop, sh outlives its step.
     script = "trap 'exit 143' TERM HUP INT; " + " && ".join(steps)
     # `timeout` passes stop signals to the step.
-    cmd = farm_command(campaign, f"{reason_prefix} {campaign.name} baseline", campaign.lock_timeout_s,
+    cmd = farm_command(campaign, f"judge {campaign.name} baseline", campaign.lock_timeout_s,
                        ["timeout", DAY_S, "sh", "-c", script])
     log = ws.logs / "baselines.log"
     echo(f"Recording baselines on {campaign.bench_id}: {', '.join(leg.name for leg in stale)}...")
@@ -243,7 +240,7 @@ def make_size_ref(ws: JudgePaths, campaign: JudgeSpec, toolchain: str) -> None:
 
 
 def setup_judge(ws: JudgePaths, campaign: JudgeSpec, facts: dict, hidden: Path | None, seed: Path | None,
-                echo: Echo = print, *, reason_prefix: str = "agent-loop",
+                echo: Echo = print, *,
                 on_done: Callable[[Path], None] = lambda path: None) -> None:
     """Judge setup steps; done steps are skipped.
 
@@ -254,8 +251,8 @@ def setup_judge(ws: JudgePaths, campaign: JudgeSpec, facts: dict, hidden: Path |
     if hidden is not None:
         make_hidden(ws, campaign, hidden, seed)
         on_done(hidden)
-    make_baselines(ws, campaign, hidden, echo, reason_prefix=reason_prefix, on_done=on_done)
-    # Submit refuses if these change.
+    make_baselines(ws, campaign, hidden, echo, on_done=on_done)
+    # Evals refuse if these change.
     firsts: dict[str, str] = {}
     for leg in campaign.runs:
         firsts.setdefault(leg.toolchain, leg.name)

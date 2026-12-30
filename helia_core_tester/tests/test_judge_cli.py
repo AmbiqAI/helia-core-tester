@@ -256,7 +256,7 @@ def test_ready_without_hidden(tmp_path: Path, monkeypatch) -> None:
 
 def test_setup_judge_steps(tmp_path: Path, monkeypatch) -> None:
     data = {**SPEC, "kernels": {"repo": str(tmp_path / "nn"), "ref": "a" * 40}, "hidden_shapes": 4}
-    paths, spec, extra = JudgeState(tmp_path / "st"), parse_spec(data, tmp_path), {"reason_prefix": "judge"}
+    paths, spec = JudgeState(tmp_path / "st"), parse_spec(data, tmp_path)
     # Replaced after parsing: no clang needed.
     spec = dataclasses.replace(spec, toolchains=("gcc", "atfe"))
     paths.root.mkdir()
@@ -292,7 +292,7 @@ def test_setup_judge_steps(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(setup, "object_sizes", lambda lib: {lib.name: 1})
 
     facts = {"base_commit": "a" * 40}
-    setup.setup_judge(paths, spec, facts, hidden, seed, lambda _: None, **extra)
+    setup.setup_judge(paths, spec, facts, hidden, seed, lambda _: None)
 
     legs = ["tcm", "mram", "tcm-atfe", "mram-atfe"]
     assert [log for _, log, _, _ in calls] == [
@@ -321,8 +321,8 @@ def test_setup_judge_steps(tmp_path: Path, monkeypatch) -> None:
     # Only the missing leg runs again.
     calls.clear()
     (paths.baseline("mram") / "baseline.json").unlink()
-    setup.setup_judge(paths, spec, facts, hidden, seed, lambda _: None, **extra)
+    setup.setup_judge(paths, spec, facts, hidden, seed, lambda _: None)
     assert [log for _, log, _, _ in calls] == ["baseline-mram.log"] and len(bookings) == 2
     # Nothing stale: no booking.
-    setup.setup_judge(paths, spec, facts, hidden, seed, lambda _: None, **extra)
+    setup.setup_judge(paths, spec, facts, hidden, seed, lambda _: None)
     assert len(calls) == 1 and len(bookings) == 2

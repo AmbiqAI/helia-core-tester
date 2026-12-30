@@ -20,10 +20,10 @@ def test_shallow_tree_rebuilds_partial(tmp_path: Path) -> None:
     dest = tmp_path / "agent"
     dest.mkdir()
     (dest / "junk").write_text("half done")
-    setup.shallow_tree(repo, sha, dest, tag=True)
-    assert setup.tree_at(dest, sha, tag=True) and not (dest / "junk").exists()
+    setup.shallow_tree(repo, sha, dest)
+    assert setup.tree_at(dest, sha) and not (dest / "junk").exists()
     (dest / "Source" / "a.c").write_text("edited\n")
-    assert not setup.tree_at(dest, sha, tag=True)
+    assert not setup.tree_at(dest, sha)
 
 
 def test_hidden_set_targets_spec_op(tmp_path: Path, monkeypatch) -> None:
@@ -138,7 +138,7 @@ def test_size_ref_per_toolchain(ws: JudgeFolder, atfe_root: Path, monkeypatch) -
     assert [Path(c[c.index("--build-dir") + 1]).name for c, _ in cmds] == ["size-ref-build", "size-ref-build-atfe"]
     assert [log.name for _, log in cmds] == ["size-ref.log", "size-ref-atfe.log"]
     assert json.loads(ws.size_ref_of("atfe").read_text()) == {"size-ref-build-atfe": 1}
-    assert ws.size_ref_of("gcc") == ws.size_ref
+    assert json.loads(ws.size_ref_of("gcc").read_text()) == {"size-ref-build": 1}
 
 
 def test_baseline_rerecords_on_new_compiler(ws: JudgeFolder, atfe_root: Path, monkeypatch) -> None:

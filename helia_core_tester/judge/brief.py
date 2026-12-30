@@ -133,7 +133,7 @@ def _template(path: Path) -> jinja2.Template:
 
 
 def _compilers(spec: JudgeSpec) -> dict[str, Any]:
-    """Compiler names both templates use."""
+    """Compiler names the legs text needs."""
     many = len(spec.toolchains) > 1
     return {"toolchains": spec.toolchains if many else (), "has_atfe": "atfe" in spec.toolchains}
 

@@ -321,14 +321,14 @@ def _budget(spec: JudgeSpec, deadline: float) -> Optional[tuple[int, int]]:
 
 
 def run_leg(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, leg: str, out: Path, deadline: float,
-            runner=subprocess.run, booked: bool = False) -> tuple[dict, int]:
+            runner=subprocess.run) -> tuple[dict, int]:
     """One leg; retry errors while time lasts."""
     verdict: Optional[dict] = None
     # A charged error outlives later busy retries.
     charged: Optional[dict] = None
     attempt = 0
-    # A booked board needs no lock wait.
-    end = deadline + MIN_LOCK_S if booked else deadline
+    # The board is booked: no lock wait.
+    end = deadline + MIN_LOCK_S
     while attempt <= spec.retries:
         pause = RETRY_PAUSE_S if attempt else 0
         # What the pause will leave.
@@ -338,8 +338,6 @@ def run_leg(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, leg: str
         time.sleep(pause)
         attempt += 1
         cmd = leg_command(paths, spec, tree, leg, times[1])
-        if not booked:
-            cmd = farm_command(spec, f"agent-loop {spec.name} {label} {leg}", times[0], cmd)
         err = out / f"{label}.{leg}.err"
         with err.open("a", encoding="utf-8") as handle:
             proc = runner(cmd, cwd=paths.tester, stdout=subprocess.PIPE, stderr=handle, text=True)
@@ -369,7 +367,7 @@ def leg_order(spec: JudgeSpec) -> list[Leg]:
 
 
 def run_legs(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, out: Path, deadline: float,
-             runner=subprocess.run, booked: bool = False) -> tuple[dict[str, dict], dict[str, int], bool]:
+             runner=subprocess.run) -> tuple[dict[str, dict], dict[str, int], bool]:
     """Legs, attempts, and whether the board failed."""
     legs: dict[str, dict] = {}
     attempts: dict[str, int] = {}
@@ -378,7 +376,7 @@ def run_legs(paths: JudgePaths, spec: JudgeSpec, tree: Path, label: str, out: Pa
         if reason:
             legs[run.name] = {"verdict": SKIPPED, "reason": reason}
             continue
-        legs[run.name], attempts[run.name] = run_leg(paths, spec, tree, label, run.name, out, deadline, runner, booked)
+        legs[run.name], attempts[run.name] = run_leg(paths, spec, tree, label, run.name, out, deadline, runner)
         if is_infra(legs[run.name]) or legs[run.name].get("stage") == "board":
             return legs, attempts, True
     return legs, attempts, False
